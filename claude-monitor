@@ -788,14 +788,20 @@ def link_started_sessions(sessions):
     for session in sessions:
         session.setdefault("started", [])
         session["startedBy"] = None
+    # The terminal each was found in. A session started from another's shell is found in that one's terminal.
+    terminals = {s["id"]: s.get("tmux") for s in sessions}
     for session in sessions:
-        # Sessions this app starts are the user's, whatever the app's own environment says.
-        link = None if session.get("hosted") else started_by(session.get("pid"))
+        link = started_by(session.get("pid"))
         if not link:
             continue
         parent = by_pid.get(link[0]) or by_id.get(link[1])
         if not parent or parent is session:
             continue
+        if session.get("hosted"):
+            if terminals[parent["id"]] != terminals[session["id"]]:
+                continue  # In a terminal of its own, so the app started it: it's the user's, whatever its environment says.
+            # The terminal is its starter's. Anything typed for this one would land there, and ending it would end both.
+            session["hosted"], session["tmux"] = False, None
         session["startedBy"] = {"id": parent["id"], "name": parent["name"]}
         parent["started"].append({"id": session["id"], "name": session["name"], "status": session["status"],
                                   "now": session.get("now", ""), "last": (session.get("actions") or [""])[0],

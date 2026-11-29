@@ -1760,15 +1760,26 @@ class StartedSessionTests(unittest.TestCase):
     """A session started from another session's shell shows in that session's office."""
 
     def test_links(self):
-        sessions = [{"id": "lead", "name": "Lead", "pid": 10, "status": "busy", "hosted": True},
+        sessions = [{"id": "lead", "name": "Lead", "pid": 10, "status": "busy", "hosted": True, "tmux": "lead"},
                     {"id": "test", "name": "Test", "pid": 20, "status": "idle", "hosted": False, "actions": ["Read a file"]},
-                    {"id": "mine", "name": "Mine", "pid": 30, "status": "idle", "hosted": True}]
+                    {"id": "mine", "name": "Mine", "pid": 30, "status": "idle", "hosted": True, "tmux": "mine"}]
         links = {20: (10, "old-id"), 30: (10, "lead")}  # 30 is the app's own: never counted.
         with mock.patch.object(app, "started_by", lambda pid: links.get(pid)):
             app.link_started_sessions(sessions)
         self.assertEqual(sessions[1]["startedBy"], {"id": "lead", "name": "Lead"})
         self.assertEqual([(t["id"], t["status"], t["last"]) for t in sessions[0]["started"]], [("test", "idle", "Read a file")])
         self.assertIsNone(sessions[2]["startedBy"])
+
+    def test_one_running_inside_its_starters_terminal(self):
+        # Such as "claude -p" run by a command: found in the app's terminal, which is its starter's, not its own.
+        sessions = [{"id": s, "name": s, "pid": pid, "status": "busy", "hosted": True, "tmux": "lead"}
+                    for s, pid in (("child", 20), ("lead", 10), ("grandchild", 30))]
+        links = {20: (10, "lead"), 30: (20, "child")}
+        with mock.patch.object(app, "started_by", lambda pid: links.get(pid)):
+            app.link_started_sessions(sessions)
+        child, lead, grandchild = sessions
+        self.assertEqual((child["startedBy"]["id"], grandchild["startedBy"]["id"]), ("lead", "child"))
+        self.assertEqual([(s["hosted"], s["tmux"]) for s in sessions], [(False, None), (True, "lead"), (False, None)])
 
     def test_never_remembered(self):
         monitor = app.Monitor()
