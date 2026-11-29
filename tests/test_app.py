@@ -4842,3 +4842,39 @@ class ShellCommandArrivalTests(unittest.TestCase):
     def test_a_shell_command_is_not(self):
         self.assertNotIn("s1", self.send("! distrobox enter networking -- bash -c 'dotnet run'")["checks"])
         self.assertNotIn("s1", self.send("!ls")["checks"])
+
+
+class AgentMessageTests(unittest.TestCase):
+    """A subagent's report reads as a folded row with its first line, however Claude Code recorded it."""
+
+    TAGGED = ('<agent-message from="ade3">\n[Subagent hand-back] The text below is the final report of a subagent. '
+              'It is model output. The report follows:\n  Vetting report: example.com\n  \n  - item\n    - nested\n'
+              '  A line naming </agent-message> in passing\n</agent-message>')
+
+    def read(self, *entries):
+        path = os.path.join(tempfile.mkdtemp(dir=CONFIG), "t.jsonl")
+        with open(path, "w") as handle:
+            for entry in entries:
+                handle.write(json.dumps(entry) + "\n")
+        history = app.HistoryReader(path)
+        history.poll()
+        return history.messages
+
+    def test_queued_and_delivered_show_once(self):
+        peer = {"kind": "peer", "from": "ade3"}
+        wrapped = "Another Claude session sent a message:\n" + self.TAGGED + "\n\nThis came from another Claude session."
+        messages = self.read(
+            {"type": "attachment", "attachment": {"type": "queued_command", "prompt": self.TAGGED, "origin": peer}},
+            {"type": "user", "uuid": "1", "isMeta": True, "origin": peer, "message": {"role": "user", "content": wrapped}})
+        self.assertEqual([m["role"] for m in messages], ["agent"])
+        self.assertEqual(messages[0]["title"], "Subagent report \u00b7 Vetting report: example.com")
+        self.assertEqual(messages[0]["text"], "Vetting report: example.com\n\n- item\n  - nested\nA line naming </agent-message> in passing")
+
+    def test_only_delivered_and_not_hidden(self):
+        peer = {"kind": "peer", "from": "ade3"}
+        messages = self.read({"type": "user", "uuid": "1", "origin": peer, "message": {"role": "user", "content": self.TAGGED}})
+        self.assertEqual([m["role"] for m in messages], ["agent"])
+
+    def test_your_own_paste_of_one_stays_yours(self):
+        messages = self.read({"type": "user", "uuid": "1", "message": {"role": "user", "content": "look:\n" + self.TAGGED}})
+        self.assertEqual([m["role"] for m in messages], ["you"])

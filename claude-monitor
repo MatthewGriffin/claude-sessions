@@ -276,6 +276,8 @@ TASK_NOTIFICATION = re.compile(r"<task-notification>(.*?)</task-notification>", 
 # A command typed after "!" runs in the terminal, and Claude Code records it in these tags once it has finished.
 BASH_INPUT = re.compile(r"<bash-input>(.*?)</bash-input>", re.S)
 BASH_OUTPUT = re.compile(r"<bash-stdout>(.*?)</bash-stdout>\s*(?:<bash-stderr>(.*?)</bash-stderr>)?|<bash-stderr>(.*?)</bash-stderr>", re.S)
+# A subagent's report, or another session's message. Claude Code indents each of its lines, so only the real end tag starts a line.
+AGENT_MESSAGE = re.compile(r'<agent-message from="([^"\n]*)">\n(.*?)\n</agent-message>', re.S)
 TASK_SUMMARY = re.compile(r"<summary>(.*?)</summary>", re.S)
 TASK_OUTPUT_PATH = re.compile(r"<output-file>(.*?)</output-file>", re.S)
 TASK_ID = re.compile(r"<task-id>([A-Za-z0-9_-]{1,40})</task-id>")
@@ -3398,6 +3400,7 @@ class HistoryReader:
         self.messages = []
         self.tools = {}
         self.task_noticed = set()  # Background task notifications already shown.
+        self.agents_noticed = set()  # Messages from agents already shown.
         self.seen = set()
         self.turn = self.new_turn("", 0)
         self.changed_turn = None
@@ -3463,6 +3466,24 @@ class HistoryReader:
             if summary != first or output:
                 self._add_detail("Background task details", detail)
         return TASK_NOTIFICATION.sub("", text).strip()
+
+    def _agent_messages(self, text):
+        """Show messages from subagents and other sessions folded, under their first line, rather than as raw
+        tags. What surrounds them is Claude Code's advice to Claude. Returns whether the text held any."""
+        found = AGENT_MESSAGE.findall(str(text or ""))
+        for sender, body in found:
+            body = "\n".join(line[2:] if line.startswith("  ") else line for line in body.split("\n"))
+            report = body.startswith("[Subagent hand-back]") and "The report follows:" in body
+            if report:
+                body = body.split("The report follows:", 1)[1]
+            body = body.strip("\n")
+            if (sender, body) in self.agents_noticed:
+                continue  # Recorded both as it was queued and as it was delivered.
+            self.agents_noticed.add((sender, body))
+            first = next((line.strip(" #*") for line in body.split("\n") if line.strip(" #*")), "")
+            title = "Subagent report" if report else "Message from another agent"
+            self.add({"role": "agent", "title": f"{title} \u00b7 {first[:140]}" if first else title, "text": history_text(body, HISTORY_TEXT)})
+        return bool(found)
 
     def _human_message(self, text, entry):
         if not isinstance(text, str):  # A prompt recorded as blocks.
@@ -3551,6 +3572,8 @@ class HistoryReader:
                 origin = attachment.get("origin") if isinstance(attachment.get("origin"), dict) else {}
                 if origin.get("kind", "human") == "human":
                     self._human_message(attachment["prompt"], entry)
+                elif origin.get("kind") == "peer" and self._agent_messages(attachment["prompt"]):
+                    pass
                 elif "<task-notification>" in str(attachment["prompt"]):
                     rest = self._task_notices(attachment["prompt"])
                     if rest:
@@ -3590,6 +3613,11 @@ class HistoryReader:
     def _ingest_message(self, entry, kind, position):
         if entry.get("isMeta") and kind == "user":
             self._note_image_source(entry)
+            origin = entry.get("origin") if isinstance(entry.get("origin"), dict) else {}
+            if origin.get("kind") == "peer" and not entry.get("isSidechain"):
+                content = (entry.get("message") or {}).get("content")
+                for text in [content] if isinstance(content, str) else [b.get("text") for b in content or [] if isinstance(b, dict)]:
+                    self._agent_messages(text)
         if (entry.get("isSidechain") and not self.is_subagent) or entry.get("isMeta") or entry.get("uuid") in self.seen:
             return
         if entry.get("uuid"):
@@ -3610,7 +3638,7 @@ class HistoryReader:
                     self.add({"role": role, "text": history_text(block["text"], HISTORY_TEXT)})
                 elif human and not str(block["text"]).startswith("[Request interrupted"):
                     self._human_message(block["text"], entry)
-                else:
+                elif not (origin.get("kind") == "peer" and self._agent_messages(block["text"])):
                     rest = self._task_notices(block["text"]) if "<task-notification>" in str(block["text"]) else block["text"]
                     if str(rest).strip():
                         self.add({"role": "system", "text": history_text(rest, HISTORY_TEXT)})
@@ -10169,6 +10197,11 @@ function messageRow(m,open,agent,openSet){
  if(m.role==='thinking'){
   const d=el('details','thinking');d.dataset.seq=m.seq;d.open=open;
   el('summary','',d,'Thinking');markdown(m.text,el('div','md',d));return d;
+ }
+ if(m.role==='agent'){
+  // A subagent's report or another session's message: folded under its first line.
+  const d=el('details','thinking agent');d.dataset.seq=m.seq;d.open=open;
+  el('summary','',d,m.title);markdown(m.text,el('div','md',d));return d;
  }
  if(m.role==='shell'){
   // What a command typed after "!" printed.
