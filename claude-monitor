@@ -5304,6 +5304,8 @@ COPILOT_MODE = re.compile(r"\b(Interactive|Autopilot|Plan)\s+·\s+(Manual Approv
 COPILOT_WORKING = re.compile(r"^\s*○ Working\b[^\n]*?(?=\s{3,}|$)", re.M)
 COPILOT_TRUST = re.compile(r"^│ Do you trust the files in this folder\?", re.M)
 COPILOT_BELOW = 4  # Lines under its input box: a hint and the status line.
+# The line with a spinner it shows while loading skills, MCP servers and extensions, which can take a minute.
+COPILOT_LOADING = re.compile(r"^ ?\S Loading: .*$", re.M)
 
 
 def is_copilot_screen(screen):
@@ -5326,7 +5328,10 @@ def copilot_menu_options(screen):
     ask = next((i for i in range(len(lines) - 1, -1, -1) if lines[i].strip().startswith("Copilot needs information")), None)
     if ask is not None:
         end = next((j for j in range(ask, len(lines)) if "enter accept" in lines[j]), None)
-        return claude_menu_options("\n".join(lines[ask:end + 1])) if end is not None else []
+        if end is None:
+            return []
+        # Once the highlight leaves the default answer, a "✓" marks it, which would put it out of line with the rest.
+        return claude_menu_options("\n".join(re.sub(r"^(\s*)✓ ", r"\1  ", line) for line in lines[ask:end + 1]))
     here = next((i for i in range(len(lines) - 1, -1, -1) if COPILOT_PANEL_HIGHLIGHT.match(lines[i])), None)
     if here is None:
         return []
@@ -5580,8 +5585,9 @@ def await_copilot_input(session_id, cwd, trust_approved):
                 return f"Could not answer the trust prompt. Run copilot in {cwd} once and accept it, then retry. Its screen showed: {shown}"
             trust_answered = True
             continue
-        steady = steady + 1 if screen == last and input_box(screen) == "" else 0
-        last = screen
+        still = COPILOT_LOADING.sub("", screen)  # Its input box works while the spinner is still turning.
+        steady = steady + 1 if still == last and input_box(screen) == "" else 0
+        last = still
         if steady >= COPILOT_SETTLE_STEPS:
             return True
         time.sleep(0.5)
@@ -9957,8 +9963,7 @@ function updateFoot(s){
  const want=!s.hosted?'':waiting&&options.length?'menu:'+a.at+':'+JSON.stringify(options):permission?'perm:'+a.at:waiting?'wait':s.status==='busy'?'busy':'';
  if(want===keysFor)return;
  keysFor=want;$('keys').replaceChildren();
- if(s.provider==='copilot')return;  // Read-only for now: these buttons press keys in Claude Code's terminal.
- // A button for each answer on Claude Code's menu, for permissions and questions alike.
+ // A button for each answer on the session's menu, for permissions and questions alike.
  // Until the menu has been read, or if it can't be, permissions get Yes and No and other prompts the keys.
  if(options.length){
   for(const o of options){
@@ -12102,6 +12107,19 @@ def run_adopt_worker(spec):
     return 0
 
 
+def console_window_size(kernel32, screen):
+    """(columns, rows) showing in a Windows console's window, or None. shutil.get_terminal_size asks about standard
+    output, which the built program doesn't have, so it would always give its fallback."""
+    class Info(ctypes.Structure):  # CONSOLE_SCREEN_BUFFER_INFO
+        _fields_ = [("size", wintypes._COORD), ("cursor", wintypes._COORD), ("attributes", wintypes.WORD),
+                    ("window", wintypes.SMALL_RECT), ("largest", wintypes._COORD)]
+    kernel32.GetConsoleScreenBufferInfo.argtypes = [wintypes.HANDLE, ctypes.c_void_p]
+    info = Info()
+    if not kernel32.GetConsoleScreenBufferInfo(screen, ctypes.byref(info)):
+        return None
+    return info.window.Right - info.window.Left + 1, info.window.Bottom - info.window.Top + 1
+
+
 def run_attach(name):
     """Windows: show a hosted session in this console and send it what is typed here. The app keeps using it too."""
     if not WINDOWS or not SESSION_ID.match(name or ""):
@@ -12147,8 +12165,7 @@ def run_attach(name):
             kernel32.SetConsoleMode(handle_, (mode.value | add) & ~remove)  # Keys arrive as terminal codes, none handled here.
 
     def size():
-        wide, high = shutil.get_terminal_size((TERM_COLUMNS, TERM_ROWS))
-        return wide, high
+        return console_window_size(kernel32, screen) or (TERM_COLUMNS, TERM_ROWS)
 
     columns, rows = size()
     connection.sendall(json.dumps({"op": "attach", "name": name, "token": token, "columns": columns, "rows": rows}).encode() + b"\n")

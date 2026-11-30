@@ -15,6 +15,7 @@ import importlib.machinery
 import importlib.util
 import base64
 import io
+import itertools
 import datetime
 import json
 import types
@@ -4244,6 +4245,25 @@ class CopilotPlanReviewTests(unittest.TestCase):
         self.assertIsNone(app.copilot_command_panel(screen))
         self.assertIsNone(app.copilot_input_box(screen))
 
+    def test_a_new_copilot_is_ready_while_its_loading_spinner_still_turns(self):
+        box = "\n".join(["╻▄▄▄▄", "┃", "╹▀▀▀▀",
+                         " %s Loading: 43 skills, 3 MCP servers — still waiting on extensions     Copilot Fusion",
+                         "app | Session: 0h 00m |"])
+        frames = itertools.cycle(box % spinner for spinner in "◉◎○●")
+        with mock.patch.object(app, "hosted_sessions", return_value={"s"}), \
+                mock.patch.object(app, "session_screen", side_effect=lambda session_id: next(frames)), \
+                mock.patch.object(app, "kill_terminal"), mock.patch.object(app.time, "sleep"), \
+                mock.patch.object(app, "START_TIMEOUT_SECONDS", 1):
+            self.assertIs(app.await_copilot_input("s", "/work", False), True)
+
+    def test_the_answer_copilot_ticks_stays_in_the_list(self):
+        # Once the highlight leaves the first answer, Copilot 1.0.116 puts a "✓" beside it.
+        screen = screen_of("copilot-question-other.txt")
+        ticked = screen.replace("\n   red", "\n ✓ red")
+        self.assertNotEqual(ticked, screen)
+        self.assertEqual([(o["label"], o["highlighted"]) for o in app.menu_options(ticked)],
+                         [("red", False), ("blue", False), ("Other (type your answer below)", True)])
+
     def test_a_long_answer_that_wraps_is_one_answer_in_a_permission_prompt_too(self):
         wrapped = screen_of("copilot-permission.txt").replace(
             "2. Yes, and don't ask again for `Set-Content` in this directory (~\\AppData\\Local\\Temp\\claude\\...\\wd)",
@@ -4702,6 +4722,26 @@ renderPrevious(sessions(25),true);const label=$('prevAll').textContent;$('prevAl
     def test_a_list_that_fits_on_one_page_asks_about_all_of_it(self):
         out = self.run_js("renderPrevious(sessions(7),true);$('prevAll').onclick().then(()=>console.log(JSON.stringify(asked)))")
         self.assertEqual(out, [["Resume all 7 sessions? They stay idle until you message them.", "Resume all"]])
+
+
+@unittest.skipUnless(shutil.which("node"), "needs node")
+class AnswerButtonPageTests(unittest.TestCase):
+    """The buttons under a waiting prompt, drawn in node by the end of the page's updateFoot."""
+
+    def test_a_copilot_question_has_a_button_for_each_answer(self):
+        page = app.PAGE
+        start = page.index(" const want=!s.hosted?", page.index("function updateFoot("))
+        body = page[start:page.index("\n}\n", start)]
+        script = """
+let keysFor=null;const made=[];const $=()=>({replaceChildren(){}});
+const keyButton=(label,cls,send)=>{made.push([label,send.action]);return {}};
+function draw(s,waiting,permission,options,a){%s}
+draw({hosted:true,provider:'copilot',status:'waiting'},true,false,
+ ['Apply as shown','Do not apply yet','Other (type your answer)'].map(label=>({key:'',label,checked:null})),{at:1});
+console.log(JSON.stringify(made))""" % body
+        result = subprocess.run(["node", "-e", script], capture_output=True, text=True, encoding="utf-8", timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), [["Apply as shown", "choose"], ["Do not apply yet", "choose"], ["Cancel (Esc)", "escape"]])
 
 
 class AppNameTests(unittest.TestCase):
