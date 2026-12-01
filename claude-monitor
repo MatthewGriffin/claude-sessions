@@ -61,6 +61,8 @@ import uuid
 import webbrowser
 import zipfile
 
+import bullpen_local  # The one other file of the app. .github/bundle_local.py puts it inside this one for the Linux release.
+
 WINDOWS = sys.platform == "win32"
 FROZEN = bool(getattr(sys, "frozen", False))  # Built into a single program by PyInstaller.
 if WINDOWS:
@@ -348,9 +350,18 @@ def own_command(*arguments):
     return [PROGRAM_PATH, *arguments] if FROZEN else [sys.executable, SCRIPT_PATH, *arguments]
 
 
+bullpen_local.command = own_command
+
+
+def own_files():
+    """The files this app's code is in, when it runs from source."""
+    local = getattr(bullpen_local, "__file__", None)  # None once it has been put inside this file.
+    return [PROGRAM_PATH, *([local] if local and not FROZEN else [])]
+
+
 def script_version():
     try:
-        return f"{APP_VERSION}:{os.path.getmtime(PROGRAM_PATH)}"
+        return ":".join([APP_VERSION, *(str(os.path.getmtime(path)) for path in own_files())])
     except OSError:
         return RUNNING_VERSION
 
@@ -1009,8 +1020,11 @@ class Monitor:
                 session["name"] = clean(names.get(session["sessionId"], "")) or session.get("name")
             self.error = ""
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
-            # Keep showing the last good list, with the failure in the header.
-            self.error = f"could not list sessions: {clean(exc)}"
+            if isinstance(exc, FileNotFoundError) and not shutil.which("claude"):
+                self.sessions, self.error = [], ""  # Claude Code isn't installed, which other sessions don't need.
+            else:
+                # Keep showing the last good list, with the failure in the header.
+                self.error = f"could not list sessions: {clean(exc)}"
         copilot = copilot_live_sessions()
         if copilot and not _copilot_commands["at"]:  # Read them now, so the first "/" typed doesn't wait for it.
             threading.Thread(target=copilot_commands, daemon=True).start()
@@ -1021,7 +1035,10 @@ class Monitor:
         names = read_names()
         for session in copilot:
             session["name"] = clean(names.get(session["sessionId"], "")) or session.get("name")
-        self.sessions = [s for s in self.sessions if s.get("provider") != "copilot"] + copilot
+        local = bullpen_local.live_sessions()
+        for session in local:
+            session["name"] = clean(names.get(session["sessionId"], "")) or clean(session["name"])
+        self.sessions = [s for s in self.sessions if s.get("provider") not in ("copilot", "local")] + copilot + local
         self.panes = hosted_panes()
         self._notice_new_ids()
         live = {s["sessionId"]: s for s in self.sessions}
@@ -1034,7 +1051,8 @@ class Monitor:
 
     @staticmethod
     def new_transcript(session):
-        return (CopilotTranscript if session.get("provider") == "copilot" else Transcript)(session["sessionId"])
+        kinds = {"copilot": CopilotTranscript, "local": LocalTranscript}
+        return kinds.get(session.get("provider"), Transcript)(session["sessionId"])
 
     def _from_session_files(self, files):
         """The last `claude agents` list with each session's status and name as its own file has them now.
@@ -1108,7 +1126,7 @@ class Monitor:
         self.retired_ids = set()
         children = known["children"]
         for session in sessions:
-            if session.get("provider") == "copilot":
+            if session.get("provider") in ("copilot", "local"):  # These are offered again from their own records.
                 if session["id"] in known["hidden"]:  # Running again, so it's offered again if it is interrupted.
                     known["hidden"] = [h for h in known["hidden"] if h != session["id"]]
                     changed = True
@@ -1149,7 +1167,8 @@ class Monitor:
                     for sid, e in entries.items() if sid not in live and os.path.exists(e.get("path", ""))
                     and not is_run_by_program(transcript_entrypoint(e["path"]))]
         copilot = [p for p in copilot_previous_sessions() if p["id"] not in live and p["id"] not in known["hidden"]][:COPILOT_PREVIOUS_MAX]
-        self.previous = sorted(previous + copilot, key=lambda e: e["seen"], reverse=True)
+        local = [p for p in bullpen_local.previous_sessions() if p["id"] not in live and p["id"] not in known["hidden"]]
+        self.previous = sorted(previous + copilot + local, key=lambda e: e["seen"], reverse=True)
 
     def transcript(self, session):
         return self.transcripts.get(session["sessionId"]) or self.new_transcript(session)
@@ -1168,7 +1187,7 @@ class Monitor:
                     failure = transcript.failure if transcript else None
                     session["failure"] = None if failure and queue_state["dismissed"].get(session["id"]) == failure["at"] else failure
                     session["retryAt"] = (queue_state["retries"].get(session["id"]) or {}).get("at")
-                    if session["provider"] == "copilot":
+                    if session["provider"] in ("copilot", "local"):
                         session["contextPercent"], session["modelNow"] = transcript.context_percent, session["model"]
                         continue
                     session["contextPercent"] = context_percents.get(session["id"])
@@ -1198,6 +1217,8 @@ class Monitor:
         quiet = quiet_seconds(transcript)
         if session.get("provider") == "copilot":
             return self.copilot_state(session, transcript, quiet)
+        if session.get("provider") == "local":
+            return self.local_state(session, transcript, quiet)
         if session.get("status") == "busy" and (session.get("fileStatus") == "shell" or (
                 not transcript.pending and turn_ended(session, self.panes.get(session.get("pid"))))):
             # Claude Code stays "busy" while a background task runs, though Claude is free. Treated
@@ -1275,6 +1296,26 @@ class Monitor:
             "draft": self.drafts.get(session["sessionId"], "")[:MAX_REPLY_BYTES],
             "mode": self.copilot_mode_label(session["sessionId"], target, transcript),
             "client": session.get("client", ""),
+        }
+
+    def local_state(self, session, transcript, quiet):
+        """A local model session's state for the page. It has no terminal: it's replied to through its agent."""
+        started = session.get("startedAt")
+        state = bullpen_local.agent_state(session["sessionId"]) or {}
+        doing = state.get("state") or "idle"
+        pending = list(transcript.pending.values())
+        busy = session.get("status") == "busy"
+        now = (pending[-1] if doing == "working" and pending else "" if doing in ("working", "idle") else doing.capitalize()) if busy else ""
+        return {
+            "provider": "local", "id": session["sessionId"], "name": session.get("name") or transcript.title[:60] or session["sessionId"][:8],
+            "status": "busy" if busy else "idle", "kind": "", "pid": session.get("pid"), "cwd": session.get("cwd", ""),
+            "project": os.path.basename(session.get("cwd", "").rstrip("/\\")), "branch": "",
+            "model": bullpen_local.model_label(session.get("model", "")), "context": format_tokens(transcript.context),
+            "up": format_age(time.time() - started / 1000) if started else "-", "quiet": int(quiet) if quiet is not None else None,
+            "title": transcript.title[:MAX_TEXT], "prompt": transcript.prompt[:MAX_TEXT], "said": transcript.text[:MAX_TEXT],
+            "now": now[:MAX_TEXT], "actions": [a[:MAX_TEXT] for a in reversed(transcript.actions)], "subagents": [],
+            "background": [], "job": "", "hosted": False, "tmux": None, "attention": None, "heldBusy": False, "panel": False,
+            "waitingFor": "", "draft": "", "mode": "Read only",
         }
 
     @staticmethod
@@ -1390,7 +1431,8 @@ class Monitor:
         if not path:
             return None
         if not self.history_reader or self.history_reader.path != path:
-            self.history_reader = (CopilotHistoryReader if getattr(transcript, "provider", "claude") == "copilot" else HistoryReader)(path)
+            kinds = {"copilot": CopilotHistoryReader, "local": LocalHistoryReader}
+            self.history_reader = kinds.get(getattr(transcript, "provider", "claude"), HistoryReader)(path)
         self.history_reader.poll()
         return self.history_reader
 
@@ -1416,6 +1458,8 @@ class Monitor:
             path = transcript.path if transcript else None
         if not session:
             return None
+        if session.get("provider") == "local":
+            return []
         if session.get("provider") == "copilot":
             found = {c["name"]: c for c in [*copilot_commands(), *copilot_skills(session.get("cwd") or "")]}  # Skills after commands: what is typed runs the later one.
             return sorted(found.values(), key=lambda c: c["name"])
@@ -1483,6 +1527,8 @@ class Monitor:
         session = next((s for s in self.sessions if s.get("sessionId") == session_id), None)
         if session and session.get("provider") == "copilot":
             return self.copilot_context(session_id)  # /context is Claude Code's; its headless check can't read a Copilot session.
+        if session and session.get("provider") == "local":
+            return self.local_context(session_id)
         with self.lock:
             known = self.contexts.get(session_id)
             transcript = self.transcripts.get(session_id)
@@ -1495,6 +1541,18 @@ class Monitor:
         if due:
             threading.Thread(target=self._check_context, args=(session_id, session.get("cwd") or ".", known), daemon=True).start()
         return {k: v for k, v in known.items() if k not in ("size", "started")} if known else None
+
+    def local_context(self, session_id):
+        transcript = self.transcripts.get(session_id)
+        if not transcript or not transcript.context or not transcript.context_limit:
+            return {"error": "How full the conversation is shows after the model's first reply."}
+        percent = round(100 * transcript.context / transcript.context_limit, 1)
+        return {"used": format_tokens(transcript.context), "window": format_tokens(transcript.context_limit), "percent": percent,
+                "model": transcript.model, "details": "", "at": transcript.mtime or time.time(), "running": False, "canCheck": False,
+                "categories": [{"name": "In use", "tokens": format_tokens(transcript.context), "percent": percent},
+                               {"name": "Free space", "tokens": format_tokens(max(0, transcript.context_limit - transcript.context)),
+                                "percent": round(100 - percent, 1)}],
+                "how": "from what llama.cpp counted for the latest reply. A full conversation can't be shortened yet."}
 
     def copilot_context(self, session_id):
         """How much of its window a Copilot session is using, as the context tab shows it. Copilot reports the total and
@@ -4741,6 +4799,222 @@ class CopilotHistoryReader(HistoryReader):
         return self if agent_id in self.agents else None
 
 
+# --- Local model sessions ----------------------------------------------------------------------------
+# Bullpen is the agent for these, in bullpen_local.py, and writes the record it reads here.
+
+
+class LocalTranscript:
+    """Follows one local session's record, with the attributes the page's session list needs, as Transcript has."""
+
+    provider = "local"
+
+    def __init__(self, session_id, path=None):
+        self.session_id = session_id
+        self.path = path or bullpen_local.events_path(session_id)
+        self.is_subagent = False
+        self.subagents = {}
+        self.offset = 0
+        self.mtime = None
+        self.title = self.prompt = self.text = self.model = self.branch = self.permission_mode = ""
+        self.model_at = 0
+        self.resume_model = None
+        self.context = self.context_limit = 0
+        self.actions = collections.deque(maxlen=8)
+        self.pending = {}  # Tool call id -> what it is, until it finishes.
+        self.failure = None
+        self.human_messages = 0
+        self.device_uses = {}
+        self.task_folders = {session_id}
+
+    @property
+    def context_percent(self):
+        return round(100 * self.context / self.context_limit) if self.context and self.context_limit else None
+
+    def find_task_folders(self):
+        pass
+
+    def subagent_states(self):
+        return []
+
+    def background_tasks(self, live, started):
+        return []
+
+    def poll(self):
+        try:
+            stat = os.stat(self.path)
+            self.mtime = stat.st_mtime
+            if stat.st_size == self.offset:
+                return
+            if stat.st_size < self.offset:
+                self.__init__(self.session_id, self.path)
+            with open(self.path, "rb") as handle:
+                handle.seek(self.offset)
+                data = handle.read()
+        except OSError:
+            return
+        end = data.rfind(b"\n") + 1
+        self.offset += end
+        for line in data[:end].split(b"\n"):
+            with contextlib.suppress(ValueError, TypeError, AttributeError, KeyError):
+                self._ingest(json.loads(line))
+
+    def _ingest(self, event):
+        kind = event.get("type")
+        if kind == "session":
+            self.model = bullpen_local.model_label(event["model"])
+        elif kind == "user":
+            self.human_messages += 1
+            self.prompt = clean(event["text"])
+            self.title = self.title or self.prompt[:120]
+        elif kind == "assistant":
+            if event.get("text"):
+                self.text = clean(event["text"])
+            for call in event.get("calls") or []:
+                line = clean(bullpen_local.describe_call(call["name"], call["arguments"]))
+                self.pending[call["id"]] = line
+                self.actions.append(line)
+            self.context = event.get("context") or self.context
+            self.context_limit = event.get("contextLimit") or self.context_limit
+        elif kind == "tool":
+            self.pending.pop(event["id"], None)
+        elif kind == "error":
+            self.text = clean(event["message"])
+            self.pending.clear()
+        elif kind == "stopped":
+            self.pending.clear()
+
+
+class LocalHistoryReader(HistoryReader):
+    """The conversation in a local session's record, as HistoryReader gives Claude's."""
+
+    def _ingest(self, event, position):
+        kind = event.get("type")
+        self.entry_at = event.get("at") or 0
+        self.first_at = self.first_at or self.entry_at
+        if kind == "user":
+            text = history_text(event.get("text", ""), HISTORY_TEXT)
+            self.add({"role": "you", "text": text})
+            self.turn = self.new_turn(text, self.entry_at)
+        elif kind == "assistant":
+            if str(event.get("text", "")).strip():
+                self.add({"role": "claude", "text": history_text(event["text"], HISTORY_TEXT)})
+            for call in event.get("calls") or []:
+                text = str(call.get("arguments", ""))
+                message = self.add({
+                    "role": "tool", "id": call.get("id"), "text": bullpen_local.describe_call(call.get("name"), text)[:300],
+                    "input": preview(text), "result": "", "error": False, "images": 0, "more": len(text) > HISTORY_TOOL_TEXT,
+                    "pending": True, "starts_agent": False,
+                })
+                self.tools[call.get("id")] = {"message": message, "use_at": position, "result_at": None}
+        elif kind == "tool" and event.get("id") in self.tools:
+            tool = self.tools[event["id"]]
+            tool["result_at"] = position
+            result = str(event.get("result", ""))
+            tool["message"].update(pending=False, result=preview(result), error=bool(event.get("failed")),
+                                   done=round(self.entry_at, 1), more=tool["message"]["more"] or len(result) > HISTORY_TOOL_TEXT)
+        elif kind in ("error", "stopped"):
+            for tool in self.tools.values():
+                if tool["message"]["pending"]:
+                    tool["message"].update(pending=False, error=True, result="Not run.")
+            if kind == "error":
+                self.add({"role": "system", "text": history_text(event.get("message", ""), HISTORY_TEXT)})
+            else:
+                self._add_note("You stopped it")
+
+    def tool_details(self, tool_id):
+        tool = self.tools.get(tool_id)
+        if not tool:
+            return None
+        call = next((c for c in self._read_entry(tool["use_at"]).get("calls") or [] if c.get("id") == tool_id), {})
+        result = self._read_entry(tool["result_at"]).get("result", "") if tool["result_at"] is not None else ""
+        return {"input": history_text(call.get("arguments", ""), FULL_TOOL_TEXT), "result": history_text(result, FULL_TOOL_TEXT), "images": []}
+
+    def tool_image(self, tool_id, number):
+        return None
+
+    def subagent_summaries(self, states, open_ids):
+        return []
+
+    def subagent_reader(self, agent_id):
+        return None
+
+
+def start_local_session(monitor, request):
+    cwd = os.path.expanduser(str(request.get("cwd", "")).strip())
+    prompt = HISTORY_CONTROL_CHARS.sub(" ", str(request.get("prompt", ""))).strip()
+    model = os.path.expanduser(str(request.get("model") or "").strip().strip('"'))
+    if not os.path.isabs(cwd) or not os.path.isdir(cwd):
+        return False, f"Not an existing folder: {cwd or '(empty)'}"
+    if not prompt:
+        return False, "Enter what the session should do."
+    if len(prompt.encode()) > MAX_REPLY_BYTES:
+        return False, "That message is too long."
+    if not model:
+        return False, "Choose a model file."
+    if not os.path.isabs(model) or not bullpen_local.usable_model(model):
+        return False, f"That isn't a model file Bullpen can use (a .gguf chat model): {model}"
+    if not bullpen_local.server_command():
+        return False, "llama.cpp, which runs the model, isn't installed yet. Install it first."
+    session_id = bullpen_local.create(cwd, model, prompt, clean(request.get("name", ""))[:MAX_NAME])
+    started, message = bullpen_local.start_agent(session_id)
+    if not started:
+        bullpen_local.delete(session_id)
+    monitor.invalidate()
+    return started, message
+
+
+def resume_local_session(monitor, session_id):
+    about = bullpen_local.meta(session_id)
+    if bullpen_local.agent_state(session_id):
+        return False, "That session is already running."
+    if not os.path.isdir(about["cwd"]):
+        return False, f"Its folder no longer exists: {about['cwd']}"
+    bullpen_local.take_inbox(session_id, only=("stop", "end"))  # Meant for the agent that has gone.
+    started, message = bullpen_local.start_agent(session_id)
+    monitor.invalidate()
+    return started, message
+
+
+def local_session(monitor, request):
+    """The live local model session a request names, or None."""
+    session_id = str(request.get("id", ""))
+    if not SESSION_ID.match(session_id) or not bullpen_local.meta(session_id):
+        return None
+    return monitor.current(session_id)
+
+
+def send_local_message(session, request):
+    text = HISTORY_CONTROL_CHARS.sub(" ", str(request.get("text", ""))).strip()
+    if request.get("images"):
+        return False, "Local model sessions can't be sent pictures yet."
+    if not text:
+        return False, "Type a message first."
+    if len(text.encode()) > MAX_REPLY_BYTES:
+        return False, "That message is too long."
+    if session["status"] != "idle":
+        return False, "It's still answering. Wait for it, or press Interrupt."
+    bullpen_local.post(session["id"], "message", text=text)
+    return True, "Sent."
+
+
+def end_local_session(monitor, session):
+    """Stop a session's agent. Its record stays, so it's offered under Previous sessions."""
+    bullpen_local.post(session["id"], "end")
+    deadline = time.time() + 8
+    while bullpen_local.agent_state(session["id"]) and time.time() < deadline:
+        time.sleep(0.2)
+    state = bullpen_local.agent_state(session["id"])
+    if state:
+        end_process_tree(state["pid"])
+        bullpen_local.remove(os.path.join(bullpen_local.session_dir(session["id"]), "agent.json"))
+    monitor.invalidate()
+    return True, "Ended. You can resume it from Previous sessions."
+
+
+def install_engine(monitor, request):
+    return bullpen_local.installer.start()
+
+
 def tmux(*args, stdin=None):
     """Run a command on the private tmux server that hosts sessions the app starts."""
     try:
@@ -5567,6 +5841,8 @@ def start_session(monitor, request):
     """
     if request.get("provider") == "copilot":
         return start_copilot_session(monitor, request)
+    if request.get("provider") == "local":
+        return start_local_session(monitor, request)
     cwd = os.path.expanduser(str(request.get("cwd", "")).strip())
     prompt = str(request.get("prompt", "")).strip()
     name = clean(request.get("name", ""))
@@ -5878,6 +6154,8 @@ def resume_command(session_id, entry):
 def resume_session(monitor, request):
     """Bring back a remembered session, in the permission mode it had."""
     session_id = str(request.get("id", ""))
+    if SESSION_ID.match(session_id) and bullpen_local.meta(session_id):
+        return resume_local_session(monitor, session_id)
     with monitor.lock:
         entry = read_known()["sessions"].get(session_id)
     if not entry and SESSION_ID.match(session_id) and os.path.isfile(os.path.join(COPILOT_STATE_DIR, session_id, "workspace.yaml")):
@@ -5903,7 +6181,8 @@ def drop_known(known, session_id):
     for sid in family[1:]:
         known["sessions"].pop(sid, None)
         del known["children"][sid]
-    if SESSION_ID.match(session_id) and os.path.isdir(os.path.join(COPILOT_STATE_DIR, session_id)) and session_id not in known["hidden"]:
+    own_record = SESSION_ID.match(session_id) and (os.path.isdir(os.path.join(COPILOT_STATE_DIR, session_id)) or bullpen_local.meta(session_id))
+    if own_record and session_id not in known["hidden"]:
         known["hidden"] = [*known["hidden"], session_id][-MAX_HIDDEN_SESSIONS:]
 
 
@@ -6902,6 +7181,9 @@ def recheck_context(monitor, request):
 
 def send_reply(monitor, request):
     """Send a message now if the session is free, otherwise add it to the end of its queue."""
+    local = local_session(monitor, request)
+    if local and local["provider"] == "local":
+        return send_local_message(local, request)
     text = HISTORY_CONTROL_CHARS.sub(" ", str(request.get("text", ""))).strip()
     images = request.get("images") or []
     if not isinstance(images, list) or len(images) > MAX_IMAGES:
@@ -7180,6 +7462,12 @@ def panel_action(session, action, request):
 
 
 def press_key(monitor, request):
+    local = local_session(monitor, request)
+    if local and local["provider"] == "local":
+        if request.get("action") != "interrupt" or local["status"] != "busy":
+            return False, "It isn't working on anything right now."
+        bullpen_local.post(local["id"], "stop")
+        return True, "Sent."
     session = hosted_session(monitor, request)
     if not session:
         return False, NOT_HOSTED
@@ -7241,6 +7529,9 @@ def press_key(monitor, request):
 
 
 def end_session(monitor, request):
+    local = local_session(monitor, request)
+    if local and local["provider"] == "local":
+        return end_local_session(monitor, local)
     session = hosted_session(monitor, request)
     if not session:
         return False, NOT_HOSTED
@@ -7391,8 +7682,9 @@ def restart_app(monitor, request):
     # Checked first: a file saved mid-edit would otherwise leave no server to come back to.
     try:
         if not FROZEN:
-            with open(SCRIPT_PATH, encoding="utf-8") as handle:
-                compile(handle.read(), SCRIPT_PATH, "exec")
+            for path in own_files():
+                with open(path, encoding="utf-8") as handle:
+                    compile(handle.read(), path, "exec")
     except (OSError, SyntaxError, ValueError) as exc:
         return False, f"The new version can't start, so this one is staying up: {clean(exc)}"
     threading.Timer(0.3, restart_server).start()  # After this request has been answered.
@@ -7668,6 +7960,7 @@ POST_ROUTES = {
     "/api/sessions/end-started": end_started,
     "/api/sessions/rename": rename_session,
     "/api/sessions/new": start_session,
+    "/api/sessions/local-install": install_engine,
     "/api/sessions/send": send_reply,
     "/api/sessions/unqueue": remove_queued,
     "/api/sessions/sendnow": send_queued_now,
@@ -8698,11 +8991,11 @@ button.update svg{flex:none}
 .card{cursor:pointer}.card:hover{border-color:#6a7094}
 .card.needs{border-color:var(--warn);box-shadow:0 0 0 1px var(--warn)}
 .top .pill{margin-left:auto}.hbtn{flex:none;font-size:12px;padding:0 7px}
-.p-claude{--prov:#e08a63}.p-copilot{--prov:#a596ff}
+.p-claude{--prov:#e08a63}.p-copilot{--prov:#a596ff}.p-local{--prov:#3fb894}
 .prov{flex:none;display:inline-flex;align-items:center;gap:5px;align-self:center;font-size:11px;font-weight:700;line-height:1.5;padding:0 8px 0 5px;border-radius:999px;border:1px solid var(--prov,var(--line));color:var(--prov,var(--dim));white-space:nowrap}
 .prov svg{width:13px;height:13px;flex:none}
-.card.p-claude,.card.p-copilot{box-shadow:inset 4px 0 0 var(--prov)}
-.card.needs.p-claude,.card.needs.p-copilot{box-shadow:0 0 0 1px var(--warn),inset 4px 0 0 var(--prov)}
+.card.p-claude,.card.p-copilot,.card.p-local{box-shadow:inset 4px 0 0 var(--prov)}
+.card.needs.p-claude,.card.needs.p-copilot,.card.needs.p-local{box-shadow:0 0 0 1px var(--warn),inset 4px 0 0 var(--prov)}
 #hist>.dhead .prov{font-size:12px}
 .need{padding:6px 12px;background:#4a3a18;color:#ffd98a;overflow-wrap:anywhere}
 .need.done{background:#1d3129;color:#a8e6c4}
@@ -8994,14 +9287,18 @@ textarea{min-height:110px;resize:vertical}
 <p class="note">Anyone on your network who gets this link can control your sessions, so only share it with your own devices. The connection isn't encrypted, so use it on your home Wi-Fi, not public Wi-Fi. Turning this off stops the app listening on the network.</p>
 </div></dialog>
 <dialog id="newDlg" aria-labelledby="newTitle"><form id="newForm"><h2 id="newTitle">New session</h2>
-<label>Program<select id="newProg"><option value="claude">Claude Code</option><option value="copilot">GitHub Copilot CLI</option></select></label>
+<label>Program<select id="newProg"><option value="claude">Claude Code</option><option value="copilot">GitHub Copilot CLI</option><option value="local">Local model (reads files only)</option></select></label>
+<div id="newLocalBox" hidden><label>Model<select id="newLocalModel"></select></label>
+<label>Or the path of a .gguf model file<input id="newLocalPath" autocomplete="off" placeholder="Only if it isn't listed above"></label>
+<div id="newEngine" hidden><p id="newEngineText" class="note"></p><button type="button" id="newEngineGet">Download llama.cpp</button></div></div>
 <label>Folder<input id="newCwd" list="cwds" required placeholder="/path/to/project" autocomplete="off"><datalist id="cwds"></datalist></label>
 <label>What should it do?<textarea id="newPrompt" required></textarea></label>
 <label>Name (optional)<input id="newName" autocomplete="off"></label>
 <label id="newModelRow">Model<select id="newModel"><option value="">Default (your Claude Code setting)</option><option value="fable">Fable (most capable)</option><option value="opus">Opus</option><option value="sonnet">Sonnet (faster, uses less of your limit)</option><option value="haiku">Haiku (fastest, for simple tasks)</option><option value="opusplan">Opus to plan, Sonnet to do the work</option></select></label>
 <label id="newCopilotModelRow" hidden>Model<input id="newCopilotModel" list="copilotModels" placeholder="Auto (let Copilot choose)" autocomplete="off" maxlength="100"><datalist id="copilotModels"></datalist></label>
-<label>Permissions<select id="newMode"><option value="manual">Ask me first</option><option value="acceptEdits">Accept file edits automatically</option><option value="plan">Plan only</option><option value="auto">Auto (Claude Code decides what needs asking)</option></select></label>
-<p class="note">It runs without a terminal and works directly in this folder. You can reply and approve from this app, and it keeps running after you close the window. If the folder isn't trusted yet, you'll be asked first.</p>
+<label id="newModeRow">Permissions<select id="newMode"><option value="manual">Ask me first</option><option value="acceptEdits">Accept file edits automatically</option><option value="plan">Plan only</option><option value="auto">Auto (Claude Code decides what needs asking)</option></select></label>
+<p id="newLocalNote" class="note" hidden>The model runs on this computer and nothing is sent anywhere. It can list, search and read the files in this folder, but can't change them or run commands. It keeps running after you close the window. Small models make mistakes, so check what it tells you.</p>
+<p id="newNote" class="note">It runs without a terminal and works directly in this folder. You can reply and approve from this app, and it keeps running after you close the window. If the folder isn't trusted yet, you'll be asked first.</p>
 <div id="trustAsk" role="alert" hidden><p><b>Trust this folder?</b> <code id="trustPath"></code></p><p>The session will be able to read, edit and run files here, and any hooks or settings the folder defines will apply. Only trust a project you created or know is safe. This is remembered for future sessions.</p><div class="row"><button type="button" id="trustNo">Don't trust</button><button type="button" id="trustYes" class="deny">Trust and start session</button></div></div>
 <div id="newErr" role="alert"></div><div class="row"><button type="button" id="newCancel">Cancel</button><button type="submit" id="newStart" class="primary">Start session</button></div></form></dialog>
 <script>
@@ -9151,11 +9448,12 @@ const $=id=>document.getElementById(id);
 // Which program a session belongs to: a mark and its name, so no session can be mistaken for the other kind.
 const PROVIDERS={
  claude:{label:'Claude',title:'Claude Code session',icon:'<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1.5v13M1.5 8h13M3.4 3.4l9.2 9.2M12.6 3.4l-9.2 9.2" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/></svg>'},
+ local:{label:'Local',title:'A model running on this computer',icon:'<svg viewBox="0 0 16 16" aria-hidden="true"><rect x="3.6" y="3.6" width="8.8" height="8.8" rx="1.6" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M6 1.2v2.4M10 1.2v2.4M6 12.4v2.4M10 12.4v2.4M1.2 6h2.4M1.2 10h2.4M12.4 6h2.4M12.4 10h2.4" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>'},
  copilot:{label:'Copilot',title:'GitHub Copilot CLI session',icon:'<svg viewBox="0 0 16 16" aria-hidden="true"><rect x="1.4" y="4.2" width="13.2" height="8.6" rx="4.1" fill="none" stroke="currentColor" stroke-width="1.6"/><circle cx="5.6" cy="8.5" r="1.25" fill="currentColor"/><circle cx="10.4" cy="8.5" r="1.25" fill="currentColor"/><path d="M8 4.2V2" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>'}
 };
 // The program of the session open, for words that name it.
-function who(){const c=cards.get(histSession);return c&&c.session&&c.session.provider==='copilot'?'Copilot':'Claude'}
-function whoCode(){return who()==='Copilot'?'Copilot':'Claude Code'}
+function who(){const c=cards.get(histSession),p=c&&c.session&&c.session.provider;return p==='copilot'?'Copilot':p==='local'?'Local model':'Claude'}
+function whoCode(){return who()==='Claude'?'Claude Code':who()==='Copilot'?'Copilot':'Bullpen'}
 function providerOf(s){return PROVIDERS[s&&s.provider]?s.provider:'claude'}
 function provBadge(node,s){
  const p=providerOf(s),v=PROVIDERS[p];
@@ -9279,6 +9577,7 @@ function showUsage(){
  const box=$('histUsage');box.replaceChildren();
  const c=cards.get(histSession),s=c&&c.session;
  if(!s)return;
+ if(s.provider==='local')return;
  if(s.provider==='copilot'){
   const u=s.usage;if(!u)return;
   const used=el('span','',box);used.append('used ');el('b','',used,u.credits+' credits');
@@ -9316,7 +9615,7 @@ function update(c,s){
  const bg=s.background||[],waiting=waitsOnTasks(s);
  const cls=s.status==='busy'||waiting?'busy':s.status==='idle'?'idle':'other';
  c.session=s;
- c.hbtn.textContent=s.hosted?'Reply':'History';
+ c.hbtn.textContent=s.hosted||s.provider==='local'?'Reply':'History';
  if(histSession===s.id){updateFoot(s);showUsage()}
  const needs=s.attention&&s.attention.kind!=='done';
  c.root.className='card '+cls+(needs?' needs':'')+' p-'+providerOf(s);
@@ -10040,6 +10339,19 @@ function modelTitle(s){
  if(s.model!==s.modelNow&&s.modelNow)return 'Opus to plan, Sonnet to do the work. Answering now: '+s.modelNow;
  return 'The model this session is using';
 }
+// A local model session has no terminal: it's replied to, interrupted and ended through its agent.
+function localFoot(s){
+ for(const id of ['histTerm','histAdopt','histAllow','histAuto','histRefresh','screen'])$(id).hidden=true;
+ $('histEnd').hidden=false;$('replyForm').hidden=false;answerFor=null;
+ const busy=s.status==='busy';
+ $('replySend').textContent='Send';
+ $('replyText').placeholder=busy?'It\u2019s answering. You can type the next message now and send it when it\u2019s done.':'Reply\u2026 (Enter to send, Shift+Enter for a new line)';
+ $('replyNote').textContent='This model runs on your computer. It can read files in this folder, but can\u2019t change them or run commands.';
+ const want=busy?'busy':'';
+ if(want===keysFor)return;
+ keysFor=want;$('keys').replaceChildren();
+ if(busy)keyButton('Interrupt','deny',{action:'interrupt'});
+}
 function updateFoot(s){
  renderQueue(s);
  renderFailure(s);
@@ -10055,6 +10367,10 @@ function updateFoot(s){
  renderStarted(started);
  if(agentCount!==total){agentCount=total;layoutPreview()}
  $('histName').textContent=s.name;provBadge($('histProv'),s);
+ const local=s.provider==='local';
+ $('replyAttach').hidden=local;
+ $('replyCamera').hidden=local||!matchMedia('(pointer:coarse)').matches;
+ if(local){localFoot(s);return}
  const a=s.attention||{},permission=s.status==='waiting'&&a.kind==='permission',waiting=s.status==='waiting'&&!s.panel;
  $('histTerm').hidden=!(s.hosted||s.job);
  $('histAdopt').hidden=!(s.provider==='copilot'&&!s.hosted&&s.client==='github/cli'&&s.status==='idle');
@@ -10695,7 +11011,7 @@ async function loadHistory(){
   if(!h.unchanged){histRev=h.rev;renderHistory(h);renderChanges(h.changes);renderRequests(h.requests||[]);renderBtw(h.btw||[],h.commands||[]);renderContext(h.context)}
   const s=cards.get(id)&&cards.get(id).session;
   let live=null;
-  if(s&&s.hosted&&(s.status==='waiting'||s.status==='busy'||s.panel)){
+  if(s&&(s.hosted||s.provider==='local')&&(s.status==='waiting'||s.status==='busy'||s.panel)){
    const sr=await fetch('/api/screen?id='+encodeURIComponent(id),{cache:'no-store'});
    if(sr.ok&&id===histSession){
     const shot=await sr.json();live=shot.live;
@@ -11152,6 +11468,7 @@ $('replyText').addEventListener('keydown',e=>{
 });
 const NEW_MODES={
  claude:[['manual','Ask me first'],['acceptEdits','Accept file edits automatically'],['plan','Plan only'],['auto','Auto (Claude Code decides what needs asking)']],
+ local:[['read','Read only']],
  copilot:[['manual','Ask me first'],['plan','Plan first (works out a plan for you to review before it changes anything)'],['allow-all','Allow everything (all tools, paths and URLs)'],['autopilot','Autopilot (works on its own, with everything allowed)']]
 };
 // The model and Chrome choices are Claude Code's, and each program has its own permission choices.
@@ -11159,9 +11476,33 @@ function setProgram(){
  const p=$('newProg').value,was=$('newMode').value;
  $('newMode').replaceChildren(...NEW_MODES[p].map(([value,text])=>{const o=document.createElement('option');o.value=value;o.textContent=text;return o}));
  if(NEW_MODES[p].some(m=>m[0]===was))$('newMode').value=was;
- $('newModelRow').hidden=p==='copilot';
+ $('newModelRow').hidden=p!=='claude';
  $('newCopilotModelRow').hidden=p!=='copilot';
+ $('newLocalBox').hidden=$('newLocalNote').hidden=p!=='local';
+ $('newModeRow').hidden=$('newNote').hidden=p==='local';
+ if(p==='local')loadLocal();
 }
+const gigabytes=n=>(n/1073741824).toFixed(1)+' GB';
+let localTimer=0;
+// The model files on this computer, and whether llama.cpp, which runs them, is there yet.
+async function loadLocal(){
+ clearTimeout(localTimer);
+ let d;
+ try{const r=await fetch('/api/local',{cache:'no-store'});if(!r.ok)return;d=await r.json()}catch(e){return}
+ const list=$('newLocalModel');
+ let chosen=list.value;
+ if(!chosen)try{chosen=localStorage.getItem('newLocalModel')||''}catch(e){}
+ list.replaceChildren(...(d.models.length?d.models:[{path:'',name:'No model files found',size:0}]).map(m=>{
+  const o=el('option','',null,m.size?m.name+' ('+gigabytes(m.size)+')':m.name);o.value=m.path;o.title=m.path;return o}));
+ if(d.models.some(m=>m.path===chosen))list.value=chosen;
+ const i=d.install;
+ $('newEngine').hidden=d.installed;
+ $('newEngineGet').hidden=i.running||!d.download;
+ $('newEngineText').textContent=i.running?'Downloading llama.cpp: '+Math.floor(100*i.done/(i.total||1))+'% of '+gigabytes(i.total):
+  i.problem||(d.download?'llama.cpp runs the model, and isn\u2019t installed yet. Bullpen can download it from its GitHub releases ('+gigabytes(d.download)+') and check it.':'There\u2019s no download of llama.cpp for this computer.');
+ if(!d.installed&&$('newDlg').open&&$('newProg').value==='local')localTimer=setTimeout(loadLocal,i.running?1000:5000);
+}
+$('newEngineGet').addEventListener('click',async()=>{$('newErr').textContent='';const d=await post('local-install',{});if(d.error)$('newErr').textContent=d.error;loadLocal()});
 $('newProg').addEventListener('change',setProgram);
 let trustAsked=null;
 function askTrust(cwd){
@@ -11175,12 +11516,12 @@ async function startNew(trust){
  start.disabled=yes.disabled=true;start.textContent=yes.textContent='Starting…';$('newErr').textContent='';
  try{
   const r=await fetch('/api/sessions/new',{method:'POST',headers:{'Content-Type':'application/json'},
-   body:JSON.stringify({provider:$('newProg').value,cwd:$('newCwd').value,prompt:$('newPrompt').value,name:$('newName').value,mode:$('newMode').value,model:$('newProg').value==='copilot'?$('newCopilotModel').value.trim():$('newModel').value,trust})});
+   body:JSON.stringify({provider:$('newProg').value,cwd:$('newCwd').value,prompt:$('newPrompt').value,name:$('newName').value,mode:$('newMode').value,model:$('newProg').value==='copilot'?$('newCopilotModel').value.trim():$('newProg').value==='local'?$('newLocalPath').value.trim()||$('newLocalModel').value:$('newModel').value,trust})});
   const d=await r.json().catch(()=>({error:'Unexpected response (HTTP '+r.status+').'}));
   if(d.needsTrust){askTrust(d.cwd);return}
   askTrust(null);
   if(!r.ok){$('newErr').textContent=d.error||'Could not start the session.';return}
-  try{localStorage.setItem('newProg',$('newProg').value);if($('newProg').value==='copilot')localStorage.setItem('newCopilotModel',$('newCopilotModel').value.trim());if($('newProg').value==='claude'){localStorage.setItem('newModel',$('newModel').value)}}catch(e){}  // Offered again next time.
+  try{localStorage.setItem('newProg',$('newProg').value);if($('newProg').value==='local')localStorage.setItem('newLocalModel',$('newLocalModel').value);if($('newProg').value==='copilot')localStorage.setItem('newCopilotModel',$('newCopilotModel').value.trim());if($('newProg').value==='claude'){localStorage.setItem('newModel',$('newModel').value)}}catch(e){}  // Offered again next time.
   $('newPrompt').value='';$('newName').value='';$('newDlg').close();
   refresh();
  }catch(err){$('newErr').textContent='Lost connection to claude-monitor.'}
@@ -11189,7 +11530,7 @@ async function startNew(trust){
 $('new').addEventListener('click',()=>{$('newErr').textContent='';
  try{const p=localStorage.getItem('newProg');if(p&&NEW_MODES[p])$('newProg').value=p;$('newCopilotModel').value=localStorage.getItem('newCopilotModel')||''}catch(e){}
  setProgram();
- try{const m=localStorage.getItem('newModel');if(m!==null&&[...$('newModel').options].some(o=>o.value===m))$('newModel').value=m}catch(e){}askTrust(null);loadFolders();$('newDlg').showModal();$('newCwd').focus()});
+ try{const m=localStorage.getItem('newModel');if(m!==null&&[...$('newModel').options].some(o=>o.value===m))$('newModel').value=m}catch(e){}askTrust(null);loadFolders();$('newDlg').showModal();if($('newProg').value==='local')loadLocal();$('newCwd').focus()});
 $('newCancel').addEventListener('click',()=>$('newDlg').close());
 // An approval is for the path it named, so changing the path takes it back.
 $('newCwd').addEventListener('input',()=>askTrust(null));
@@ -11668,6 +12009,8 @@ def run_web(monitor, port, open_browser, app_browser_command=None, browser_pid=N
                     self.send_json(404, {"error": "That session is no longer running."})
                 else:
                     self.send_json(200, {"commands": commands})
+            elif parts.path == "/api/local":
+                self.send_json(200, bullpen_local.overview())
             elif parts.path == "/api/folders":
                 self.send_json(200, {"folders": trusted_folders(), "copilotModels": copilot_model_names()})
             elif parts.path == "/api/camera/whole":
@@ -11730,7 +12073,11 @@ def run_web(monitor, port, open_browser, app_browser_command=None, browser_pid=N
             elif parts.path == "/api/screen":
                 session_id = query.get("id", [""])[0]
                 session = next((s for s in monitor.snapshot()["sessions"] if s["id"] == session_id), None)
-                if session and session["hosted"]:
+                if session and session["provider"] == "local":
+                    said = bullpen_local.live_text(session_id)  # What the model has written of the reply it's on.
+                    self.send_json(200, {"screen": "", "live": {"head": "", "lines": said.split("\n") if said else []},
+                                         "options": [], "panel": None})
+                elif session and session["hosted"]:
                     screen = session_screen(session["tmux"])
                     self.send_json(200, {"screen": screen, "live": live_activity(screen), "options": menu_options(screen),
                                          "panel": command_panel(screen, session.get("provider") == "copilot")})
@@ -11759,8 +12106,8 @@ def run_web(monitor, port, open_browser, app_browser_command=None, browser_pid=N
                 self.send_json(200, {"code": code})
                 return
             action = POST_ROUTES.get(self.path)
-            if self.on_phone and action is set_phone:
-                self.respond(403, "text/plain", b"forbidden")  # Only this computer turns phone access on or off.
+            if self.on_phone and action in (set_phone, install_engine):
+                self.respond(403, "text/plain", b"forbidden")  # Only this computer turns phone access on or installs programs.
                 return
             if not action:
                 self.respond(404, "text/plain", b"not found")
@@ -12559,6 +12906,8 @@ def main():
     parser.add_argument("--adopt-worker", help=argparse.SUPPRESS)
     parser.add_argument("--setup", action="store_true", help="add this app's hooks (and a status line, if none) to Claude Code")
     parser.add_argument("--session-host", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--local-agent", metavar="ID", help=argparse.SUPPRESS)
+    parser.add_argument("--local-models", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--version", action="version", version=f"bullpen {APP_VERSION}")
     args = parser.parse_args()
     if args.hook:
@@ -12583,6 +12932,10 @@ def main():
         return run_adopt_worker(args.adopt_worker)
     if args.session_host:
         return run_session_host()
+    if args.local_agent:
+        return bullpen_local.run_agent(args.local_agent)
+    if args.local_models:
+        return bullpen_local.run_manager()
     wait_for_port = args.wait_for_port
     if WINDOWS and FROZEN and not (args.web or args.once):
         args.app = True  # There is no terminal view in the Windows build.
@@ -12590,12 +12943,6 @@ def main():
     os.environ["PATH"] += os.pathsep + os.path.expanduser("~/.local/bin")
     if WINDOWS:
         os.environ["PATH"] += os.pathsep + os.path.expanduser(r"~\.local\bin")
-    if not shutil.which("claude"):
-        if args.app:
-            desktop_notify("Bullpen can't open", "Claude Code (claude) wasn't found.", True)
-            if WINDOWS:
-                message_box("Bullpen", "Claude Code (claude) wasn't found. Install it, then open this app again.")
-        sys.exit("claude-monitor: `claude` was not found on PATH")
     if args.app:
         run_setup(verbose=False)
     monitor = Monitor()

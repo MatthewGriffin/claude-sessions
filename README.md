@@ -9,14 +9,17 @@ It was called Claude Sessions until it learned to watch Copilot too. Its program
 repository keep the old names (`claude-monitor`, `claude-sessions-windows-<version>`) for now, so that copies
 already installed can keep updating themselves.
 
-It's one Python file (`claude-monitor`) that serves its page on `127.0.0.1` and opens it in a
-Chromium-family browser's app window.
+It's a Python app (`claude-monitor`, with local model sessions in `bullpen_local.py`; the Linux release is the two
+in one file) that serves its page on `127.0.0.1` and opens it in a Chromium-family browser's app window.
+It can also run [sessions with a model on your own computer](#local-model-sessions), which need no other
+AI program or account.
 
 ## Install
 
 ### Linux
 
-Needs Python 3.10 or newer, `tmux`, Claude Code (`claude`) and Chromium, Chrome or Brave.
+Needs Python 3.10 or newer and Chromium, Chrome or Brave. Claude Code sessions also need Claude Code (`claude`)
+and `tmux`.
 
 ```sh
 curl -fLo ~/.local/bin/claude-monitor https://github.com/MatthewGriffin/claude-sessions/releases/latest/download/claude-monitor
@@ -33,7 +36,7 @@ about it the first time a preview is linked to its session.
 
 ### Windows
 
-Needs Claude Code's native install (`claude.exe`) and Microsoft Edge, Chrome or Brave.
+Needs Microsoft Edge, Chrome or Brave. Claude Code sessions also need Claude Code's native install (`claude.exe`).
 
 Download `claude-sessions-windows-<version>.exe` from the [latest release](https://github.com/MatthewGriffin/claude-sessions/releases/latest)
 and open it. It runs from where it is, adds **Bullpen** to the Start menu, sets up Claude Code's
@@ -101,6 +104,33 @@ idle, **Move into app** ends the copy in its terminal and carries on with the sa
 Not done for Copilot: the **started by** links between sessions (Claude's don't work on Windows either, and
 Copilot sets nothing for them to read), and the guard that stops a session launching an emulator without
 `-no-window`, which is a Claude Code hook.
+
+## Local model sessions
+
+**New session**, then **Local model**, runs a model on your own computer, with Bullpen itself as the coding agent.
+No other AI program, account or subscription is involved, and nothing you or the model write is sent anywhere.
+
+**This first version only reads.** The model can list, search and read the files in the folder you choose, and
+answer questions about them. It can't change a file, run a command or use the internet, and it can't read
+outside that folder, including through links that point out of it.
+
+- **The model** is a `.gguf` file you already have. Bullpen lists those in LM Studio's download folders, in
+  `~/.claude/monitor/local/models`, and in any folders listed as `model_folders` in
+  `~/.claude/monitor/local/settings.json`; or type a file's path. It must be a chat model that can use tools.
+  Bullpen doesn't download models yet.
+- **llama.cpp** runs it. The first time, **Download llama.cpp** fetches a fixed version from its GitHub releases
+  and checks each file against a known checksum: the CUDA build on Windows with an NVIDIA GPU (about 0.7 GB),
+  otherwise the Vulkan build (about 40 MB). Only the computer running Bullpen can start that download. To use
+  your own, set `llama_server` in `settings.json` to its path.
+- **Memory:** sessions share one loaded model, one at a time. Bullpen checks there's enough free memory before
+  loading it and unloads it after 10 minutes without use. The server listens on `127.0.0.1` only, with a new key
+  each time.
+- **In a session** you can reply, watch the reply being written, **Interrupt** it, rename the session and end it.
+  Sessions keep going while the app restarts or updates. Ended ones are under Previous sessions, with their
+  conversation, until you forget them.
+- **Length:** a model is loaded with room for 16,000 tokens (`context` in `settings.json` changes it). Reading
+  files fills that quickly, and a full conversation can't be shortened yet: start a new session.
+- Small models make mistakes. Check what one tells you.
 
 ## 3D printer cameras
 
