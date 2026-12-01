@@ -1773,7 +1773,7 @@ class StartedSessionTests(unittest.TestCase):
     def test_never_remembered(self):
         monitor = app.Monitor()
         saved = {}
-        known = {"remember": True, "sessions": {"test": {"id": "test", "seen": time.time()}}}
+        known = {"remember": True, "sessions": {"test": {"id": "test", "seen": time.time()}}, "hidden": [], "children": {}}
         monitor.transcripts = {"lead": types.SimpleNamespace(path="/x/lead.jsonl", permission_mode="", resume_model=None),
                                "test": types.SimpleNamespace(path="/x/test.jsonl", permission_mode="", resume_model=None)}
         sessions = [{"id": "lead", "name": "Lead", "cwd": "/x", "title": "", "startedBy": None},
@@ -1781,6 +1781,51 @@ class StartedSessionTests(unittest.TestCase):
         with mock.patch.object(app, "read_known", lambda: known), mock.patch.object(app, "write_known", saved.update):
             monitor._update_known(sessions)
         self.assertEqual(set(saved["sessions"]), {"lead"})
+
+    def test_a_child_outliving_its_starter_stays_out_of_the_history(self):
+        saved = app.KNOWN_FILE
+        app.KNOWN_FILE = os.path.join(tempfile.mkdtemp(dir=CONFIG), "known.json")
+        self.addCleanup(setattr, app, "KNOWN_FILE", saved)
+        def path(name, entrypoint="cli"):
+            file = os.path.join(tempfile.mkdtemp(dir=CONFIG), name + ".jsonl")
+            with open(file, "w") as handle:
+                handle.write(json.dumps({"type": "user", "entrypoint": entrypoint}) + "\n")
+            return file
+        monitor = app.Monitor()
+        for name in ("lead", "child", "program"):
+            entrypoint = "sdk-cli" if name == "program" else "cli"
+            monitor.transcripts[name] = types.SimpleNamespace(path=path(name, entrypoint), permission_mode="", resume_model=None, entrypoint=entrypoint)
+        def session(sid, pid, hosted=False):
+            return {"id": sid, "name": sid, "cwd": CONFIG, "title": "", "pid": pid, "status": "idle", "hosted": hosted,
+                    "tmux": sid if hosted else None}
+        links = {20: (10, "lead")}
+        with mock.patch.object(app, "started_by", lambda pid: links.get(pid)):
+            both = [session("lead", 10, True), session("child", 20), session("program", 30)]
+            app.link_started_sessions(both)
+            monitor._update_known(both)
+            alone = [session("child", 20)]  # The starter has ended.
+            app.link_started_sessions(alone)
+            self.assertEqual((alone[0]["startedBy"], alone[0]["childOf"]), (None, "lead"))
+            monitor._update_known(alone)
+        links.clear()
+        monitor._update_known(alone)  # Even with nothing left to tell by.
+        monitor._update_known([])
+        self.assertEqual([p["id"] for p in monitor.previous], ["lead"])
+        self.assertEqual(set(app.read_known()["children"]), {"child"})
+        app.forget_session(types.SimpleNamespace(lock=threading.RLock()), {"id": "lead"})
+        self.assertEqual((app.read_known()["sessions"], app.read_known()["children"]), ({}, {}))
+
+    def test_one_a_program_ran_that_was_already_remembered_is_not_offered(self):
+        saved = app.KNOWN_FILE
+        app.KNOWN_FILE = os.path.join(tempfile.mkdtemp(dir=CONFIG), "known.json")
+        self.addCleanup(setattr, app, "KNOWN_FILE", saved)
+        file = os.path.join(tempfile.mkdtemp(dir=CONFIG), "old.jsonl")
+        with open(file, "w") as handle:
+            handle.write('{"type": "queue-operation"}\n{"type": "user", "entrypoint": "sdk-cli"}\n')
+        app.write_known({"remember": True, "sessions": {"old": {"id": "old", "path": file, "seen": time.time()}}})
+        monitor = app.Monitor()
+        monitor._update_known([])
+        self.assertEqual(monitor.previous, [])
 
     @unittest.skipIf(sys.platform == "win32", "reads /proc")
     def test_reads_this_process(self):

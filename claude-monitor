@@ -111,6 +111,7 @@ KNOWN_FILE = os.path.join(MONITOR_DIR, "known_sessions.json")
 RETRY_GRACE_SECONDS = 90
 ARRIVAL_TIMEOUT_SECONDS = 30
 MAX_KNOWN_SESSIONS = 60
+MAX_KNOWN_CHILDREN = 500  # Sessions noted as started by another, so they are never offered as previous ones.
 GIT_STATE_SECONDS = 5
 GIT_TIMEOUT_SECONDS = 3
 MAX_GIT_FILES = 200
@@ -389,10 +390,40 @@ def read_known():
         with open(KNOWN_FILE) as handle:
             known = json.load(handle)
         hidden = known.get("hidden", [])
+        children = known.get("children", {})
         return {"remember": bool(known["remember"]), "sessions": dict(known["sessions"]),
-                "hidden": [h for h in hidden if isinstance(h, str)] if isinstance(hidden, list) else []}
+                "hidden": [h for h in hidden if isinstance(h, str)] if isinstance(hidden, list) else [],
+                "children": {k: v for k, v in children.items() if isinstance(v, dict)} if isinstance(children, dict) else {}}
     except (OSError, ValueError, KeyError, TypeError):
-        return {"remember": True, "sessions": {}, "hidden": []}
+        return {"remember": True, "sessions": {}, "hidden": [], "children": {}}
+
+
+def is_run_by_program(entrypoint):
+    """Whether Claude Code was run by a program, as with "claude -p" or the Agent SDK, rather than used by someone."""
+    return str(entrypoint).startswith("sdk")
+
+
+entrypoints = {}  # Transcript path -> how its session was run, which never changes.
+
+
+def transcript_entrypoint(path):
+    """How the session of a transcript was run, from the first of its lines to say."""
+    if path not in entrypoints:
+        found = ""
+        with contextlib.suppress(OSError):
+            with open(path, "rb") as handle:
+                for _ in range(50):
+                    line = handle.readline(1024 * 1024)
+                    if not line:
+                        break
+                    with contextlib.suppress(ValueError, AttributeError):
+                        found = str(json.loads(line).get("entrypoint") or "")
+                    if found:
+                        break
+        if not found:
+            return ""  # Too new to say yet.
+        entrypoints[path] = found
+    return entrypoints[path]
 
 
 def write_known(known):
@@ -459,6 +490,7 @@ class Transcript:
         self.context = 0
         self.actions = collections.deque(maxlen=8)
         self.pending = {}
+        self.entrypoint = ""  # How Claude Code was run: "cli" by someone, "sdk-..." by a program.
         self.permission_mode = ""
         self.failure = None  # The API error that ended the last turn, until something follows it.
         self.human_messages = 0
@@ -512,6 +544,8 @@ class Transcript:
                     continue
 
     def _ingest(self, entry):
+        if entry.get("entrypoint") and not self.entrypoint:
+            self.entrypoint = str(entry["entrypoint"])
         kind = entry.get("type")
         if kind in ("user", "system") and not entry.get("isSidechain") and not self.is_subagent:
             change = model_change_in(entry)
@@ -788,6 +822,7 @@ def link_started_sessions(sessions):
     for session in sessions:
         session.setdefault("started", [])
         session["startedBy"] = None
+        session["childOf"] = None  # Its starter's id, kept even once the starter has ended.
     # The terminal each was found in. A session started from another's shell is found in that one's terminal.
     terminals = {s["id"]: s.get("tmux") for s in sessions}
     for session in sessions:
@@ -795,13 +830,20 @@ def link_started_sessions(sessions):
         if not link:
             continue
         parent = by_pid.get(link[0]) or by_id.get(link[1])
-        if not parent or parent is session:
+        if parent is session or (not parent and link[1] in ("", session["id"])):
+            continue
+        if not parent:
+            # Its starter has ended, so it isn't shown there, but it still belongs to it. In the app's terminal,
+            # only one running in its starter's (named after it) is a child.
+            if not session.get("hosted") or session.get("tmux") == link[1]:
+                session["childOf"] = link[1]
             continue
         if session.get("hosted"):
             if terminals[parent["id"]] != terminals[session["id"]]:
                 continue  # In a terminal of its own, so the app started it: it's the user's, whatever its environment says.
             # The terminal is its starter's. Anything typed for this one would land there, and ending it would end both.
             session["hosted"], session["tmux"] = False, None
+        session["childOf"] = parent["id"]
         session["startedBy"] = {"id": parent["id"], "name": parent["name"]}
         parent["started"].append({"id": session["id"], "name": session["name"], "status": session["status"],
                                   "now": session.get("now", ""), "last": (session.get("actions") or [""])[0],
@@ -1062,17 +1104,23 @@ class Monitor:
             del entries[sid]
             changed = True
         self.retired_ids = set()
+        children = known["children"]
         for session in sessions:
             if session.get("provider") == "copilot":
                 if session["id"] in known["hidden"]:  # Running again, so it's offered again if it is interrupted.
                     known["hidden"] = [h for h in known["hidden"] if h != session["id"]]
                     changed = True
                 continue
-            if session.get("startedBy"):
-                # Started by another session to be thrown away once it reports back: never offered again.
+            transcript = self.transcripts.get(session["id"])
+            parent = session.get("childOf") or (session.get("startedBy") or {}).get("id")
+            if parent and now - children.get(session["id"], {}).get("seen", 0) >= KNOWN_TOUCH_SECONDS:
+                # Noted for good: once its starter ends there may be nothing left to tell that it was one's child.
+                children[session["id"]] = {"parent": parent, "seen": now}
+                changed = True
+            if parent or session["id"] in children or (transcript and is_run_by_program(getattr(transcript, "entrypoint", ""))):
+                # Started by another session or a program, to do a job and end: never offered again.
                 changed = entries.pop(session["id"], None) is not None or changed
                 continue
-            transcript = self.transcripts.get(session["id"])
             if not transcript or not transcript.path:
                 continue
             old = entries.get(session["id"], {})
@@ -1088,12 +1136,16 @@ class Monitor:
         expired = [sid for sid, e in entries.items() if now - e.get("seen", 0) > KNOWN_KEEP_SECONDS]
         for sid in expired + sorted(entries, key=lambda s: entries[s].get("seen", 0))[:-MAX_KNOWN_SESSIONS]:
             changed = entries.pop(sid, None) is not None or changed
+        old_children = [sid for sid, e in children.items() if now - e.get("seen", 0) > KNOWN_KEEP_SECONDS]
+        for sid in old_children + sorted(children, key=lambda s: children[s].get("seen", 0))[:-MAX_KNOWN_CHILDREN]:
+            changed = children.pop(sid, None) is not None or changed
         if changed:
             write_known(known)
         self.chosen_models = {sid: e["model"] for sid, e in entries.items() if isinstance(e.get("model"), str)}
         live = {s["id"] for s in sessions}
         previous = [{k: e.get(k) for k in ("id", "name", "cwd", "title", "seen")}
-                    for sid, e in entries.items() if sid not in live and os.path.exists(e.get("path", ""))]
+                    for sid, e in entries.items() if sid not in live and os.path.exists(e.get("path", ""))
+                    and not is_run_by_program(transcript_entrypoint(e["path"]))]
         copilot = [p for p in copilot_previous_sessions() if p["id"] not in live and p["id"] not in known["hidden"]][:COPILOT_PREVIOUS_MAX]
         self.previous = sorted(previous + copilot, key=lambda e: e["seen"], reverse=True)
 
@@ -5823,6 +5875,13 @@ def forget_session(monitor, request):
     with monitor.lock:
         known = read_known()
         known["sessions"].pop(session_id, None)
+        # What it started goes with it, and what those started.
+        family = [session_id]
+        for parent in family:
+            family += [sid for sid, e in known["children"].items() if e.get("parent") == parent and sid not in family]
+        for sid in family[1:]:
+            known["sessions"].pop(sid, None)
+            del known["children"][sid]
         if SESSION_ID.match(session_id) and os.path.isdir(os.path.join(COPILOT_STATE_DIR, session_id)) and session_id not in known["hidden"]:
             known["hidden"] = [*known["hidden"], session_id][-500:]
         write_known(known)
@@ -5835,7 +5894,7 @@ def set_remember(monitor, request):
         known = read_known()
         known["remember"] = bool(request.get("on"))
         if not known["remember"]:
-            known["sessions"], known["hidden"] = {}, []
+            known["sessions"], known["hidden"], known["children"] = {}, [], {}
         write_known(known)
     return True, "Saved."
 
