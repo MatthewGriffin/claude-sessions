@@ -50,6 +50,7 @@ def load(path, name):
 
 CONFIG = tempfile.mkdtemp(prefix="claude-sessions-test-")
 os.environ["CLAUDE_CONFIG_DIR"] = CONFIG
+os.environ["CLAUDE_SESSIONS_NO_MENU"] = "1"  # Setup runs in tests must leave the real applications menu alone.
 os.environ["COPILOT_HOME"] = tempfile.mkdtemp(prefix="copilot-sessions-test-")  # So no test sees the real Copilot sessions.
 os.environ["CLAUDE_SESSIONS_TMUX_SOCKET"] = "claude-sessions-test-" + secrets.token_hex(4)
 os.environ["CLAUDE_SESSIONS_HOST_PORT"] = str(18000 + secrets.randbelow(2000))
@@ -2012,7 +2013,7 @@ class EmulatorGuardTests(unittest.TestCase):
                 handle.write('{"note": "a \u2014 b"}\n')
             with mock.patch.object(app, "SETTINGS_FILE", os.path.join(folder, "settings.json")), \
                     mock.patch.object(app, "CONFIG_DIR", folder), mock.patch.object(app, "WINDOWS", False), \
-                    mock.patch.object(app.os.path, "exists", lambda path: True if "applications" in str(path) else os.path.lexists(path)):
+                    mock.patch.dict(os.environ, {"HOME": folder}):  # The applications menu entry goes in here, not the real one.
                 for _ in range(2):
                     app.run_setup(verbose=False)
                 with open(os.path.join(folder, "settings.json"), encoding="utf-8") as handle:
@@ -5263,3 +5264,36 @@ class AgentMessageTests(unittest.TestCase):
     def test_your_own_paste_of_one_stays_yours(self):
         messages = self.read({"type": "user", "uuid": "1", "message": {"role": "user", "content": "look:\n" + self.TAGGED}})
         self.assertEqual([m["role"] for m in messages], ["you"])
+
+
+@unittest.skipIf(WINDOWS, "the applications menu is a Linux thing")
+class MenuEntryTests(unittest.TestCase):
+    def setUp(self):
+        self.home = tempfile.mkdtemp(prefix="claude-sessions-home-")
+        self.addCleanup(shutil.rmtree, self.home, ignore_errors=True)
+        patcher = mock.patch.dict(os.environ, {"HOME": self.home})
+        patcher.start()
+        os.environ.pop("CLAUDE_SESSIONS_NO_MENU", None)
+        self.addCleanup(patcher.stop)
+        self.launcher = os.path.join(self.home, ".local/share/applications/claude-sessions.desktop")
+
+    def test_added_then_left_alone(self):
+        self.assertIn("Added", app.install_menu_entry())
+        self.assertIn(f"Name={app.APP_NAME}\n", open(self.launcher).read())
+        self.assertEqual(app.install_menu_entry(), "")
+
+    def test_an_entry_from_before_the_rename_is_brought_up_to_date(self):
+        os.makedirs(os.path.dirname(self.launcher))
+        with open(self.launcher, "w") as handle:
+            handle.write("[Desktop Entry]\nType=Application\nName=Claude Sessions\nExec=/x/claude-monitor --app\nStartupWMClass=claude-sessions\n")
+        self.assertIn("Updated", app.install_menu_entry())
+        text = open(self.launcher).read()
+        self.assertIn(f"Name={app.APP_NAME}\n", text)
+        self.assertNotIn("Claude Sessions", text)
+
+    def test_another_programs_entry_is_not_touched(self):
+        os.makedirs(os.path.dirname(self.launcher))
+        with open(self.launcher, "w") as handle:
+            handle.write("[Desktop Entry]\nName=Mine\nExec=other\n")
+        self.assertEqual(app.install_menu_entry(), "")
+        self.assertIn("Name=Mine", open(self.launcher).read())

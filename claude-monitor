@@ -12405,24 +12405,43 @@ def run_setup(verbose=True):
     if install_adopt_skill():
         say(f"Added the /to-app skill ({ADOPT_SKILL}).")
     if not WINDOWS and not FROZEN:
-        applications = os.path.expanduser("~/.local/share/applications")
-        icons = os.path.expanduser("~/.local/share/icons/hicolor/scalable/apps")
-        launcher = os.path.join(applications, "claude-sessions.desktop")
-        if not os.path.exists(launcher):
-            os.makedirs(applications, exist_ok=True)
-            os.makedirs(icons, exist_ok=True)
-            with open(os.path.join(icons, "claude-sessions.svg"), "w") as handle:
-                handle.write(icon_svg())
-            with open(launcher, "w") as handle:
-                handle.write(
-                    "[Desktop Entry]\nType=Application\nName=Bullpen\nGenericName=Session Monitor\n"
-                    "Comment=Watch and start your Claude Code and GitHub Copilot CLI sessions\n"
-                    f"Exec={command_line([SCRIPT_PATH])} --app\nIcon=claude-sessions\nTerminal=false\n"
-                    "Categories=Development;\nKeywords=claude;copilot;sessions;agents;monitor;\n"
-                    f"StartupWMClass={APP_CLASS}\nStartupNotify=true\n"
-                )
-            say(f"Added Bullpen to the applications menu ({launcher}).")
+        say_menu = install_menu_entry()
+        if say_menu:
+            say(say_menu)
     return 0
+
+
+def install_menu_entry():
+    """Add Bullpen to the applications menu, or bring this app's own entry (and icon) up to date, such as after
+    a rename. Returns what was done, or "". Another program's entry that happens to share the file name is left alone."""
+    if os.environ.get("CLAUDE_SESSIONS_NO_MENU"):
+        return ""  # Set by the tests, which must not change the real menu.
+    applications = os.path.expanduser("~/.local/share/applications")
+    icons = os.path.expanduser("~/.local/share/icons/hicolor/scalable/apps")
+    launcher = os.path.join(applications, "claude-sessions.desktop")
+    icon = os.path.join(icons, "claude-sessions.svg")
+    entry = (
+        f"[Desktop Entry]\nType=Application\nName={APP_NAME}\nGenericName=Session Monitor\n"
+        "Comment=Watch and start your Claude Code and GitHub Copilot CLI sessions\n"
+        f"Exec={command_line([SCRIPT_PATH])} --app\nIcon=claude-sessions\nTerminal=false\n"
+        "Categories=Development;\nKeywords=claude;copilot;sessions;agents;monitor;bullpen;\n"
+        f"StartupWMClass={APP_CLASS}\nStartupNotify=true\n")
+    try:
+        with open(launcher, encoding="utf-8") as handle:
+            current = handle.read()
+    except FileNotFoundError:
+        current = None
+    except OSError:
+        return ""
+    if current is not None and (current == entry or f"StartupWMClass={APP_CLASS}" not in current):
+        return ""
+    os.makedirs(applications, exist_ok=True)
+    os.makedirs(icons, exist_ok=True)
+    with open(icon, "w", encoding="utf-8") as handle:
+        handle.write(icon_svg())
+    with open(launcher, "w", encoding="utf-8") as handle:
+        handle.write(entry)
+    return f"{'Added' if current is None else 'Updated'} {APP_NAME} in the applications menu ({launcher})."
 
 
 ADOPT_WAIT_SECONDS = 600  # How long to wait for the session's turn to end.
