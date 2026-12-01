@@ -91,7 +91,8 @@ or autopilot, with a model of your choice), a Copilot session can be driven like
   what fills it.
 
 **Earlier sessions** appear under Previous sessions and can be resumed (Copilot brings back the conversation,
-model and permissions). Forgetting one only hides it from the list.
+model and permissions). Forgetting one only hides it from the list, and **Clear older than…** does the same
+for all those last seen more than 1 day, 3 days, 1 week or 2 weeks ago.
 
 **Started in your own terminal**, a session is shown read-only. If it was started by the Copilot CLI and is
 idle, **Move into app** ends the copy in its terminal and carries on with the same session in the app, as

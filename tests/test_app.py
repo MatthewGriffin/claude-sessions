@@ -3433,6 +3433,23 @@ class CopilotPreviousSessionTests(unittest.TestCase):
         self.assertEqual(self.previous(), [])
         self.assertTrue(os.path.isfile(os.path.join(folder, "workspace.yaml")))
 
+    def test_clearing_old_ones_keeps_the_newer_and_deletes_nothing(self):
+        old = self.session("11111111-1111-1111-1111-111111111111", "old", ago=8 * 86400)
+        self.session("22222222-2222-2222-2222-222222222222", "new", ago=6 * 86400)
+        monitor = app.Monitor()
+        app._copilot_previous["at"] = 0
+        monitor._update_known([])
+        self.assertEqual(app.clear_old_sessions(monitor, {"days": 7}), (True, "Cleared 1."))
+        self.assertEqual([p["name"] for p in monitor.previous], ["new"])
+        self.assertEqual([p["name"] for p in self.previous()], ["new"])  # It stays cleared when read again.
+        self.assertTrue(os.path.isfile(os.path.join(old, "workspace.yaml")))
+
+    def test_clearing_needs_a_number_of_days(self):
+        self.session("11111111-1111-1111-1111-111111111111")
+        for days in (None, 0, -1, "7", True):
+            self.assertFalse(app.clear_old_sessions(app.Monitor(), {"days": days})[0], days)
+        self.assertEqual(len(self.previous()), 1)
+
     def test_nothing_is_offered_when_remembering_is_off(self):
         self.session("11111111-1111-1111-1111-111111111111")
         app.set_remember(app.Monitor(), {"on": False})
@@ -3688,6 +3705,21 @@ class CopilotAgentAndShellTests(unittest.TestCase):
     def start_agent(self, agent="a1", call="c1"):
         self.log(("tool.execution_start", {"toolCallId": call, "toolName": "task", "arguments": {"description": "Count files", "prompt": "Count them"}}),
                  ("subagent.started", {"toolCallId": call, "agentName": "general-purpose", "agentDisplayName": "file-counter", "agentDescription": "Count files", "model": "gpt-6-luna"}, {"agentId": agent}))
+
+    def test_the_answer_given_as_task_complete_is_a_reply(self):
+        answer = "**5 story points**\n\n- " + "both display and CSV macros " * 30
+        self.log(("user.message", {"content": "estimate it"}), ("assistant.turn_start", {}),
+                 ("assistant.message", {"content": ""}),
+                 ("tool.execution_start", {"toolCallId": "d1", "toolName": "task_complete", "arguments": {"summary": answer}}),
+                 ("tool.execution_complete", {"toolCallId": "d1", "success": True, "result": {"content": answer}}),
+                 ("session.task_complete", {"summary": answer}), ("assistant.turn_end", {}))
+        self.assertEqual([(m["role"], m["text"]) for m in self.reader().messages], [("you", "estimate it"), ("claude", answer.strip())])
+        self.assertTrue(self.transcript().text.startswith("**5 story points**"))
+
+    def test_an_answer_already_said_is_not_repeated(self):
+        self.log(("user.message", {"content": "do it"}), ("assistant.message", {"content": "All done."}),
+                 ("tool.execution_start", {"toolCallId": "d1", "toolName": "task_complete", "arguments": {"summary": "All done."}}))
+        self.assertEqual([m["role"] for m in self.reader().messages], ["you", "claude"])
 
     def test_a_subagent_is_seen_working_and_then_done(self):
         self.log(("user.message", {"content": "do it"}), ("assistant.turn_start", {}))
@@ -4764,6 +4796,14 @@ renderPrevious(sessions(25),true);const label=$('prevAll').textContent;$('prevAl
         self.assertEqual(out["label"], "Resume this page")
         self.assertEqual(out["asked"], [["Resume these 10 sessions? They stay idle until you message them.", "Resume this page"]])
 
+    def test_each_age_to_clear_says_how_many_it_would_take(self):
+        out = self.run_js("""
+const now=Date.now()/1000;renderPrevious([0.5,2,10,20].map((days,n)=>({id:'id'+n,name:'s'+n,cwd:'/work',seen:now-days*86400})),true);
+const choices=$('prevClear').children.map(o=>[o.textContent,o.disabled]);$('prevClear').value='7';
+$('prevClear').onchange().then(()=>console.log(JSON.stringify({choices,asked})))""")
+        self.assertEqual(out["choices"], [["Clear older than…", False], ["1 day (3)", False], ["3 days (2)", False], ["1 week (2)", False], ["2 weeks (1)", False]])
+        self.assertEqual(out["asked"], [["Clear 2 sessions last seen more than 1 week ago from this list? Their conversations are not deleted.", "Clear 2 sessions"]])
+
     def test_a_list_that_fits_on_one_page_asks_about_all_of_it(self):
         out = self.run_js("renderPrevious(sessions(7),true);$('prevAll').onclick().then(()=>console.log(JSON.stringify(asked)))")
         self.assertEqual(out, [["Resume all 7 sessions? They stay idle until you message them.", "Resume all"]])
@@ -4958,6 +4998,14 @@ class AgentMessageTests(unittest.TestCase):
         peer = {"kind": "peer", "from": "ade3"}
         messages = self.read({"type": "user", "uuid": "1", "origin": peer, "message": {"role": "user", "content": self.TAGGED}})
         self.assertEqual([m["role"] for m in messages], ["agent"])
+
+    def test_a_compaction_summary_is_folded_without_its_reminders(self):
+        summary = ("This session is being continued.\n\n<system-reminder>\n<tools-used-before-summary>Bash</tools-used-before-summary>\n"
+                   "</system-reminder>\nSummary:\n1. **Request**: a mention of <system-reminder> in a line stays.")
+        (message,) = self.read({"type": "user", "uuid": "1", "isCompactSummary": True, "isVisibleInTranscriptOnly": True,
+                                "message": {"role": "user", "content": summary}})
+        self.assertEqual((message["role"], message["title"]), ("agent", "Summary of the earlier conversation"))
+        self.assertEqual(message["text"], "This session is being continued.\n\nSummary:\n1. **Request**: a mention of <system-reminder> in a line stays.")
 
     def test_your_own_paste_of_one_stays_yours(self):
         messages = self.read({"type": "user", "uuid": "1", "message": {"role": "user", "content": "look:\n" + self.TAGGED}})
