@@ -36,6 +36,7 @@ import zipfile
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SOURCE = os.path.join(ROOT, "claude-monitor")
 ECHO = os.path.join(ROOT, "tests", "echo.js")
+sys.path.insert(0, ROOT)  # The app imports bullpen_local.py from beside it.
 WINDOWS = sys.platform == "win32"
 
 
@@ -2382,6 +2383,258 @@ function show(n){if(typeof n==='string')return n;const inner=n.children.map(show
         self.assertEqual(self.render("See https://example.com/a. and [x](https://e.org) and [f](src/app.py:3) and [j](javascript:alert(1))"),
                          "<p>See <a href=https://example.com/a>https://example.com/a</a>. and <a href=https://e.org>x</a> and "
                          "<span>f</span> and <span>j</span>)</p>")
+
+
+local = app.bullpen_local
+
+
+class LocalFileToolTests(unittest.TestCase):
+    """The local model's tools read in the session's folder and nowhere else."""
+
+    def setUp(self):
+        self.base = tempfile.mkdtemp(prefix="local-files-")
+        self.addCleanup(shutil.rmtree, self.base, True)
+        self.root = os.path.join(self.base, "project")
+        os.makedirs(os.path.join(self.root, "src"))
+        os.makedirs(os.path.join(self.root, "node_modules"))
+        self.write("src/app.py", "first\nMAX = 7\nlast\n")
+        self.write("node_modules/skipped.js", "MAX = 1\n")
+        self.write("../secret.txt", "MAX = SECRET\n")
+        self.files = local.Files(self.root)
+
+    def write(self, name, text):
+        with open(os.path.join(self.root, *name.split("/")), "w") as handle:
+            handle.write(text)
+
+    def run_tool(self, tool_name, **arguments):
+        return local.run_tool(self.files, tool_name, json.dumps(arguments))
+
+    def test_it_lists_searches_and_reads(self):
+        self.assertEqual(self.run_tool("list_files"), ("src/app.py", False))
+        self.assertEqual(self.run_tool("search", text="max"), ("src/app.py:2: MAX = 7", False))
+        self.assertEqual(self.run_tool("read_file", path="src/app.py", start_line=2), ("2: MAX = 7\n3: last", False))
+
+    def test_nothing_outside_the_folder_can_be_read(self):
+        outside = ["../secret.txt", os.path.join(self.base, "secret.txt"), "src/../../secret.txt", "..",
+                   "\\\\server\\share\\x", "//server/share/x"]
+        if WINDOWS:
+            outside += ["src/app.py:stream", "NUL"]
+        for name in outside:
+            for tool_name, arguments in (("read_file", {"path": name}), ("list_files", {"folder": name}),
+                                         ("search", {"text": "MAX", "folder": name})):
+                result, failed = local.run_tool(self.files, tool_name, json.dumps(arguments))
+                self.assertTrue(failed, (tool_name, name, result))
+                self.assertNotIn("SECRET", result)
+
+    def test_a_link_that_points_outside_is_not_followed(self):
+        link = os.path.join(self.root, "way-out")
+        if WINDOWS:  # A junction, which needs no special rights.
+            subprocess.run(["cmd", "/c", "mklink", "/J", link, self.base], check=True, capture_output=True)
+        else:
+            os.symlink(self.base, link)
+        self.addCleanup(lambda: os.rmdir(link) if WINDOWS else os.unlink(link))
+        self.assertEqual(self.run_tool("list_files")[0], "src/app.py")
+        self.assertNotIn("SECRET", self.run_tool("search", text="MAX")[0])
+        self.assertTrue(self.run_tool("read_file", path="way-out/secret.txt")[1])
+
+    def test_a_search_says_what_it_did_not_look_at(self):
+        self.write("big.log", "needle\n" + "x" * local.MAX_FILE_BYTES)
+        result = self.run_tool("search", text="need.e")[0]
+        self.assertIn("not a pattern", result)
+        self.assertIn("over 1 MB: big.log", result)
+
+    def test_a_long_file_is_read_in_pieces(self):
+        self.write("long.txt", "".join(f"line {n} " + "x" * 80 + "\n" for n in range(1, 201)))
+        result, failed = self.run_tool("read_file", path="long.txt")
+        self.assertFalse(failed)
+        self.assertLessEqual(len(result), local.MAX_RESULT)
+        next_line = int(re.search(r"read on with start_line=(\d+)", result).group(1))
+        self.assertIn(f"{next_line}: line {next_line} ", self.run_tool("read_file", path="long.txt", start_line=next_line)[0])
+
+    def test_a_bad_request_is_explained(self):
+        for tool_name, raw, said in (("write_file", "{}", "no tool called"), ("read_file", "{", "valid JSON"),
+                                     ("read_file", "{}", "needs path"), ("read_file", '{"path": "a", "extra": 1}', "takes path"),
+                                     ("read_file", "[]", "takes path")):
+            result, failed = local.run_tool(self.files, tool_name, raw)
+            self.assertTrue(failed)
+            self.assertIn(said, result)
+
+    def test_a_request_never_run_gets_an_answer_before_the_next_message(self):
+        call = {"id": "a", "name": "read_file", "arguments": "{}"}
+        messages = local.conversation([{"type": "user", "text": "one"}, {"type": "assistant", "text": "", "calls": [call]},
+                                       {"type": "stopped"}, {"type": "user", "text": "two"}])
+        self.assertEqual([m["role"] for m in messages], ["user", "assistant", "tool", "user"])
+        self.assertEqual(messages[2]["tool_call_id"], "a")
+
+
+class LocalSessionTests(unittest.TestCase):
+    """A whole local session, with real agent and model manager processes and a stand-in for llama.cpp."""
+
+    def setUp(self):
+        self.project = tempfile.mkdtemp(prefix="local-project-")
+        self.addCleanup(shutil.rmtree, self.project, True)
+        with open(os.path.join(self.project, "settings.py"), "w") as handle:
+            handle.write("MAX_RETRIES = 7\n")
+        self.model = os.path.join(self.project, "tiny.gguf")
+        with open(self.model, "wb") as handle:
+            handle.write(b"GGUF")
+        server = json.dumps([sys.executable, os.path.join(ROOT, "tests", "fake_llama.py")])
+        patch = mock.patch.dict(os.environ, {"CLAUDE_SESSIONS_LLAMA_SERVER_COMMAND": server})
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.monitor = app.Monitor()
+        self.sessions = []
+        self.addCleanup(self.stop_everything)
+
+    def stop_everything(self):
+        for session_id in self.sessions:
+            state = local.agent_state(session_id)
+            if state:
+                local.post(session_id, "end")
+                if not wait_for(lambda: not local.agent_state(session_id), 10):
+                    app.end_process_tree(state["pid"])
+        manager = local.read_json(local.SERVER_FILE)
+        if manager:
+            app.end_process_tree(manager["pid"])
+        wait_for(lambda: not local.is_held(os.path.join(local.BASE, "manager.lock")), 10)
+        local.remove(local.SERVER_FILE)
+        for session_id in self.sessions:
+            local.delete(session_id)
+
+    def start(self, prompt):
+        before = set(local.all_sessions())
+        ok, message = app.start_session(self.monitor, {"provider": "local", "cwd": self.project, "model": self.model, "prompt": prompt})
+        self.assertTrue(ok, message)
+        (session_id,) = set(local.all_sessions()) - before
+        self.sessions.append(session_id)
+        return session_id
+
+    def ended_with(self, session_id, kind, turns=1):
+        """The record's events, once the given number of turns have ended in this kind of event and the agent is free."""
+        def done():
+            events = local.read_events(local.events_path(session_id))
+            closing = [e for e in events if e["type"] == kind and not e.get("calls")]
+            state = local.agent_state(session_id)
+            return events if len(closing) >= turns and (not state or state["state"] == "idle") else None
+        events = wait_for(done, 30)
+        self.assertTrue(events, local.read_events(local.events_path(session_id)))
+        return events
+
+    def test_it_reads_a_file_answers_and_shows_in_the_app(self):
+        session_id = self.start("read settings.py")
+        events = self.ended_with(session_id, "assistant")
+        self.assertEqual([e["type"] for e in events], ["session", "user", "assistant", "tool", "assistant"])
+        self.assertEqual(events[-1]["text"], "It says: 1: MAX_RETRIES = 7")
+        session = self.monitor.current(session_id)
+        self.assertEqual((session["provider"], session["status"], session["model"], session["hosted"]), ("local", "idle", "tiny", False))
+        self.assertEqual(session["said"], "It says: 1: MAX_RETRIES = 7")
+        self.assertEqual(session["actions"], ["read_file: settings.py"])
+        history = self.monitor.history(session_id)
+        self.assertEqual([m["role"] for m in history["messages"]], ["you", "tool", "claude"])
+        row = history["messages"][1]
+        self.assertEqual((row["pending"], row["error"]), (False, False))
+        self.assertIn("MAX_RETRIES", self.monitor.tool_details(session_id, row["id"])["result"])
+        self.assertEqual(self.monitor.context_usage(session_id)["window"], app.format_tokens(local.CONTEXT_TOKENS))
+        self.assertEqual(self.monitor.commands(session_id), [])
+
+    def test_reply_interrupt_end_and_resume(self):
+        session_id = self.start("hello")
+        self.ended_with(session_id, "assistant")
+        self.assertEqual(app.send_reply(self.monitor, {"id": session_id, "text": "slow"}), (True, "Sent."))
+        self.assertTrue(wait_for(lambda: local.live_text(session_id), 20), "what it was writing never showed")
+        ok, message = app.send_reply(self.monitor, {"id": session_id, "text": "too soon"})
+        self.assertFalse(ok)
+        self.assertIn("still answering", message)
+        self.assertEqual(app.press_key(self.monitor, {"id": session_id, "action": "interrupt"}), (True, "Sent."))
+        events = self.ended_with(session_id, "stopped")
+        self.assertEqual((events[-2]["type"], events[-2]["text"]), ("assistant", "Thinking it over"))
+        ok, message = app.end_session(self.monitor, {"id": session_id})
+        self.assertTrue(ok, message)
+        self.assertIsNone(self.monitor.current(session_id))
+        self.assertIn(session_id, [p["id"] for p in self.monitor.previous])  # Ending keeps it, to resume.
+        ok, message = app.resume_session(self.monitor, {"id": session_id})
+        self.assertTrue(ok, message)
+        self.assertEqual(app.send_reply(self.monitor, {"id": session_id, "text": "again"}), (True, "Sent."))
+        self.assertEqual(self.ended_with(session_id, "assistant", turns=3)[-1]["text"], "You said: again")  # One was cut short.
+
+    def test_forgetting_hides_it_and_keeps_its_record(self):
+        session_id = self.start("hello")
+        self.ended_with(session_id, "assistant")
+        app.end_session(self.monitor, {"id": session_id})
+        self.monitor.current(session_id)
+        app.forget_session(self.monitor, {"id": session_id})
+        self.monitor.invalidate()
+        self.monitor.snapshot()
+        self.assertNotIn(session_id, [p["id"] for p in self.monitor.previous])
+        self.assertTrue(os.path.isfile(local.events_path(session_id)))
+
+    def test_a_full_conversation_and_a_model_going_round_in_circles_stop_clearly(self):
+        session_id = self.start("full")
+        self.assertIn("as long as the model can take", self.ended_with(session_id, "error")[-1]["message"])
+        app.send_reply(self.monitor, {"id": session_id, "text": "loop"})
+        events = self.ended_with(session_id, "error", turns=2)
+        self.assertIn("without answering", events[-1]["message"])
+        self.assertEqual(sum(e["type"] == "tool" and not e["failed"] for e in events), 2)  # Then it's told it has asked already.
+
+    def test_if_the_model_server_dies_the_session_says_so_and_carries_on(self):
+        session_id = self.start("slow")
+        self.assertTrue(wait_for(lambda: local.live_text(session_id), 20))
+        server = local.read_json(local.SERVER_FILE)
+        app.end_process_tree(server["pid"])  # The manager, which takes its server with it.
+        events = self.ended_with(session_id, "error")
+        self.assertIn("Lost the model's server", events[-1]["message"])
+        app.send_reply(self.monitor, {"id": session_id, "text": "back"})
+        self.assertEqual(self.ended_with(session_id, "assistant")[-1]["text"], "You said: back")
+
+    def test_what_cannot_start_says_why(self):
+        for request, said in (({"model": ""}, "Choose a model"),
+                              ({"model": os.path.join(self.project, "settings.py")}, "isn't a model file"),
+                              ({"cwd": os.path.join(self.project, "none")}, "Not an existing folder"), ({"prompt": ""}, "Enter what")):
+            ok, message = app.start_session(self.monitor, {"provider": "local", "cwd": self.project, "model": self.model,
+                                                           "prompt": "hi", **request})
+            self.assertFalse(ok)
+            self.assertIn(said, message)
+
+
+class LocalEngineTests(unittest.TestCase):
+    def test_an_archive_cannot_write_outside_its_folder(self):
+        base = tempfile.mkdtemp(prefix="local-unpack-")
+        self.addCleanup(shutil.rmtree, base, True)
+        archive = os.path.join(base, "bad.zip")
+        with zipfile.ZipFile(archive, "w") as bundle:
+            bundle.writestr("../escaped.txt", "x")
+        target = os.path.join(base, "in")
+        os.mkdir(target)
+        with self.assertRaises(ValueError):
+            local.unpack(archive, target)
+        self.assertFalse(os.path.exists(os.path.join(base, "escaped.txt")))
+
+    def test_a_download_that_does_not_match_its_checksum_is_not_installed(self):
+        folder = tempfile.mkdtemp(prefix="local-engine-")
+        self.addCleanup(shutil.rmtree, folder, True)
+        installer = local.Installer()
+        with mock.patch.object(local.urllib.request, "urlopen", return_value=io.BytesIO(b"not it")), \
+                mock.patch.object(local, "ENGINE_DIR", folder):
+            installer.total = 6
+            installer.run([("llama.zip", "0" * 64, 6)])
+        self.assertIn("checksum", installer.problem)
+        self.assertEqual(os.listdir(folder), [])
+
+
+class LocalBundleTests(unittest.TestCase):
+    """The Linux release is one file, with bullpen_local.py put inside it."""
+
+    def test_the_bundled_app_runs_on_its_own(self):
+        folder = tempfile.mkdtemp(prefix="local-bundle-")
+        self.addCleanup(shutil.rmtree, folder, True)
+        copy = os.path.join(folder, "claude-monitor")
+        shutil.copy(SOURCE, copy)
+        subprocess.run([sys.executable, os.path.join(ROOT, ".github", "bundle_local.py"), copy, os.path.join(ROOT, "bullpen_local.py")],
+                       check=True, capture_output=True)
+        code = ("import importlib.machinery as m, sys; a = m.SourceFileLoader('x', sys.argv[1]).load_module(); "
+                "print(a.bullpen_local.TOOLS[0]['function']['name'], len(a.own_files()))")
+        done = subprocess.run([sys.executable, "-W", "ignore", "-c", code, copy], cwd=folder, capture_output=True, text=True)
+        self.assertEqual(done.stdout.split(), ["list_files", "1"], done.stderr)
 
 
 if __name__ == "__main__":
