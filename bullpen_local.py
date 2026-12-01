@@ -1116,7 +1116,7 @@ class Agent:
                     write_json(os.path.join(self.folder, "live.json"), {"text": "".join(text)[-20000:]})
             self.check_stop()
             if not done and not finish:
-                raise ModelError("The model's server stopped part way through its reply.")
+                raise ModelError("Lost the model's server: it stopped part way through its reply.")
         except (OSError, http.client.HTTPException, ValueError) as exc:
             self.check_stop()  # Dropping the connection to stop looks like a failure.
             raise ModelError(f"Lost the model's server: {exc}") from None
