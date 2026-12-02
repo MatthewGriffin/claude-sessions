@@ -9192,6 +9192,10 @@ button.deny{color:var(--bad)}
 .md code{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:.92em;background:#14161f;border-radius:3px;padding:0 4px}
 .md pre.mdcode{white-space:pre;overflow:auto;background:#14161f;border-radius:4px;padding:8px 10px;margin:.5em 0;max-height:60vh;font-size:12px}
 .md pre.mdcode code{background:none;padding:0;font-size:inherit}
+.codebox{position:relative}
+.codebox .codecopy{position:absolute;top:10px;right:8px;padding:2px 8px;font-size:11px;line-height:1.4;opacity:0;transition:opacity .12s}
+.codebox:hover .codecopy,.codebox:focus-within .codecopy,.codebox .codecopy:focus-visible{opacity:1}
+@media (hover:none){.codebox .codecopy{opacity:1}}
 .md ul,.md ol{margin:.35em 0;padding-left:1.8em}.md li{white-space:pre-wrap;margin:.15em 0}.md li>ul,.md li>ol{margin:.15em 0}.md li.task{list-style:none;margin-left:-1.2em}
 .md .mdh{font-weight:600;margin:.8em 0 .3em}.md .mdh1{font-size:1.3em}.md .mdh2{font-size:1.15em}.md .mdh3{font-size:1.05em}
 .md blockquote{margin:.4em 0;padding-left:10px;border-left:3px solid var(--line);color:var(--dim)}
@@ -10574,6 +10578,21 @@ function mdList(lines,parent){
   else mdInline(m[3],item);
  }
 }
+// A button on a block of text that copies it. Shown on hover or focus, and always where there is no hover.
+function copyButton(box,text){
+ const b=el('button','codecopy',box,'Copy');b.type='button';b.title='Copy to the clipboard';
+ let timer=0;
+ b.addEventListener('click',async()=>{
+  let done=false;
+  try{await navigator.clipboard.writeText(text());done=true}catch(e){
+   // Without clipboard access (an insecure address), select it and use the browser's own copy.
+   const t=document.createElement('textarea');t.value=text();t.style.cssText='position:fixed;opacity:0';document.body.append(t);t.select();
+   try{done=document.execCommand('copy')}catch(e2){}t.remove();
+  }
+  b.textContent=done?'Copied':'Copy failed';clearTimeout(timer);timer=setTimeout(()=>{b.textContent='Copy'},1500);
+ });
+ return b;
+}
 function markdown(text,parent){
  const lines=String(text).replace(/\r\n?/g,'\n').split('\n');
  let i=0;
@@ -10585,7 +10604,9 @@ function markdown(text,parent){
    const close=new RegExp('^ {0,3}'+m[1][0]+'{'+m[1].length+',}\\s*$'),body=[];
    for(i++;i<lines.length&&!close.test(lines[i]);i++)body.push(lines[i]);
    i++;
-   const pre=el('pre','mdcode',parent);if(m[2])pre.dataset.lang=m[2];el('code','',pre,body.join('\n').replace(/\n+$/,''));
+   const code=body.join('\n').replace(/\n+$/,''),box=el('div','codebox',parent);
+   const pre=el('pre','mdcode',box);if(m[2])pre.dataset.lang=m[2];el('code','',pre,code);
+   copyButton(box,()=>code);
    continue;
   }
   if((m=line.match(MD_HEAD))){
