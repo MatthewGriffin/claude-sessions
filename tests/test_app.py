@@ -2357,7 +2357,7 @@ class MarkdownTests(unittest.TestCase):
     STUB = """
 class Node{constructor(tag){this.tag=tag;this.children=[];this.attrs={};this.dataset={};this.style={};this.classList={add:c=>this.className=(this.className?this.className+' ':'')+c}}
  append(...xs){for(const x of xs)this.children.push(typeof x==='string'?x:x)}appendChild(x){this.children.push(x);return x}
- setAttribute(k,v){this.attrs[k]=v}set textContent(t){this.children=[String(t)]}}
+ setAttribute(k,v){this.attrs[k]=v}addEventListener(){}set textContent(t){this.children=[String(t)]}}
 const document={createElement:t=>new Node(t)};
 function show(n){if(typeof n==='string')return n;const inner=n.children.map(show).join('');
  const extra=(n.href?' href='+n.href:'')+(n.start?' start='+n.start:'');return '<'+n.tag+extra+'>'+inner+'</'+n.tag+'>'}
@@ -2376,7 +2376,7 @@ function show(n){if(typeof n==='string')return n;const inner=n.children.map(show
         self.assertEqual(self.render("## Plan\nSome **bold**, *it*, `x<y>`, 2*3*4 and snake_case.\n\n- a\n  - b\n1. c\n"),
                          "<div>Plan</div><p>Some <strong>bold</strong>, <em>it</em>, <code>x<y></code>, 2*3*4 and snake_case.</p>"
                          "<ul><li>a<ul><li>b</li></ul></li></ul><ol><li>c</li></ol>")
-        self.assertEqual(self.render("```\n**not bold**\n"), "<pre><code>**not bold**</code></pre>")  # Cut off before it closes.
+        self.assertEqual(self.render("```\n**not bold**\n"), "<div><pre><code>**not bold**</code></pre><button>Copy</button></div>")  # Cut off before it closes; copyable.
         self.assertEqual(self.render("| a | b |\n|---|--:|\n| 1 | 2 |"),
                          "<div><table><thead><tr><th>a</th><th>b</th></tr></thead><tbody><tr><td>1</td><td>2</td></tr></tbody></table></div>")
 
