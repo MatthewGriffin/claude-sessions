@@ -5909,3 +5909,28 @@ class LocalContextShownTests(unittest.TestCase):
         transcript = app.LocalTranscript("s", path)
         transcript.poll()
         self.assertEqual((transcript.context, transcript.context_percent), (0, None))
+
+
+class SearchFirstTests(unittest.TestCase):
+    """Local models are steered to search, and a summary keeps what was already read."""
+
+    def test_a_long_file_suggests_search_and_a_single_file_can_be_searched(self):
+        folder = tempfile.mkdtemp(dir=CONFIG)
+        with open(os.path.join(folder, "long.py"), "w") as handle:
+            handle.write("".join(f"value_{n} = {n}  # filler filler filler filler\n" for n in range(3000)))
+        files = app.bullpen_local.Files(folder)
+        self.assertIn("search this file for its name", files.read_file("long.py"))
+        self.assertIn("long.py:2501:", files.search("value_2500 ", "long.py"))
+        self.assertIn("use search first", app.bullpen_local.SYSTEM_PROMPT)
+
+    def test_what_was_read_since_the_latest_message(self):
+        def read(call, path, first, last, **extra):
+            return [{"type": "assistant", "calls": [{"id": call, "name": "read_file", "arguments": json.dumps({"path": path})}]},
+                    {"type": "tool", "id": call, "result": f"{first}: a\n{last}: b\n(more)", **extra}]
+        events = [{"type": "user", "text": "old"}, *read("0", "old.py", 1, 9), {"type": "user", "text": "find it"},
+                  *read("1", "a.py", 1, 100), *read("2", "a.py", 101, 200), *read("3", "a.py", 500, 600), *read("4", "b.py", 1, 2, failed=True)]
+        note = app.bullpen_local.read_so_far(events)
+        self.assertIn("- a.py: lines 1-200, 500-600", note)
+        self.assertNotIn("old.py", note)
+        self.assertNotIn("b.py", note)
+        self.assertEqual(app.bullpen_local.read_so_far([{"type": "user", "text": "x"}]), "")
