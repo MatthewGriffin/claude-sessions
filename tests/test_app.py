@@ -5885,3 +5885,27 @@ class LocalClearTests(unittest.TestCase):
         history = app.LocalHistoryReader(path)
         history.poll()
         self.assertEqual([m["text"] for m in history.messages], ["Conversation cleared", "new"])
+
+
+class LocalContextShownTests(unittest.TestCase):
+    """The header's context figure follows a changed setting and /clear, without waiting for a reply."""
+
+    def test_a_changed_setting_is_the_window_until_the_model_says_otherwise(self):
+        local = app.bullpen_local
+        folder = tempfile.mkdtemp(dir=CONFIG)
+        with mock.patch.object(local, "SETTINGS_FILE", os.path.join(folder, "settings.json")), \
+                mock.patch.object(local, "SERVER_FILE", os.path.join(folder, "server.json")):
+            local.write_json(local.SETTINGS_FILE, {"context": 32000})
+            self.assertEqual(local.context_window("m"), 32000)  # Not loaded: what it will load with.
+            local.write_json(local.SERVER_FILE, {"beat": time.time(), "ready": True, "model": "m", "context": 16384})
+            self.assertEqual(local.context_window("m"), 16384)  # Still running as it was loaded.
+            self.assertEqual(local.context_window("other"), 32000)
+
+    def test_clear_empties_the_count(self):
+        path = os.path.join(tempfile.mkdtemp(dir=CONFIG), "events.jsonl")
+        with open(path, "w") as handle:
+            handle.write(json.dumps({"type": "assistant", "text": "x", "context": 5000, "contextLimit": 16384}) + "\n")
+            handle.write(json.dumps({"type": "clear"}) + "\n")
+        transcript = app.LocalTranscript("s", path)
+        transcript.poll()
+        self.assertEqual((transcript.context, transcript.context_percent), (0, None))

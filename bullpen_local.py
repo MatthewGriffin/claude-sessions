@@ -494,6 +494,15 @@ def save_llama(values):
     return True, f"Saved{': ' + changed if changed else ''}. It applies when the model next loads."
 
 
+def context_window(model):
+    """The context size a session's model has now: what the loaded server was started with, or, when it isn't
+    loaded, what the settings will load it with next."""
+    state = read_json(SERVER_FILE, {})
+    if fresh(state) and state.get("ready") and state.get("model") == model and state.get("context"):
+        return state["context"]
+    return settings()["context"]
+
+
 def llama_options():
     """The command-line options that come from the settings."""
     values = llama_values()

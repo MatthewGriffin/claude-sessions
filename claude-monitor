@@ -1334,6 +1334,9 @@ class Monitor:
 
     def local_state(self, session, transcript, quiet):
         """A local model session's state for the page. It has no terminal: it's replied to through its agent."""
+        if transcript.context_limit:
+            # The record only says what it was at the latest reply; a changed setting shows without waiting for one.
+            transcript.context_limit = bullpen_local.context_window(session.get("model", ""))
         started = session.get("startedAt")
         state = bullpen_local.agent_state(session["sessionId"]) or {}
         doing = state.get("state") or "idle"
@@ -5241,6 +5244,7 @@ class LocalTranscript:
             self.pending.pop(event["id"], None)
         elif kind == "clear":
             self.done_at = 0
+            self.context = 0  # Nothing of the old conversation is in it, until the next reply says what is.
         elif kind == "error":
             self.done_at = 0
             self.text = clean(event["message"])
