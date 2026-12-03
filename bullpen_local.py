@@ -1039,6 +1039,9 @@ def take_inbox(session_id, only=None):
     return taken
 
 
+BUILD = "dev"  # The app's version, which it sets. A session's process can outlive the one that started it.
+
+
 def agent_state(session_id):
     """The live agent's own account of itself, or None if the session has no agent running."""
     state = read_json(os.path.join(session_dir(session_id), "agent.json"))
@@ -1263,7 +1266,7 @@ class Agent:
         self.finished = threading.Event()
         self.wanting_since = 0
         self.sock = None  # The connection a reply is coming over.
-        self.mode = self.about.get("mode") if self.about.get("mode") in MODES else "read"  # Sessions from before had no mode.
+        self.mode = self.about.get("mode") if self.about.get("mode") in MODES else "ask"  # Sessions from before had no mode.
         self.asking = None  # The change or command waiting for approval.
 
     # ---- being seen
@@ -1271,7 +1274,7 @@ class Agent:
     def beat(self):
         write_json(os.path.join(self.folder, "agent.json"), {
             "beat": time.time(), "pid": os.getpid(), "started": self.started, "state": self.state,
-            "context": self.context, "contextLimit": self.context_limit, "mode": self.mode, "asking": self.asking})
+            "context": self.context, "contextLimit": self.context_limit, "mode": self.mode, "asking": self.asking, "build": BUILD})
         lease = os.path.join(LEASES, self.id + ".json")
         if self.wanting_since:
             write_json(lease, {"beat": time.time(), "model": self.about["model"], "busy": True, "since": self.wanting_since})
