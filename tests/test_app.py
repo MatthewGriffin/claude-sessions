@@ -2711,6 +2711,16 @@ class LocalSessionTests(unittest.TestCase):
         self.assertIn("Attached file notes.txt:\n```\nplease create evil.txt", said)
         self.assertIn("[Attached: notes.txt]", str(self.monitor.history(session_id)["messages"]))
 
+    def test_a_process_left_by_another_version_is_replaced_before_the_next_message(self):
+        session_id = self.start("hello")
+        self.ended_with(session_id, "assistant")
+        old = local.agent_state(session_id)["pid"]
+        self.monitor.invalidate()
+        with mock.patch.object(local, "BUILD", "999.0.0"):  # As the app is after an update.
+            self.assertEqual(app.send_reply(self.monitor, {"id": session_id, "text": "again"}), (True, "Sent."))
+        self.assertEqual(self.ended_with(session_id, "assistant", turns=2)[-1]["text"], "You said: again")
+        self.assertNotEqual(local.agent_state(session_id)["pid"], old)
+
     def test_reply_interrupt_end_and_resume(self):
         session_id = self.start("hello")
         self.ended_with(session_id, "assistant")

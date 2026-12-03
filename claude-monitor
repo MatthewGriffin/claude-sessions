@@ -85,6 +85,7 @@ else:
 
 # Set by the release build from the git tag. "dev" means a copy not made by a release, which never updates itself.
 APP_VERSION = "dev"
+bullpen_local.BUILD = APP_VERSION
 GITHUB_REPO = "MatthewGriffin/claude-sessions"
 RELEASES_URL = os.environ.get("CLAUDE_SESSIONS_RELEASES_URL") or f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 RELEASE_ASSET = "claude-sessions-windows.exe" if WINDOWS else "claude-monitor"
@@ -5360,6 +5361,24 @@ def local_attachments(names):
     return found, ""
 
 
+def replace_outdated_agent(session_id):
+    """Restart an idle session's process if another version of the app started it: after an update it would go on
+    with the old code, and can't start anything once its own program has been removed. Returns (succeeded, message)."""
+    state = bullpen_local.agent_state(session_id)
+    if not state or state.get("build") == bullpen_local.BUILD or state.get("state") != "idle":
+        return True, ""
+    bullpen_local.post(session_id, "end")
+    lock = os.path.join(bullpen_local.session_dir(session_id), "agent.lock")
+    deadline = time.time() + 8
+    while bullpen_local.is_held(lock) and time.time() < deadline:
+        time.sleep(0.2)
+    if bullpen_local.is_held(lock):
+        end_process_tree(state["pid"])
+    bullpen_local.remove(os.path.join(bullpen_local.session_dir(session_id), "agent.json"))
+    bullpen_local.take_inbox(session_id, only=("end",))
+    return bullpen_local.start_agent(session_id)
+
+
 def send_local_message(session, request):
     text = HISTORY_CONTROL_CHARS.sub(" ", str(request.get("text", ""))).strip()
     files, problem = local_attachments(request.get("images") or [])
@@ -5372,6 +5391,10 @@ def send_local_message(session, request):
     if len(bullpen_local.queued(session["id"])) >= MAX_QUEUED:
         return False, f"There are already {MAX_QUEUED} messages waiting."
     busy = session["status"] != "idle"
+    if not busy:
+        replaced, problem = replace_outdated_agent(session["id"])
+        if not replaced:
+            return False, problem
     bullpen_local.post(session["id"], "message", text=text, **({"files": files} if files else {}))
     return True, "Queued. It'll be sent when this one is done." if busy else "Sent."
 
