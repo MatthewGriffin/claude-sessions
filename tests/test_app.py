@@ -5751,3 +5751,41 @@ class MenuEntryTests(unittest.TestCase):
             handle.write("[Desktop Entry]\nName=Mine\nExec=other\n")
         self.assertEqual(app.install_menu_entry(), "")
         self.assertIn("Name=Mine", open(self.launcher).read())
+
+
+class OpenChangedFileTests(unittest.TestCase):
+    """The Open button on a changed file: only listed files, and never by running them."""
+
+    def setUp(self):
+        self.folder = tempfile.mkdtemp(prefix="claude-sessions-open-")
+        self.addCleanup(shutil.rmtree, self.folder, ignore_errors=True)
+
+    def file(self, name, content=b"hello"):
+        path = os.path.join(self.folder, name)
+        with open(path, "wb") as handle:
+            handle.write(content)
+        return path
+
+    def test_only_a_listed_file(self):
+        path = self.file("a.txt")
+        reader = types.SimpleNamespace(changes=lambda: {"files": [{"path": path}]})
+        monitor = types.SimpleNamespace(history_lock=threading.Lock(), _history_reader=lambda sid: reader)
+        with mock.patch.object(app, "open_on_computer", return_value=(True, "Opened.")) as opened:
+            self.assertTrue(app.open_changed_file(monitor, {"id": "s", "path": path})[0])
+            self.assertFalse(app.open_changed_file(monitor, {"id": "s", "path": self.file("other.txt")})[0])
+        opened.assert_called_once_with(path)
+
+    def test_a_script_is_shown_not_run(self):
+        for name, content in (("run.sh", b"#!/bin/sh\n"), ("x.bat", b"echo"), ("tool", b"#!/usr/bin/env python3\n")):
+            with mock.patch.object(app, "text_editor_command", lambda path: ["editor", path]), \
+                    mock.patch.object(app.subprocess, "Popen") as started, \
+                    mock.patch.object(app.os, "startfile", create=True) as default:
+                path = self.file(name, content)
+                self.assertTrue(app.open_on_computer(path)[0])
+                self.assertEqual(started.call_args[0][0], ["editor", path])
+                default.assert_not_called()
+
+    def test_a_program_is_not_opened(self):
+        with mock.patch.object(app.subprocess, "Popen") as started:
+            self.assertFalse(app.open_on_computer(self.file("x.exe", b"MZ\0\0"))[0])
+        started.assert_not_called()

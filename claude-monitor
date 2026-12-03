@@ -9145,6 +9145,65 @@ def set_phone(monitor, request):
 POST_ROUTES["/api/sessions/phone"] = set_phone
 
 
+# Kinds of file that opening would run rather than show. These go to a text editor instead.
+RUNNABLE_FILES = frozenset(".appimage .bat .cmd .com .cpl .desktop .exe .hta .jar .js .jse .lnk .msc .msi .pl .ps1 .py .pyw .rb .reg .scr "
+                           ".sh .url .vbe .vbs .wsf .wsh".split())
+
+
+def text_editor_command(path):
+    """How to show a file as text: the desktop's editor for plain text, or None if none can be found."""
+    if WINDOWS:
+        return ["notepad.exe", path]
+    with contextlib.suppress(OSError, subprocess.SubprocessError):
+        found = subprocess.run(["xdg-mime", "query", "default", "text/plain"], capture_output=True, text=True, timeout=5).stdout.strip()
+        if found.endswith(".desktop") and shutil.which("gtk-launch"):
+            return ["gtk-launch", found[: -len(".desktop")], path]
+    editor = next((e for e in ("kate", "kwrite", "gnome-text-editor", "gedit", "mousepad", "xed") if shutil.which(e)), None)
+    return [editor, path] if editor else None
+
+
+def open_on_computer(path):
+    """Open a file in the desktop's own program for it, without ever running it. Returns (succeeded, message)."""
+    with open(path, "rb") as handle:
+        start = handle.read(4096)
+    binary = b"\0" in start
+    runnable = os.path.splitext(path)[1].lower() in RUNNABLE_FILES or start.startswith((b"#!", b"\x7fELF", b"MZ"))
+    # Text marked as a program is shown as text too. Not binary files: some drives mark every file that way.
+    if runnable or (not WINDOWS and not binary and os.access(path, os.X_OK)):
+        if binary:
+            return False, "That is a program, so it wasn't opened."
+        command = text_editor_command(path)
+        if not command:
+            return False, "No text editor was found to show it in. It wasn't opened another way, as that could run it."
+    elif WINDOWS:
+        os.startfile(path)
+        return True, "Opened."
+    else:
+        command = ["xdg-open", path]
+    subprocess.Popen(command, start_new_session=not WINDOWS, close_fds=True,
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return True, "Opened."
+
+
+def open_changed_file(monitor, request):
+    """Open one of the files a session changed. Only a path in that list is taken."""
+    session_id, path = str(request.get("id", "")), str(request.get("path", ""))
+    with monitor.history_lock:
+        reader = monitor._history_reader(session_id)
+        listed = bool(reader) and any(f.get("path") == path for f in reader.changes()["files"])
+    if not listed:
+        return False, "That file isn't in this session's changed files any more."
+    if not os.path.isfile(path):
+        return False, "That file no longer exists."
+    try:
+        return open_on_computer(path)
+    except OSError as exc:
+        return False, f"Could not open it: {clean(exc)}"
+
+
+POST_ROUTES["/api/sessions/openfile"] = open_changed_file
+
+
 def access_token():
     """Token proving a browser was given the link; persisted so bookmarks keep working."""
     os.makedirs(MONITOR_DIR, exist_ok=True)
@@ -9671,6 +9730,7 @@ html:has(#hist[open]){overflow:hidden}
 .fchange{border:1px solid var(--line);border-radius:4px;padding:0;min-width:0}
 .fchange summary{padding:6px 10px;color:var(--text);overflow-wrap:anywhere}
 .fchange .count{white-space:nowrap;font-size:12px;margin-left:8px}
+.fchange .openfile{float:right;padding:1px 9px;font-size:11px;margin-left:8px}
 .add{color:var(--busy)}.del{color:var(--bad)}.newfile{color:var(--warn);font-size:12px;margin-left:8px}
 .gitfile{display:flex;justify-content:space-between;gap:10px;font-size:13px;overflow-wrap:anywhere}
 .gitstatus{color:var(--dim);font-size:12px;white-space:nowrap}
@@ -11480,6 +11540,15 @@ function renderChanges(c){
   const s=el('summary','',d);
   s.append(relativePath(f.path));
   if(f.created)el('span','newfile',s,'new');
+  const id=histSession;
+  if(!onPhoneLink){
+   const open=el('button','openfile',s,'Open');open.type='button';open.title='Open '+f.path+' on this computer';
+   open.addEventListener('click',async e=>{
+    e.preventDefault();e.stopPropagation();  // Not the heading's own folding.
+    const r=await post('openfile',{id,path:f.path}).catch(()=>({error:'Could not reach the app.'}));
+    if(r.error)await tell(r.error);
+   });
+  }
   const count=el('span','count',s);el('span','add',count,'+'+f.added);count.append(' ');el('span','del',count,'-'+f.removed);
   const diff=el('div','diff',d);
   for(const h of f.hunks){
@@ -12727,7 +12796,7 @@ def run_web(monitor, port, open_browser, app_browser_command=None, browser_pid=N
                 self.send_json(200, {"code": code})
                 return
             action = POST_ROUTES.get(self.path)
-            if self.on_phone and action in (set_phone, install_engine, install_ffmpeg, install_model):
+            if self.on_phone and action in (set_phone, install_engine, install_ffmpeg, install_model, open_changed_file):
                 self.respond(403, "text/plain", b"forbidden")  # Only this computer turns phone access on or installs programs.
                 return
             if not action:
