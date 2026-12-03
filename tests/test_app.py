@@ -5865,3 +5865,23 @@ class DroppedSlashTests(unittest.TestCase):
             with self.assertRaises(app.bullpen_local.Refused) as refused:
                 call()
             self.assertIn(f"no/such.py (looked for {full})", str(refused.exception))
+
+    def test_a_search_cut_short_says_so_first(self):
+        with open(os.path.join(self.root, "code", "b.py"), "w") as handle:
+            handle.write("y")
+        with mock.patch.object(app.bullpen_local, "MAX_SEARCH_FILES", 1):
+            result = self.files.search("zzz")
+        self.assertTrue(result.startswith("INCOMPLETE SEARCH: it stopped after 1 files"), result)
+        self.assertNotIn("No matches", result)
+
+
+class LocalClearTests(unittest.TestCase):
+    def test_clear_starts_the_chat_again(self):
+        path = os.path.join(tempfile.mkdtemp(dir=CONFIG), "events.jsonl")
+        with open(path, "w") as handle:
+            for event in ({"type": "user", "text": "old"}, {"type": "assistant", "text": "older reply"}, {"type": "clear"},
+                          {"type": "user", "text": "new"}):
+                handle.write(json.dumps(event) + "\n")
+        history = app.LocalHistoryReader(path)
+        history.poll()
+        self.assertEqual([m["text"] for m in history.messages], ["Conversation cleared", "new"])

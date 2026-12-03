@@ -12,8 +12,9 @@ They share files in the "local" folder of Bullpen's own folder, which only this 
 a record (events.jsonl) per session that only its agent writes, an inbox of things for the agent to
 do, and a lease per session saying which model it wants.
 
-This version only reads: the model can list, search and read files in the session's folder. It can't
-change a file, run a command or reach the network.
+The model can list, search and read files, write and edit them, run commands and open web pages. What it
+may do without asking depends on the session's permissions, and it asks before using anything outside the
+session's folder, or a website (see "Local model sessions" in the README).
 """
 import contextlib
 import difflib
@@ -802,11 +803,11 @@ class Files:
         top = self.resolve(folder)
         if not os.path.exists(top):
             raise Refused(f"No such file or folder: {self.tried(folder)}")
-        needle, found, started, count, big = str(text).lower(), [], time.monotonic(), 0, []
+        needle, found, started, count, big, cut_short = str(text).lower(), [], time.monotonic(), 0, [], False
         for path in ([top] if os.path.isfile(top) else self.walk(top)):
             count += 1
             if count > MAX_SEARCH_FILES or time.monotonic() - started > SEARCH_SECONDS:
-                found.append("(stopped early: search a folder inside the project)")
+                cut_short = True
                 break
             try:
                 content = self.text_of(path)
@@ -822,6 +823,11 @@ class Files:
             if len(found) >= MAX_MATCHES:
                 found.append("(more matches not shown: search for something more particular)")
                 break
+        if cut_short:
+            # Said first, and plainly: a small model otherwise reports that it searched everything.
+            found.insert(0, f"INCOMPLETE SEARCH: it stopped after {count - 1} files, with much of this folder not looked at. "
+                            "Something not found here may still exist, so don't say it doesn't. Search again in a folder "
+                            "inside this one.")
         if not found:
             found.append("No matches. (search looks for the exact text you give, not a pattern)")
         if big:

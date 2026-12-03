@@ -5287,7 +5287,13 @@ class LocalHistoryReader(HistoryReader):
         elif kind == "model":
             self._add_note("Model changed to " + clean(str(event.get("model", ""))))
         elif kind == "clear":
-            self._add_note("Conversation cleared: the model no longer sees what is above")
+            # As in Claude Code, the chat starts again. The session's record on disk keeps what came before.
+            self.messages.clear()
+            self.tools.clear()
+            self.requests.clear()
+            self.previous_turn_at.clear()
+            self.turn, self.changed_turn = self.new_turn("", 0), None
+            self._add_note("Conversation cleared")
         elif kind == "summary":
             self._add_note("The earlier conversation was summarised, to make room")
         elif kind in ("error", "stopped"):
