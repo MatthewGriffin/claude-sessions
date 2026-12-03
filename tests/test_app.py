@@ -3323,7 +3323,7 @@ class CopilotSessionTests(unittest.TestCase):
         self.assertEqual((working.state, list(working.pending.values())), ("working", ["powershell: git status"]))
         self.log("s", ("permission.requested", {"requestId": "r1", "permissionRequest": {"kind": "shell", "intention": "Check the repo"}}))
         waiting = self.transcript("s")
-        self.assertEqual((waiting.state, {k: v for k, v in waiting.attention().items() if k != "at"}), ("waiting", {"kind": "permission", "message": "Check the repo"}))
+        self.assertEqual((waiting.state, {k: v for k, v in waiting.attention().items() if k != "at"}), ("waiting", {"kind": "permission", "message": "Check the repo", "detail": ""}))
         self.assertGreater(waiting.attention()["at"], 0)
         self.log("s", ("permission.completed", {"requestId": "r1", "result": {"kind": "approved"}}),
                  ("tool.execution_complete", {"toolCallId": "t1", "success": True, "result": {"content": "clean"}}),
@@ -3375,6 +3375,7 @@ class CopilotSessionTests(unittest.TestCase):
         (state,) = map(monitor.session_state, monitor.sessions)
         self.assertEqual(state["status"], "waiting")
         self.assertEqual((state["attention"]["kind"], state["attention"]["message"]), ("permission", "Write a file"))
+        self.assertEqual(state["attention"]["detail"], "")
 
     def test_copilot_sessions_are_never_offered_for_claude_to_resume(self):
         self.session("cop", pid=101, events=[("user.message", {"content": "hi"})])

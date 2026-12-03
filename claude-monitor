@@ -1380,7 +1380,8 @@ class Monitor:
         wanted = transcript.attention()
         if not wanted:
             return None
-        return {"kind": wanted["kind"], "message": wanted["message"], "at": wanted["at"], "ago": int(time.time() - wanted["at"]) if wanted["at"] else 0}
+        return {"kind": wanted["kind"], "message": wanted["message"], "at": wanted["at"], "ago": int(time.time() - wanted["at"]) if wanted["at"] else 0,
+                "detail": wanted.get("detail", "")}
 
     def background_state(self, session, transcript):
         open_tasks = open_background_tasks()
@@ -4669,6 +4670,7 @@ class CopilotTranscript:
         self.read_whole = False
         self.turn_open = False
         self.permissions = {}  # Permission request id -> what is being asked, until answered.
+        self.permission_details = {}  # Permission request id -> the command or file it is about.
         self.questions = {}  # ask_user tool call id -> the question, until answered.
         self.waiting_at = 0  # When the prompt now waiting was raised.
         self.agents = {}  # Subagent id -> what it is and is doing.
@@ -4703,7 +4705,9 @@ class CopilotTranscript:
     def attention(self):
         """What the session is waiting on, in the shape read_attention gives for Claude: {kind, message} or None."""
         if self.permissions:
-            return {"kind": "permission", "message": list(self.permissions.values())[-1], "at": self.waiting_at}
+            request = list(self.permissions)[-1]
+            return {"kind": "permission", "message": self.permissions[request], "detail": self.permission_details.get(request, ""),
+                    "at": self.waiting_at}
         if self.questions:
             return {"kind": "question", "message": list(self.questions.values())[-1], "at": self.waiting_at}
         return None
@@ -4830,6 +4834,8 @@ class CopilotTranscript:
             request = data.get("permissionRequest") or {}
             self.waiting_at = at
             self.permissions[data.get("requestId")] = clean(str(request.get("intention") or request.get("fullCommandText") or request.get("kind") or "Permission"))[:MAX_TEXT]
+            detail = request.get("fullCommandText") or request.get("fileName") or request.get("path") or request.get("url") or ""
+            self.permission_details[data.get("requestId")] = history_text(str(detail), 4000)
         elif kind == "permission.completed":
             self.permissions.pop(data.get("requestId"), None)
         elif kind == "session.usage_record":
@@ -10964,8 +10970,14 @@ function updateFoot(s){
  syncDraft(s);
  $('replyNote').textContent=s.hosted?'':s.job?'Started outside this app. To reply, use Open in terminal.':s.inBackground?'This session is running in the background of another one in the same terminal. Switch to it there to reply.':s.provider==='copilot'?'A GitHub Copilot session started in its own terminal, so it is read-only here. Reply there, or use Move into app.':'Started in its own terminal. Reply there.';
  const want=!s.hosted?'':waiting&&options.length?'menu:'+a.at+':'+JSON.stringify(options):permission?'perm:'+a.at:waiting?'wait':s.status==='busy'?'busy':'';
- if(want===keysFor)return;
- keysFor=want;$('keys').replaceChildren();
+ const shown=permission?want+'|'+a.at+'|'+(a.message||''):want;
+ if(shown===keysFor)return;
+ keysFor=shown;$('keys').replaceChildren();
+ if(permission){
+  el('div','askline',$('keys'),(s.hosted?'Asking permission: ':'Asking permission in its own terminal: ')+(a.message||''));
+  if(a.detail&&a.detail!==a.message)el('pre','askdetail',$('keys'),a.detail);
+ }
+ if(!s.hosted)return;  // Nothing typed here would reach it.
  // A button for each answer on the session's menu, for permissions and questions alike.
  // Until the menu has been read, or if it can't be, permissions get Yes and No and other prompts the keys.
  if(options.length){
