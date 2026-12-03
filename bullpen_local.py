@@ -453,13 +453,63 @@ class ModelInstaller(Installer):
 model_installer = ModelInstaller()
 
 
+# What can be changed about how llama.cpp runs: name -> (what it is, lowest, highest). Unset leaves it to llama.cpp,
+# except for the context and how long a model stays loaded, which Bullpen sets.
+LLAMA_SETTINGS = {
+    "context": ("Context size in tokens", 2048, 1048576),
+    "gpu_layers": ("Layers on the graphics card (-ngl)", 0, 999),
+    "moe_cpu_layers": ("Mixture-of-experts layers kept in main memory (--n-cpu-moe)", 0, 999),
+    "threads": ("Processor threads (-t)", 1, 512),
+    "keep_loaded_seconds": ("Seconds a model stays loaded after the last request", 0, 86400),
+}
+LLAMA_FLAGS = {"gpu_layers": "-ngl", "moe_cpu_layers": "--n-cpu-moe", "threads": "-t"}
+
+
+def llama_values():
+    """The settings as saved: None where nothing is."""
+    saved = read_json(SETTINGS_FILE, {})
+    return {key: saved[key] if isinstance(saved.get(key), int) and low <= saved[key] <= high else None
+            for key, (_, low, high) in LLAMA_SETTINGS.items()}
+
+
+def save_llama(values):
+    """Save some of LLAMA_SETTINGS; "" or "auto" removes one. Returns (succeeded, message)."""
+    saved = read_json(SETTINGS_FILE, {})
+    for key, value in values.items():
+        if key not in LLAMA_SETTINGS:
+            return False, f"There's no llama.cpp setting called {key}."
+        text, low, high = LLAMA_SETTINGS[key]
+        value = str(value).strip().lower()
+        if value in ("", "auto"):
+            saved.pop(key, None)
+        elif value.isdigit() and low <= int(value) <= high:
+            saved[key] = int(value)
+        else:
+            return False, f"{text} must be a whole number from {low} to {high}, or auto."
+    private_folder(BASE)
+    write_json(SETTINGS_FILE, saved)
+    return True, "Saved. It applies when the model next loads."
+
+
+def llama_options():
+    """The command-line options that come from the settings."""
+    values = llama_values()
+    options = ["-c", str(settings()["context"])]
+    for key, flag in LLAMA_FLAGS.items():
+        if values[key] is not None:
+            options += [flag, str(values[key])]
+    return options
+
+
 def overview():
     """What the New session form needs to know."""
     kind = engine_kind()
     return {"models": find_models(), "installed": bool(server_command()), "install": installer.state(),
             "download": sum(size for _, _, size in ENGINES[kind]) if kind else 0, "context": settings()["context"],
             "modelInstall": model_installer.state(), "modelName": MODEL_NAME.removesuffix(".gguf"), "modelSize": MODEL_FILE[2],
-            "freeMemory": free_memory()}
+            "freeMemory": free_memory(),
+            "llama": [{"key": key, "label": text, "min": low, "max": high, "value": llama_values()[key]}
+                      for key, (text, low, high) in LLAMA_SETTINGS.items()]}
 
 
 # ---------------------------------------------------------------- the model manager
@@ -537,13 +587,15 @@ class Manager:
         self.port = 0
         self.key = ""
         self.ready = False
+        self.options = []  # What the running server was started with, from the settings.
+        self.context = 0
         self.used = time.time()
         self.errors = {}  # Model path -> (when, why) it couldn't be run.
         self.log_path = os.path.join(BASE, "llama-server.log")
 
     def save(self):
         write_json(SERVER_FILE, {"beat": time.time(), "model": self.model, "port": self.port, "key": self.key, "ready": self.ready,
-                                 "context": settings()["context"], "pid": os.getpid(),
+                                 "context": self.context or settings()["context"], "pid": os.getpid(),
                                  "errors": {model: {"at": at, "message": why} for model, (at, why) in self.errors.items()}})
 
     def stop(self):
@@ -569,7 +621,8 @@ class Manager:
             return
         self.model, self.port, self.key = model, free_port(), secrets.token_urlsafe(24)
         self.started = time.time()
-        arguments = [*program, "-m", model, "-c", str(settings()["context"]), "--host", "127.0.0.1", "--port", str(self.port),
+        self.options, self.context = llama_options(), settings()["context"]
+        arguments = [*program, "-m", model, *self.options, "--host", "127.0.0.1", "--port", str(self.port),
                      "-np", "1", "--jinja", "--offline"]
         environment = {**os.environ, "LLAMA_API_KEY": self.key}  # Not on the command line, where other programs could read it.
         options = {"stdin": subprocess.DEVNULL, "env": environment, "close_fds": True}
@@ -611,6 +664,8 @@ class Manager:
                 self.ready = True
             elif now - self.started > LOAD_SECONDS:
                 self.fail(self.model, "The model took too long to load.")
+        if self.process and not busy and self.options != llama_options():
+            self.stop()  # Changed settings apply from the next load, never in the middle of a request.
         # The model in use stays while anyone is using it; otherwise the one that has waited longest is loaded.
         if busy and not any(lease.get("model") == self.model for lease in busy):
             first = min(busy, key=lambda lease: lease.get("since", 0))
