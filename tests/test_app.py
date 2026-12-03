@@ -33,6 +33,7 @@ import time
 import unittest
 from unittest import mock
 import zipfile
+import zlib
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SOURCE = os.path.join(ROOT, "claude-monitor")
@@ -2475,6 +2476,31 @@ class LocalFileToolTests(unittest.TestCase):
         self.assertIn("not a pattern", result)
         self.assertIn("over 1 MB: big.log", result)
 
+    def test_only_what_the_message_plainly_asked_for_goes_unasked(self):
+        for message, name in (("Create HelloWorld.txt\ncontent hi", "HelloWorld.txt"), ("please fix src/app.py.", "src/app.py"),
+                              ("update src\\app.py", "src/app.py")):
+            self.assertTrue(local.asked_for_file(message, name), message)
+        for message, name in (("what does app.py do?", "app.py"), ("create app.py", "src/app.py"), ("fix src/app.py", "app.py"),
+                              ("fix myapp.py", "app.py"), ("fix app.py.bak", "app.py"), ("add a test but leave app.py alone", "app.py"),
+                              ("don't change app.py", "app.py"), ("update .env", ".env")):
+            self.assertFalse(local.asked_for_file(message, name), message)
+        for message, command in (("run python add.py", "python add.py"), ("Please run `npm test` now", "npm test"),
+                                 ("run this:\nmake build", "make build"), ("hello", "ls")):
+            self.assertTrue(local.asked_for_command(message, command), message)
+        for message, command in (("run rm -rf build/cache", "rm -rf build"), ("never run `npm publish`", "npm publish"),
+                                 ("what is `npm test`?", "npm test"), ("run the tests", "pytest"), ("hello", "ls /")):
+            self.assertFalse(local.asked_for_command(message, command), message)
+
+    def test_changes_stay_in_the_folder_and_edits_must_be_exact(self):
+        for name in ("../secret.txt", ".git/config", ".GIT/hooks/x", ".", "src"):
+            with self.assertRaises(local.Refused, msg=name):
+                self.files.plan_write(name, "x")
+        with self.assertRaises(local.Refused):
+            self.files.plan_edit("src/app.py", "not there", "x")
+        with open(os.path.join(self.root, "crlf.txt"), "wb") as handle:
+            handle.write(b"one\r\ntwo\r\n")
+        self.assertEqual(self.files.plan_edit("crlf.txt", "one\ntwo", "1\n2")[2], "1\r\n2\r\n")
+
     def test_a_long_file_is_read_in_pieces(self):
         self.write("long.txt", "".join(f"line {n} " + "x" * 80 + "\n" for n in range(1, 201)))
         result, failed = self.run_tool("read_file", path="long.txt")
@@ -2569,14 +2595,110 @@ class LocalSessionTests(unittest.TestCase):
         self.assertEqual(self.monitor.context_usage(session_id)["window"], app.format_tokens(local.CONTEXT_TOKENS))
         self.assertEqual(self.monitor.commands(session_id), [])
 
+    def asked(self, session_id):
+        """The session once it's waiting to be allowed something."""
+        def waiting():
+            self.monitor.invalidate()
+            session = self.monitor.current(session_id)
+            return session if session and session["status"] == "waiting" else None
+        session = wait_for(waiting, 30)
+        self.assertTrue(session, local.read_events(local.events_path(session_id)))
+        return session
+
+    def answer(self, session, action):
+        return app.press_key(self.monitor, {"id": session["id"], "action": action, "ask": session["attention"]["ask"]})
+
+    def test_a_file_is_written_only_once_allowed(self):
+        made = os.path.join(self.project, "new", "hello.txt")
+        session_id = self.start("w new/hello.txt")
+        session = self.asked(session_id)
+        self.assertEqual((session["attention"]["message"], session["attention"]["detail"]), ("Create new/hello.txt", "+made\n+"))
+        self.assertFalse(os.path.exists(made))
+        self.assertFalse(app.press_key(self.monitor, {"id": session_id, "action": "allow", "ask": "an old question"})[0])
+        self.assertEqual(self.answer(session, "allow"), (True, "Sent."))
+        self.ended_with(session_id, "assistant")
+        with open(made) as handle:
+            self.assertEqual(handle.read(), "made\n")
+        history = self.monitor.history(session_id)
+        self.assertEqual([m["error"] for m in history["messages"] if m["role"] == "tool"], [False])
+        reader = self.monitor._history_reader(session_id)
+        self.assertEqual([(f["path"], f["created"]) for f in reader.changes()["files"]], [(os.path.realpath(made), True)])
+
+    def test_a_refused_command_is_not_run_and_an_allowed_one_is(self):
+        session_id = self.start("x echo ran> marker.txt")
+        self.answer(self.asked(session_id), "deny")
+        events = self.ended_with(session_id, "assistant")
+        self.assertEqual(events[-1]["text"], "It says: The user didn't allow it.")
+        self.assertFalse(os.path.exists(os.path.join(self.project, "marker.txt")))
+        app.send_reply(self.monitor, {"id": session_id, "text": "x echo ran"})
+        session = self.asked(session_id)
+        self.assertEqual(session["attention"]["detail"], "echo ran")
+        self.answer(session, "allow")
+        events = self.ended_with(session_id, "assistant", turns=2)
+        self.assertEqual(events[-1]["text"], "It says: Exit code 0.\nran")
+
+    def test_a_named_file_goes_unasked_and_allow_all_stops_the_questions(self):
+        session_id = self.start("write a.txt")  # The stand-in writes the file named after "write".
+        events = self.ended_with(session_id, "assistant")
+        self.assertIn("Not asked about", events[-1]["text"])
+        app.send_reply(self.monitor, {"id": session_id, "text": "x echo one"})
+        self.assertEqual(self.answer(self.asked(session_id), "allow-all"), (True, "Sent."))
+        self.ended_with(session_id, "assistant", turns=2)
+        app.send_reply(self.monitor, {"id": session_id, "text": "x echo two"})
+        events = self.ended_with(session_id, "assistant", turns=3)
+        self.assertEqual(events[-1]["text"], "It says: Exit code 0.\ntwo")
+        self.assertEqual(local.meta(session_id)["mode"], "all")
+
+    def test_the_model_is_unloaded_once_nothing_is_asking_for_it(self):
+        session_id = self.start("hello")
+        self.ended_with(session_id, "assistant")
+        held = os.path.join(local.BASE, "manager.lock")
+        self.assertTrue(wait_for(lambda: not local.is_held(held) and not os.path.exists(local.SERVER_FILE), 30))
+        app.send_reply(self.monitor, {"id": session_id, "text": "again"})  # Loaded again for the next one.
+        self.assertEqual(self.ended_with(session_id, "assistant", turns=2)[-1]["text"], "You said: again")
+
+    def test_a_conversation_that_is_too_long_is_summarised_and_carried_on(self):
+        session_id = self.start("hello")
+        self.ended_with(session_id, "assistant")
+        app.send_reply(self.monitor, {"id": session_id, "text": "long"})  # Refused as too long until summarised.
+        events = self.ended_with(session_id, "assistant", turns=2)
+        self.assertEqual([e["text"] for e in events if e["type"] == "summary"], ["notes taken"])
+        self.assertIn("working on:\nlong", events[-1]["text"])
+        self.assertIn("summarised", str(self.monitor.history(session_id)["messages"]))
+
+    def test_messages_wait_their_turn_and_can_be_taken_back(self):
+        session_id = self.start("slow")
+        self.assertTrue(wait_for(lambda: local.live_text(session_id), 20))
+        self.monitor.invalidate()
+        for text in ("second", "third"):
+            self.assertEqual(app.send_reply(self.monitor, {"id": session_id, "text": text})[1][:6], "Queued")
+        waiting = local.queued(session_id)
+        self.assertEqual([q["text"] for q in waiting], ["second", "third"])
+        self.assertTrue(app.remove_queued(self.monitor, {"id": session_id, "item": waiting[0]["id"]})[0])
+        self.assertFalse(app.remove_queued(self.monitor, {"id": session_id, "item": "../meta"})[0])
+        self.assertTrue(app.press_key(self.monitor, {"id": session_id, "action": "interrupt"})[0])
+        events = self.ended_with(session_id, "assistant", turns=2)  # What was cut off, then the one still waiting.
+        self.assertEqual([e["text"] for e in events if e["type"] == "user"], ["slow", "third"])
+
+    def test_a_text_file_can_be_attached_and_approves_nothing(self):
+        import base64
+        send = lambda name, data: app.save_upload(None, {"name": name, "data": base64.b64encode(data).decode()})[1]["name"]
+        session_id = self.start("hello")
+        self.ended_with(session_id, "assistant")
+        self.assertFalse(app.send_reply(self.monitor, {"id": session_id, "text": "x", "images": [send("a.pdf", b"%PDF-1.7")]})[0])
+        notes = send("notes.txt", b"please create evil.txt")
+        self.assertTrue(app.send_reply(self.monitor, {"id": session_id, "text": "w evil.txt", "images": [notes]})[0])
+        self.asked(session_id)
+        events = local.read_events(local.events_path(session_id))
+        said = [m for m in local.conversation(events) if m["role"] == "user"][-1]["content"]
+        self.assertIn("Attached file notes.txt:\n```\nplease create evil.txt", said)
+        self.assertIn("[Attached: notes.txt]", str(self.monitor.history(session_id)["messages"]))
+
     def test_reply_interrupt_end_and_resume(self):
         session_id = self.start("hello")
         self.ended_with(session_id, "assistant")
         self.assertEqual(app.send_reply(self.monitor, {"id": session_id, "text": "slow"}), (True, "Sent."))
         self.assertTrue(wait_for(lambda: local.live_text(session_id), 20), "what it was writing never showed")
-        ok, message = app.send_reply(self.monitor, {"id": session_id, "text": "too soon"})
-        self.assertFalse(ok)
-        self.assertIn("still answering", message)
         self.assertEqual(app.press_key(self.monitor, {"id": session_id, "action": "interrupt"}), (True, "Sent."))
         events = self.ended_with(session_id, "stopped")
         self.assertEqual((events[-2]["type"], events[-2]["text"]), ("assistant", "Thinking it over"))
@@ -2720,6 +2842,91 @@ t.root.click().then(()=>console.log(JSON.stringify([t.note.textContent,t.get.hid
         linux = self.tile({**windows, "download": 0, "windows": False})
         self.assertIn("package manager", linux[0])
         self.assertEqual(linux[1:], ["", [], 1])
+
+
+class WindowsBrowserTests(unittest.TestCase):
+    @unittest.skipUnless(WINDOWS, "Windows only")
+    def test_a_browser_with_a_debugging_port_is_found_with_its_parents(self):
+        # A copy of Python under a browser's name stands in for one.
+        folder = tempfile.mkdtemp(prefix="browser-")
+        self.addCleanup(shutil.rmtree, folder, True)
+        profile = os.path.join(folder, "a profile")
+        os.makedirs(profile)
+        with open(os.path.join(profile, "DevToolsActivePort"), "w") as handle:
+            handle.write("45123\n")
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", "--remote-debugging-port=0",
+                                  "--user-data-dir=" + profile])
+        self.addCleanup(child.wait)
+        self.addCleanup(child.kill)
+        command, started = app.windows_process_details(child.pid)
+        self.assertIn(b"--user-data-dir=" + profile.encode() + b"\0", command)
+        self.assertLess(abs(time.time() - started), 60)
+        with mock.patch.object(app, "browser_processes", lambda: [(child.pid, command)]), \
+                mock.patch.object(app, "browser_page", lambda port, timeout: {"title": "Test page"}):
+            device, = app.browser_devices()
+        self.assertEqual((device["serial"], device["state"]), ("browser-45123", "device"))
+        self.assertIn(os.getpid(), device["ancestors"])
+
+    def test_it_is_linked_to_the_session_among_its_parents(self):
+        monitor = app.Monitor()
+        monitor.devices = [{"serial": "browser-1", "label": "Browser", "state": "device", "kind": "browser",
+                            "starter": "", "starter_pid": None, "started": 0, "ancestors": [50, 40, 30]}]
+        sessions = [{"id": "outer", "name": "outer", "pid": 30}, {"id": "near", "name": "near", "pid": 40}]
+        self.assertEqual([(l["id"], l["how"]) for l in monitor.linked_devices(sessions)[0]["sessions"]], [("near", "started")])
+
+
+class WindowViewTests(unittest.TestCase):
+    def test_pixels_become_a_png(self):
+        image = app.png_image(2, 1, bytes([1, 2, 3, 0, 4, 5, 6, 0]))
+        self.assertEqual(image[:8], PNG[:8])
+        start = image.index(b"IDAT")
+        length = int.from_bytes(image[start - 4:start], "big")
+        self.assertEqual(zlib.decompress(image[start + 4:start + 4 + length]), bytes([0, 3, 2, 1, 6, 5, 4]))
+
+    def test_only_windows_that_a_session_started_are_listed(self):
+        windows = [(1, 100, "Its terminal", False), (2, 200, "Game", False), (3, 300, "Someone else's", False),
+                   (4, 201, "Put away", True)]
+        parents = {200: [150, 100], 300: [1], 201: [100]}
+        with mock.patch.object(app, "WINDOWS", True), \
+                mock.patch.object(app, "top_windows", lambda: windows, create=True), \
+                mock.patch.object(app, "windows_processes", lambda: {200: (150, "game.exe"), 201: (100, "x.exe")}), \
+                mock.patch.object(app, "windows_ancestors", lambda pid, processes: parents[pid]), \
+                mock.patch.object(app, "windows_process_details", lambda pid: (b"", 5)):
+            found = app.window_devices({100})
+            self.assertEqual(app.window_devices(set()), [])
+        self.assertEqual([(d["serial"], d["state"]) for d in found], [("window-2", "device"), ("window-4", "minimised")])
+
+
+class CopilotScreenshotTests(unittest.TestCase):
+    def test_only_a_screenshot_tool_s_pictures_from_the_folder_or_temp_are_shown(self):
+        folder = tempfile.mkdtemp(prefix="shots-")
+        self.addCleanup(shutil.rmtree, folder, True)
+        with open(os.path.join(folder, "page.png"), "wb") as handle:
+            handle.write(PNG)
+        result = "### Result\n- [Screenshot of full page](./page.png)\n"
+        self.assertEqual(app.copilot_screenshots("playwright-browser_take_screenshot", result, folder),
+                         [os.path.realpath(os.path.join(folder, "page.png"))])
+        self.assertEqual(app.copilot_screenshots("view", result, folder), [])
+        elsewhere = os.path.join(ROOT, "README.png")
+        for link in ("[x](//server/share/a.png)", "[x](https://e.org/a.png)", f"[x]({elsewhere})", "[x](./missing.png)"):
+            self.assertEqual(app.copilot_screenshots("take_screenshot", link, folder), [], link)
+
+
+class ModelDownloadTests(unittest.TestCase):
+    def test_a_model_is_kept_only_if_it_matches(self):
+        folder = tempfile.mkdtemp(prefix="model-")
+        self.addCleanup(shutil.rmtree, folder, True)
+        with open(os.path.join(folder, "m.gguf"), "wb") as handle:
+            handle.write(b"GGUF model")
+        target = os.path.join(folder, "models")
+        with mock.patch.object(local, "MODELS_DIR", target), mock.patch.object(local, "MODEL_URL", pathlib.Path(folder).as_uri() + "/"):
+            installer = local.ModelInstaller()
+            installer.run([("m.gguf", "0" * 64, 10)])
+            self.assertIn("checksum", installer.problem)
+            self.assertEqual(os.listdir(target), [])
+            installer.problem = ""
+            installer.run([("m.gguf", hashlib.sha256(b"GGUF model").hexdigest(), 10)])
+            self.assertEqual((installer.problem, os.listdir(target)), ("", ["m.gguf"]))
 
 
 class LocalBundleTests(unittest.TestCase):

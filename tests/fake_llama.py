@@ -2,6 +2,8 @@
 same key and streams replies the same way. What it replies depends on the last message:
 
   a user message "read NAME"   asks to read that file, then repeats what came back
+  "write NAME" / "run COMMAND"  asks to write "made" into that file, or to run that command
+  "w NAME" / "x COMMAND"        the same, in words that don't themselves ask for it
   "slow"                       writes a word and then nothing for a long time
   "full"                       refuses, as llama.cpp does when the conversation doesn't fit
   "loop"                       asks to list the files again and again
@@ -37,7 +39,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
         request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         last = request["messages"][-1]
         asked = [m["content"] for m in request["messages"] if m["role"] == "user"][-1]
-        if asked == "full":
+        if "tools" not in request:  # Asked for notes on a long conversation.
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            self.send({"content": "notes taken"})
+            return self.finish("stop")
+        if asked == "full" or asked.endswith("working on:\nfull") or (asked == "long"):
             return self.refuse(400, '{"error":"the request exceeds the available context size"}')
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
@@ -48,6 +56,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
         if asked == "loop":
             self.call("list_files", {})
+        elif asked.startswith(("write ", "w ")) and last["role"] == "user":
+            self.call("write_file", {"path": asked.splitlines()[0].split(" ", 1)[1], "content": "made\n"})
+        elif asked.startswith(("run ", "x ")) and last["role"] == "user":
+            self.call("run_command", {"command": asked.split(" ", 1)[1]})
         elif asked.startswith("read ") and last["role"] == "user":
             self.call("read_file", {"path": asked[5:]})
         else:

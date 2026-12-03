@@ -60,6 +60,7 @@ import urllib.request
 import uuid
 import webbrowser
 import zipfile
+import zlib
 
 import bullpen_local  # The one other file of the app. .github/bundle_local.py puts it inside this one for the Linux release.
 
@@ -1189,6 +1190,8 @@ class Monitor:
                     failure = transcript.failure if transcript else None
                     session["failure"] = None if failure and queue_state["dismissed"].get(session["id"]) == failure["at"] else failure
                     session["retryAt"] = (queue_state["retries"].get(session["id"]) or {}).get("at")
+                    if session["provider"] == "local":
+                        session["queue"] = bullpen_local.queued(session["id"])
                     if session["provider"] in ("copilot", "local"):
                         session["contextPercent"], session["modelNow"] = transcript.context_percent, session["model"]
                         continue
@@ -1200,7 +1203,7 @@ class Monitor:
                     chosen = transcript.resume_model if transcript and transcript.resume_model is not None else self.chosen_models.get(session["id"], "")
                     session["modelNow"], session["model"] = session["model"], model_label(session["model"], chosen)
                 link_started_sessions(sessions)
-                self.devices, self.adb = find_devices()
+                self.devices, self.adb = find_devices({s["pid"] for s in sessions if s.get("pid")})
                 with self.frames_lock:
                     live = {device["serial"] for device in self.devices}
                     self.frames = {serial: frame for serial, frame in self.frames.items() if serial in live}
@@ -1307,17 +1310,21 @@ class Monitor:
         doing = state.get("state") or "idle"
         pending = list(transcript.pending.values())
         busy = session.get("status") == "busy"
-        now = (pending[-1] if doing == "working" and pending else "" if doing in ("working", "idle") else doing.capitalize()) if busy else ""
+        now = (pending[-1] if doing == "working" and pending else "" if doing in ("working", "idle", "waiting") else doing.capitalize()) if busy else ""
+        asking = state.get("asking") if session.get("status") == "waiting" else None
+        attention = {"kind": "permission", "message": clean(asking["line"])[:MAX_TEXT], "at": asking["at"],
+                     "ago": int(time.time() - asking["at"]), "ask": asking["id"],
+                     "detail": history_text(asking["detail"], 6000)} if asking else None
         return {
             "provider": "local", "id": session["sessionId"], "name": session.get("name") or transcript.title[:60] or session["sessionId"][:8],
-            "status": "busy" if busy else "idle", "kind": "", "pid": session.get("pid"), "cwd": session.get("cwd", ""),
+            "status": "waiting" if asking else "busy" if busy else "idle", "kind": "", "pid": session.get("pid"), "cwd": session.get("cwd", ""),
             "project": os.path.basename(session.get("cwd", "").rstrip("/\\")), "branch": "",
             "model": bullpen_local.model_label(session.get("model", "")), "context": format_tokens(transcript.context),
             "up": format_age(time.time() - started / 1000) if started else "-", "quiet": int(quiet) if quiet is not None else None,
             "title": transcript.title[:MAX_TEXT], "prompt": transcript.prompt[:MAX_TEXT], "said": transcript.text[:MAX_TEXT],
             "now": now[:MAX_TEXT], "actions": [a[:MAX_TEXT] for a in reversed(transcript.actions)], "subagents": [],
-            "background": [], "job": "", "hosted": False, "tmux": None, "attention": None, "heldBusy": False, "panel": False,
-            "waitingFor": "", "draft": "", "mode": "Read only",
+            "background": [], "job": "", "hosted": False, "tmux": None, "attention": attention, "heldBusy": False, "panel": False,
+            "waitingFor": "", "draft": "", "mode": bullpen_local.MODES.get(state.get("mode"), "Read only"),
         }
 
     @staticmethod
@@ -1370,6 +1377,7 @@ class Monitor:
         result = []
         for device in self.devices:
             starter = pids.get(device["starter_pid"]) or (device["starter"] if device["starter"] in names else None)
+            starter = starter or next((pids[a] for a in device.get("ancestors", ()) if a in pids), None)  # Nearest first.
             used = {}
             for sid in names:
                 transcript = self.transcripts.get(sid)
@@ -1406,13 +1414,16 @@ class Monitor:
         with frame["lock"]:
             if time.time() - frame["at"] >= frame["gap"]:
                 started, previous = time.time(), frame["image"]
-                browser = serial.startswith(("browser-", "printer-", "camera-"))
+                browser = serial.startswith(("browser-", "printer-", "camera-", "window-"))
+                window = next((d for d in self.devices if d["serial"] == serial and d.get("kind") == "window"), None)
                 # JPEG is several times faster, but only newer system images have it.
                 if serial.startswith("printer-"):
                     frame["image"] = printer_camera(serial[len("printer-"):]).frame()
                 elif serial.startswith("camera-"):
                     feed = network_camera(serial[len("camera-"):])
                     frame["image"] = feed.frame() if feed else None
+                elif window:
+                    frame["image"] = capture_window(int(serial[len("window-"):]), window["pid"])
                 elif browser:
                     frame["image"] = capture_browser(int(serial[len("browser-"):]))
                 else:
@@ -1794,10 +1805,143 @@ def find_adb(emulators):
     return next((c for c in candidates if c and os.access(c, os.X_OK)), None)
 
 
-def find_devices():
+# ---- A live view of the apps a session runs ----
+# Only windows opened by processes that a session started are ever listed or captured, never the rest of the screen,
+# and not consoles, which only repeat what the session view already shows.
+CONSOLE_CLASSES = {"ConsoleWindowClass", "CASCADIA_HOSTING_WINDOW_CLASS", "PseudoConsoleWindow"}
+WINDOW_MAX_PIXELS = 1280  # The longer side of a picture of a window.
+
+
+def window_libraries():
+    user, gdi, dwm = ctypes.WinDLL("user32"), ctypes.WinDLL("gdi32"), ctypes.WinDLL("dwmapi")
+    for library, name, result, arguments in (
+            (user, "IsWindow", wintypes.BOOL, [wintypes.HWND]), (user, "IsWindowVisible", wintypes.BOOL, [wintypes.HWND]),
+            (user, "IsIconic", wintypes.BOOL, [wintypes.HWND]), (user, "GetWindow", wintypes.HWND, [wintypes.HWND, wintypes.UINT]),
+            (user, "GetWindowTextW", ctypes.c_int, [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]),
+            (user, "GetClassNameW", ctypes.c_int, [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]),
+            (user, "GetWindowRect", wintypes.BOOL, [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]),
+            (user, "GetWindowThreadProcessId", wintypes.DWORD, [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]),
+            (user, "PrintWindow", wintypes.BOOL, [wintypes.HWND, wintypes.HDC, wintypes.UINT]),
+            (user, "GetDC", wintypes.HDC, [wintypes.HWND]), (user, "ReleaseDC", ctypes.c_int, [wintypes.HWND, wintypes.HDC]),
+            (gdi, "CreateCompatibleDC", wintypes.HDC, [wintypes.HDC]), (gdi, "DeleteDC", wintypes.BOOL, [wintypes.HDC]),
+            (gdi, "CreateCompatibleBitmap", wintypes.HBITMAP, [wintypes.HDC, ctypes.c_int, ctypes.c_int]),
+            (gdi, "SelectObject", wintypes.HGDIOBJ, [wintypes.HDC, wintypes.HGDIOBJ]),
+            (gdi, "DeleteObject", wintypes.BOOL, [wintypes.HGDIOBJ]), (gdi, "SetStretchBltMode", ctypes.c_int, [wintypes.HDC, ctypes.c_int]),
+            (gdi, "StretchBlt", wintypes.BOOL, [wintypes.HDC] + [ctypes.c_int] * 4 + [wintypes.HDC] + [ctypes.c_int] * 4 + [wintypes.DWORD]),
+            (gdi, "GetDIBits", ctypes.c_int, [wintypes.HDC, wintypes.HBITMAP, wintypes.UINT, wintypes.UINT, ctypes.c_void_p,
+                                              ctypes.c_void_p, wintypes.UINT])):
+        function = getattr(library, name)
+        function.restype, function.argtypes = result, arguments
+    # Real pixel sizes on a scaled display, for this thread only.
+    with contextlib.suppress(AttributeError):
+        user.SetThreadDpiAwarenessContext.restype = ctypes.c_void_p
+        user.SetThreadDpiAwarenessContext.argtypes = [ctypes.c_void_p]
+        user.SetThreadDpiAwarenessContext(ctypes.c_void_p(-4))
+    return user, gdi, dwm
+
+
+def top_windows():
+    """(handle, pid, title, minimised) of each window that would have a taskbar button."""
+    user, _, dwm = window_libraries()
+    found = []
+
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    def look(handle, _):
+        if not user.IsWindowVisible(handle) or user.GetWindow(handle, 4):  # GW_OWNER: a window's own dialogs go with it.
+            return True
+        title, kind, box, cloaked = ctypes.create_unicode_buffer(200), ctypes.create_unicode_buffer(80), wintypes.RECT(), wintypes.DWORD()
+        user.GetWindowTextW(handle, title, len(title))
+        user.GetClassNameW(handle, kind, len(kind))
+        dwm.DwmGetWindowAttribute(wintypes.HWND(handle), 14, ctypes.byref(cloaked), 4)  # DWMWA_CLOAKED: not really shown.
+        minimised = bool(user.IsIconic(handle))
+        user.GetWindowRect(handle, ctypes.byref(box))
+        small = not minimised and (box.right - box.left < 100 or box.bottom - box.top < 80)
+        if title.value and kind.value not in CONSOLE_CLASSES and not cloaked.value and not small:
+            pid = wintypes.DWORD()
+            user.GetWindowThreadProcessId(handle, ctypes.byref(pid))
+            found.append((handle, pid.value, title.value, minimised))
+        return True
+
+    user.EnumWindows(look, 0)
+    return found
+
+
+def window_devices(session_pids):
+    """The windows opened by processes that the sessions with these pids started."""
+    if not WINDOWS or not session_pids:
+        return []
+    processes, devices = None, []
+    for handle, pid, title, minimised in top_windows():
+        if pid in session_pids or pid == os.getpid():
+            continue  # A session's own window, such as its terminal.
+        processes = processes or windows_processes()
+        ancestors = windows_ancestors(pid, processes)
+        if not session_pids.intersection(ancestors):
+            continue
+        command, started = windows_process_details(pid)
+        if BROWSER_PORT_ARG.search(command) and processes.get(pid, (0, ""))[1].lower().encode(errors="replace").startswith(BROWSER_NAMES):
+            continue  # Already shown as a browser, through its debugging port.
+        devices.append({"serial": f"window-{handle}", "label": ("App · " + clean(title))[:100],
+                        "state": "minimised" if minimised else "device", "kind": "window", "starter": "",
+                        "starter_pid": None, "ancestors": ancestors, "started": started, "pid": pid})
+    return devices
+
+
+def png_image(width, height, bgra):
+    """A PNG of 32-bit pixels, top row first, as Windows hands them over."""
+    rgb = bytearray(width * height * 3)
+    rgb[0::3], rgb[1::3], rgb[2::3] = bgra[2::4], bgra[1::4], bgra[0::4]
+    rows = b"".join(b"\0" + bytes(rgb[y * width * 3:(y + 1) * width * 3]) for y in range(height))
+
+    def chunk(kind, data):
+        return struct.pack("!I", len(data)) + kind + data + struct.pack("!I", zlib.crc32(kind + data))
+
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack("!IIBBBBB", width, height, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(rows, 1)) + chunk(b"IEND", b""))
+
+
+def capture_window(handle, pid):
+    """(content type, image) of one window, even when others cover it, or None."""
+    user, gdi, _ = window_libraries()
+    owner, box = wintypes.DWORD(), wintypes.RECT()
+    user.GetWindowThreadProcessId(handle, ctypes.byref(owner))
+    # The handle could have passed to another program's window since it was listed.
+    if owner.value != pid or user.IsIconic(handle) or not user.GetWindowRect(handle, ctypes.byref(box)):
+        return None
+    width, height = box.right - box.left, box.bottom - box.top
+    if not (0 < width <= 10000 and 0 < height <= 10000):
+        return None
+    scale = min(1, WINDOW_MAX_PIXELS / max(width, height))
+    small_width, small_height = max(1, int(width * scale)), max(1, int(height * scale))
+    screen = user.GetDC(None)
+    full, small = gdi.CreateCompatibleDC(screen), gdi.CreateCompatibleDC(screen)
+    full_bitmap = gdi.CreateCompatibleBitmap(screen, width, height)
+    small_bitmap = gdi.CreateCompatibleBitmap(screen, small_width, small_height)
+    try:
+        before_full, before_small = gdi.SelectObject(full, full_bitmap), gdi.SelectObject(small, small_bitmap)
+        printed = user.PrintWindow(handle, full, 2)  # PW_RENDERFULLCONTENT, which includes what the graphics card draws.
+        gdi.SetStretchBltMode(small, 4)  # HALFTONE
+        gdi.StretchBlt(small, 0, 0, small_width, small_height, full, 0, 0, width, height, 0x00CC0020)
+        gdi.SelectObject(full, before_full)
+        gdi.SelectObject(small, before_small)
+        # BITMAPINFOHEADER: a negative height asks for the top row first.
+        header = ctypes.create_string_buffer(struct.pack("<IiiHHIIiiII", 40, small_width, -small_height, 1, 32, 0, 0, 0, 0, 0, 0), 56)
+        pixels = ctypes.create_string_buffer(small_width * small_height * 4)
+        read = gdi.GetDIBits(screen, small_bitmap, 0, small_height, pixels, header, 0)
+    finally:
+        gdi.DeleteObject(full_bitmap)
+        gdi.DeleteObject(small_bitmap)
+        gdi.DeleteDC(full)
+        gdi.DeleteDC(small)
+        user.ReleaseDC(None, screen)
+    return ("image/png", png_image(small_width, small_height, pixels.raw)) if printed and read else None
+
+
+def find_devices(session_pids=frozenset()):
     """Emulators, adb devices, browsers with a debugging port and printer cameras. Returns (devices, adb path)."""
     devices, adb = find_android_devices()
-    return sorted(devices + browser_devices(), key=lambda d: d["serial"]) + printer_devices() + camera_devices(), adb
+    shown = devices + browser_devices() + window_devices(session_pids)
+    return sorted(shown, key=lambda d: d["serial"]) + printer_devices() + camera_devices(), adb
 
 
 def session_ancestor(pid):
@@ -1825,14 +1969,100 @@ def session_ancestor(pid):
     return "", None
 
 
+def windows_processes():
+    """{pid: (parent pid, program name)} of every process. Windows only."""
+    class Entry(ctypes.Structure):  # PROCESSENTRY32W
+        _fields_ = [("size", wintypes.DWORD), ("usage", wintypes.DWORD), ("pid", wintypes.DWORD), ("heap", ctypes.c_size_t),
+                    ("module", wintypes.DWORD), ("threads", wintypes.DWORD), ("parent", wintypes.DWORD),
+                    ("priority", ctypes.c_long), ("flags", wintypes.DWORD), ("name", wintypes.WCHAR * 260)]
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    kernel.Process32FirstW.argtypes = kernel.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(Entry)]
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    snapshot = kernel.CreateToolhelp32Snapshot(2, 0)  # TH32CS_SNAPPROCESS
+    if snapshot == wintypes.HANDLE(-1).value:
+        return {}
+    entry, found = Entry(), {}
+    entry.size = ctypes.sizeof(entry)
+    try:
+        more = kernel.Process32FirstW(snapshot, ctypes.byref(entry))
+        while more:
+            found[entry.pid] = (entry.parent, entry.name)
+            more = kernel.Process32NextW(snapshot, ctypes.byref(entry))
+    finally:
+        kernel.CloseHandle(snapshot)
+    return found
+
+
+def windows_process_details(pid):
+    """(command line as /proc gives it, when it started) of one process, or (b"", 0) if it can't be read."""
+    class Text(ctypes.Structure):  # UNICODE_STRING
+        _fields_ = [("length", ctypes.c_ushort), ("room", ctypes.c_ushort), ("at", ctypes.c_void_p)]
+
+    kernel, ntdll, shell = ctypes.WinDLL("kernel32"), ctypes.WinDLL("ntdll"), ctypes.WinDLL("shell32")
+    kernel.OpenProcess.restype = wintypes.HANDLE
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
+    kernel.LocalFree.argtypes = [ctypes.c_void_p]
+    ntdll.NtQueryInformationProcess.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.ULONG,
+                                                ctypes.POINTER(wintypes.ULONG)]
+    shell.CommandLineToArgvW.restype = ctypes.POINTER(wintypes.LPWSTR)
+    shell.CommandLineToArgvW.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(ctypes.c_int)]
+    handle = kernel.OpenProcess(0x1000, False, int(pid))  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not handle:
+        return b"", 0
+    try:
+        command, started = b"", 0
+        times = [wintypes.FILETIME() for _ in range(4)]
+        if kernel.GetProcessTimes(handle, *(ctypes.byref(t) for t in times)):
+            started = ((times[0].dwHighDateTime << 32) + times[0].dwLowDateTime) / 1e7 - 11644473600
+        room = ctypes.create_string_buffer(70000)
+        if ntdll.NtQueryInformationProcess(handle, 60, room, len(room), None) == 0:  # ProcessCommandLineInformation
+            text = Text.from_buffer(room)
+            line = ctypes.wstring_at(text.at, text.length // 2) if text.at else ""
+            count = ctypes.c_int()
+            parts = shell.CommandLineToArgvW(line, ctypes.byref(count)) if line else None
+            if parts:
+                command = b"".join(parts[i].encode(errors="replace") + b"\0" for i in range(count.value))
+                kernel.LocalFree(parts)
+        return command, started
+    finally:
+        kernel.CloseHandle(handle)
+
+
+def windows_ancestors(pid, processes):
+    """The pids of a process's parent, grandparent and so on. A parent that has exited ends the chain, as does one
+    that started after its child: that is another process given the same number since."""
+    chain, started = [], windows_process_details(pid)[1]
+    while len(chain) < 40:
+        parent = processes.get(pid, (0, ""))[0]
+        if parent not in processes or parent in chain:
+            break
+        parent_started = windows_process_details(parent)[1]
+        if parent_started and started and parent_started > started:
+            break
+        chain.append(parent)
+        pid, started = parent, parent_started or started
+    return chain
+
+
+def browser_processes():
+    """Each running browser process, as (pid, command line with its arguments NUL-separated)."""
+    if WINDOWS:
+        for pid, (_, name) in windows_processes().items():
+            if name.lower().encode(errors="replace").startswith(BROWSER_NAMES):
+                yield pid, windows_process_details(pid)[0]
+        return
+    for pid in proc_pids():
+        if read_proc(pid, "comm").strip().startswith(BROWSER_NAMES):
+            yield pid, read_proc(pid, "cmdline")
+
+
 def browser_devices():
     """Browsers started with a debugging port. Only the main browser process is counted, once per port."""
     found = {}
-    for pid in proc_pids():
-        comm = read_proc(pid, "comm").strip()
-        if not comm.startswith(BROWSER_NAMES):
-            continue
-        command = read_proc(pid, "cmdline")
+    for pid, command in browser_processes():
         match = BROWSER_PORT_ARG.search(command)
         if not match or b"--type=" in command:
             continue  # Helper processes, such as renderers, repeat the main one's flags.
@@ -1841,10 +2071,12 @@ def browser_devices():
         if not port or port > 65535:
             continue
         # A browser that has hung or is shutting down can keep the flag after letting the port go.
-        rank = (port not in listening, process_start_time(pid))
+        rank = (port not in listening, windows_process_details(pid)[1] if WINDOWS else process_start_time(pid))
         if port not in found or rank < found[port]["rank"]:
-            starter, starter_pid = session_ancestor(pid)
-            found[port] = {"rank": rank, "started": rank[1], "starter": starter, "starter_pid": starter_pid}
+            # Windows can't read a process's environment this way, so the session is whichever one is among its parents.
+            starter, starter_pid = ("", None) if WINDOWS else session_ancestor(pid)
+            found[port] = {"rank": rank, "started": rank[1], "starter": starter, "starter_pid": starter_pid,
+                           **({"ancestors": windows_ancestors(pid, windows_processes())} if WINDOWS else {})}
     devices = []
     for port, browser in found.items():
         page = browser_page(port, CDP_LIST_TIMEOUT_SECONDS)
@@ -4360,6 +4592,26 @@ def note_copilot_edit(files, name, arguments, cwd="", diff=""):
         note_file_change(files, result)
 
 
+# A browser tool saves a screenshot to a file and Copilot records only a link to it, such as [Screenshot](./page.png).
+COPILOT_PICTURE_LINK = re.compile(r"\]\(<?([^)<>\r\n]+\.(?:png|jpe?g|webp))>?\)", re.I)
+
+
+def copilot_screenshots(name, result, cwd):
+    """The picture files a screenshot tool's result links to. Only ones in the session's folder or the temporary
+    folder are taken, so a result can't have the app show any other file."""
+    if "screenshot" not in name.lower():
+        return []
+    roots = [os.path.realpath(root) for root in (cwd, tempfile.gettempdir()) if root]
+    found = []
+    for link in COPILOT_PICTURE_LINK.findall(result)[:MAX_TOOL_IMAGES]:
+        if link.startswith(("\\\\", "//")) or "://" in link:
+            continue
+        path = os.path.realpath(os.path.join(cwd or "", link))
+        if os.path.isabs(path) and any(bullpen_local.inside(path, root) for root in roots) and os.path.isfile(path):
+            found.append(path)
+    return found
+
+
 class CopilotTranscript:
     """Follows one Copilot session's events.jsonl, with the attributes the page's session list needs, as Transcript has."""
 
@@ -4763,6 +5015,8 @@ class CopilotHistoryReader(HistoryReader):
         message["result"] = preview(text)
         message["error"] = data.get("success") is False
         message["more"] = message["more"] or len(text) > HISTORY_TOOL_TEXT
+        tool["pictures"] = [] if message["error"] else copilot_screenshots(tool["name"], text, self.cwd)
+        message["images"] = len(tool["pictures"])
         if tool["name"] in COPILOT_AGENT_TOOLS:
             self.results[data.get("toolCallId")] = text
         if data.get("success") is not False and (tool["name"] in COPILOT_EDIT_TOOLS or data.get("fileEdits")):
@@ -4839,7 +5093,16 @@ class CopilotHistoryReader(HistoryReader):
         return details
 
     def tool_image(self, tool_id, number):
-        return None
+        pictures = (self.tools.get(tool_id) or {}).get("pictures") or []
+        if not 0 <= number < len(pictures):
+            return None
+        try:
+            with open(pictures[number], "rb") as handle:
+                data = handle.read(MAX_UPLOAD_BYTES + 1)
+        except OSError:
+            return None
+        kind = image_type(data)  # By what's in it, not what it's called.
+        return (UPLOAD_TYPES[kind], data) if kind and len(data) <= MAX_UPLOAD_BYTES else None
 
     def subagent_reader(self, agent_id):
         """Its steps are in this log, so this reader answers for them too."""
@@ -4909,9 +5172,11 @@ class LocalTranscript:
         kind = event.get("type")
         if kind == "session":
             self.model = bullpen_local.model_label(event["model"])
+        elif kind == "summary":
+            self.context = 0
         elif kind == "user":
             self.human_messages += 1
-            self.prompt = clean(event["text"])
+            self.prompt = clean(event["text"] or ", ".join(f["name"] for f in event.get("files") or []))
             self.title = self.title or self.prompt[:120]
         elif kind == "assistant":
             if event.get("text"):
@@ -4939,8 +5204,10 @@ class LocalHistoryReader(HistoryReader):
         self.entry_at = event.get("at") or 0
         self.first_at = self.first_at or self.entry_at
         if kind == "user":
-            text = history_text(event.get("text", ""), HISTORY_TEXT)
+            attached = ", ".join(f["name"] for f in event.get("files") or [])
+            text = history_text((event.get("text", "") + (f"\n[Attached: {attached}]" if attached else "")).strip(), HISTORY_TEXT)
             self.add({"role": "you", "text": text})
+            self.previous_turn_at[id(self.turn)] = self.entry_at
             self.turn = self.new_turn(text, self.entry_at)
         elif kind == "assistant":
             if str(event.get("text", "")).strip():
@@ -4957,8 +5224,13 @@ class LocalHistoryReader(HistoryReader):
             tool = self.tools[event["id"]]
             tool["result_at"] = position
             result = str(event.get("result", ""))
+            if event.get("change"):
+                note_file_change(self.turn["files"], event["change"])
+                self.changed_turn = self.turn
             tool["message"].update(pending=False, result=preview(result), error=bool(event.get("failed")),
                                    done=round(self.entry_at, 1), more=tool["message"]["more"] or len(result) > HISTORY_TOOL_TEXT)
+        elif kind == "summary":
+            self._add_note("The earlier conversation was summarised, to make room")
         elif kind in ("error", "stopped"):
             for tool in self.tools.values():
                 if tool["message"]["pending"]:
@@ -5002,7 +5274,10 @@ def start_local_session(monitor, request):
         return False, f"That isn't a model file Bullpen can use (a .gguf chat model): {model}"
     if not bullpen_local.server_command():
         return False, "llama.cpp, which runs the model, isn't installed yet. Click Download llama.cpp first."
-    session_id = bullpen_local.create(cwd, model, prompt, clean(request.get("name", ""))[:MAX_NAME])
+    mode = str(request.get("localMode") or "ask")
+    if mode not in bullpen_local.MODES:
+        return False, "Choose what the session may do."
+    session_id = bullpen_local.create(cwd, model, prompt, clean(request.get("name", ""))[:MAX_NAME], mode)
     started, message = bullpen_local.start_agent(session_id)
     if not started:
         bullpen_local.delete(session_id)
@@ -5016,7 +5291,7 @@ def resume_local_session(monitor, session_id):
         return False, "That session is already running."
     if not os.path.isdir(about["cwd"]):
         return False, f"Its folder no longer exists: {about['cwd']}"
-    bullpen_local.take_inbox(session_id, only=("stop", "end"))  # Meant for the agent that has gone.
+    bullpen_local.take_inbox(session_id, only=("stop", "end", "message"))  # Meant for the agent that has gone.
     started, message = bullpen_local.start_agent(session_id)
     monitor.invalidate()
     return started, message
@@ -5030,22 +5305,51 @@ def local_session(monitor, request):
     return monitor.current(session_id)
 
 
+LOCAL_ATTACHED_CHARS = 20_000  # What attached files may add to one message: a local model holds little.
+
+
+def local_attachments(names):
+    """([{name, content}], "") for the text files a message names, or (None, why they can't go)."""
+    if not isinstance(names, list) or len(names) > MAX_IMAGES:
+        return None, f"Up to {MAX_IMAGES} files can go in one message."
+    found, total = [], 0
+    for name in names:
+        path = upload_path(name)
+        if not path:
+            return None, "An attached file is no longer available. Remove it and add it again."
+        with open(path, "rb") as handle:
+            data = handle.read(MAX_UPLOAD_BYTES)
+        shown = name[33:]
+        utf16 = data.startswith((b"\xff\xfe", b"\xfe\xff"))
+        if PICTURE_NAME.match(name) or shown.lower().endswith((".pdf", ".docx", ".xlsx", ".pptx")) or (b"\0" in data and not utf16):
+            return None, "Local models can only be sent plain text files, not pictures, PDFs or Office documents."
+        content = data.decode("utf-16" if utf16 else "utf-8-sig", "replace").replace("\r\n", "\n")
+        total += len(content)
+        found.append({"name": shown, "content": content})
+    if total > LOCAL_ATTACHED_CHARS:
+        return None, "That's too much for a local model to take in. Put the file in the project folder and ask it to read it."
+    return found, ""
+
+
 def send_local_message(session, request):
     text = HISTORY_CONTROL_CHARS.sub(" ", str(request.get("text", ""))).strip()
-    if request.get("images"):
-        return False, "Local model sessions can't be sent files yet."
-    if not text:
+    files, problem = local_attachments(request.get("images") or [])
+    if problem:
+        return False, problem
+    if not text and not files:
         return False, "Type a message first."
     if len(text.encode()) > MAX_REPLY_BYTES:
         return False, "That message is too long."
-    if session["status"] != "idle":
-        return False, "It's still answering. Wait for it, or press Interrupt."
-    bullpen_local.post(session["id"], "message", text=text)
-    return True, "Sent."
+    if len(bullpen_local.queued(session["id"])) >= MAX_QUEUED:
+        return False, f"There are already {MAX_QUEUED} messages waiting."
+    busy = session["status"] != "idle"
+    bullpen_local.post(session["id"], "message", text=text, **({"files": files} if files else {}))
+    return True, "Queued. It'll be sent when this one is done." if busy else "Sent."
 
 
 def end_local_session(monitor, session):
     """Stop a session's agent. Its record stays, so it's offered under Previous sessions."""
+    bullpen_local.take_inbox(session["id"], only=("message",))  # What was waiting isn't sent to a session being ended.
     bullpen_local.post(session["id"], "end")
     deadline = time.time() + 8
     while bullpen_local.agent_state(session["id"]) and time.time() < deadline:
@@ -5060,6 +5364,10 @@ def end_local_session(monitor, session):
 
 def install_engine(monitor, request):
     return bullpen_local.installer.start()
+
+
+def install_model(monitor, request):
+    return bullpen_local.model_installer.start()
 
 
 def install_ffmpeg(monitor, request):
@@ -7368,6 +7676,12 @@ def resend_queued(monitor, request):
 
 
 def remove_queued(monitor, request):
+    local = local_session(monitor, request)
+    if local and local["provider"] == "local":
+        if not bullpen_local.unqueue(local["id"], request.get("item")):
+            return False, "That message has already been taken up."
+        monitor.invalidate()
+        return True, "Removed."
     with queue_locked() as state:
         items = state["messages"].get(str(request.get("id", "")), [])
         for item in items:
@@ -7558,7 +7872,14 @@ def panel_action(session, action, request):
 def press_key(monitor, request):
     local = local_session(monitor, request)
     if local and local["provider"] == "local":
-        if request.get("action") != "interrupt" or local["status"] != "busy":
+        action = request.get("action")
+        if action in ("allow", "deny", "allow-all"):
+            wanted = local["attention"] or {}
+            if not wanted.get("ask") or request.get("ask") != wanted["ask"]:
+                return False, "That question has gone. Look at what it's asking now."
+            bullpen_local.post(local["id"], action, ask=wanted["ask"])
+            return True, "Sent."
+        if action != "interrupt" or local["status"] == "idle":
             return False, "It isn't working on anything right now."
         bullpen_local.post(local["id"], "stop")
         return True, "Sent."
@@ -8056,6 +8377,7 @@ POST_ROUTES = {
     "/api/sessions/new": start_session,
     "/api/sessions/local-install": install_engine,
     "/api/sessions/ffmpeg-install": install_ffmpeg,
+    "/api/sessions/local-model": install_model,
     "/api/sessions/send": send_reply,
     "/api/sessions/unqueue": remove_queued,
     "/api/sessions/sendnow": send_queued_now,
@@ -9346,6 +9668,7 @@ button.deny{color:var(--bad)}
 .pimg button{position:absolute;top:-6px;right:-6px;width:22px;height:22px;padding:0;border-radius:50%;font-size:14px;line-height:1}
 #replyAttach,#replyCamera{flex:none;align-self:stretch;padding:0 10px}
 .qimgs{display:flex;flex-wrap:wrap;gap:4px;margin-top:4px}.qimgs img{width:36px;height:36px;object-fit:cover;border-radius:3px}
+.askline{flex:1 1 100%;font-weight:700;overflow-wrap:anywhere}.askdetail{flex:1 1 100%;margin:0;max-height:30vh;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;font-size:12px;background:#14161f;border-radius:4px;padding:6px 8px}
 .filechip{font-size:11px;border:1px solid var(--line);border-radius:4px;padding:3px 6px;overflow-wrap:anywhere}
 .pimg.pfile{width:auto;max-width:180px;display:flex;align-items:center;padding-right:8px}.pfile .filechip{overflow:hidden;max-height:100%}
 .msg.system a.picture img{max-width:min(320px,100%);max-height:240px;border-radius:4px;display:block;margin-top:2px}
@@ -9390,17 +9713,18 @@ textarea{min-height:110px;resize:vertical}
 <p class="note">Anyone on your network who gets this link can control your sessions, so only share it with your own devices. The connection isn't encrypted, so use it on your home Wi-Fi, not public Wi-Fi. Turning this off stops the app listening on the network.</p>
 </div></dialog>
 <dialog id="newDlg" aria-labelledby="newTitle"><form id="newForm"><h2 id="newTitle">New session</h2>
-<label>Program<select id="newProg"><option value="claude">Claude Code</option><option value="copilot">GitHub Copilot CLI</option><option value="local">Local model (reads files only)</option></select></label>
+<label>Program<select id="newProg"><option value="claude">Claude Code</option><option value="copilot">GitHub Copilot CLI</option><option value="local">Local model</option></select></label>
 <div id="newLocalBox" hidden><label>Model<select id="newLocalModel"></select></label>
 <label>Or the path of a .gguf model file<input id="newLocalPath" autocomplete="off" placeholder="Only if it isn't listed above"></label>
-<div id="newEngine" hidden><p id="newEngineText" class="note"></p><button type="button" id="newEngineGet">Download llama.cpp</button></div></div>
+<label>What may it do?<select id="newLocalMode"><option value="ask">Ask first, except for what my message asks for</option><option value="edits">Change files, ask before commands</option><option value="all">Allow everything, commands too (never asks)</option><option value="read">Read files only</option></select></label>
+<div id="newEngine" hidden><p id="newEngineText" class="note"></p><button type="button" id="newEngineGet">Download llama.cpp</button></div><div id="newModelGet" hidden><p id="newModelText" class="note"></p><button type="button" id="newModelDownload"></button></div></div>
 <label>Folder<input id="newCwd" list="cwds" required placeholder="/path/to/project" autocomplete="off"><datalist id="cwds"></datalist></label>
 <label>What should it do?<textarea id="newPrompt" required></textarea></label>
 <label>Name (optional)<input id="newName" autocomplete="off"></label>
 <label id="newModelRow">Model<select id="newModel"><option value="">Default (your Claude Code setting)</option><option value="fable">Fable (most capable)</option><option value="opus">Opus</option><option value="sonnet">Sonnet (faster, uses less of your limit)</option><option value="haiku">Haiku (fastest, for simple tasks)</option><option value="opusplan">Opus to plan, Sonnet to do the work</option></select></label>
 <label id="newCopilotModelRow" hidden>Model<input id="newCopilotModel" list="copilotModels" placeholder="Auto (let Copilot choose)" autocomplete="off" maxlength="100"><datalist id="copilotModels"></datalist></label>
 <label id="newModeRow">Permissions<select id="newMode"><option value="manual">Ask me first</option><option value="acceptEdits">Accept file edits automatically</option><option value="plan">Plan only</option><option value="auto">Auto (Claude Code decides what needs asking)</option></select></label>
-<p id="newLocalNote" class="note" hidden>The model runs on this computer and nothing is sent anywhere. It can list, search and read the files in this folder, but can't change them or run commands. It keeps running after you close the window. Small models make mistakes, so check what it tells you.</p>
+<p id="newLocalNote" class="note" hidden>The model runs on this computer, and Bullpen sends nothing anywhere. It reads and changes only files in this folder, but a command you allow can do anything you can, so read each one first. It keeps running after you close the window. Small models make mistakes, so check what it tells you.</p>
 <p id="newNote" class="note">It runs without a terminal and works directly in this folder. You can reply and approve from this app, and it keeps running after you close the window. If the folder isn't trusted yet, you'll be asked first.</p>
 <div id="trustAsk" role="alert" hidden><p><b>Trust this folder?</b> <code id="trustPath"></code></p><p>The session will be able to read, edit and run files here, and any hooks or settings the folder defines will apply. Only trust a project you created or know is safe. This is remembered for future sessions.</p><div class="row"><button type="button" id="trustNo">Don't trust</button><button type="button" id="trustYes" class="deny">Trust and start session</button></div></div>
 <div id="newErr" role="alert"></div><div class="row"><button type="button" id="newCancel">Cancel</button><button type="submit" id="newStart" class="primary">Start session</button></div></form></dialog>
@@ -9794,7 +10118,7 @@ function feed(img,serial,interval,paused,onStatus){
  tick();
  return ()=>{live=false;clearTimeout(timer);img.onload=img.onerror=null;img.removeAttribute('src')};
 }
-const STATES={'printer offline':'printer not answering; is it on, with LAN mode turned on?','camera offline':'camera not answering; is it on?',checking:'looking for the printer','no ffmpeg':'ffmpeg is needed to show this camera',device:'running',offline:'offline, may still be booting',starting:'starting',unauthorized:'not authorized for adb','no adb':'adb not found; set ANDROID_HOME to see its screen'};
+const STATES={'printer offline':'printer not answering; is it on, with LAN mode turned on?','camera offline':'camera not answering; is it on?',checking:'looking for the printer','no ffmpeg':'ffmpeg is needed to show this camera',minimised:'minimised, so there is nothing to show until it is restored',device:'running',offline:'offline, may still be booting',starting:'starting',unauthorized:'not authorized for adb','no adb':'adb not found; set ANDROID_HOME to see its screen'};
 function linkText(d){
  if(!d.sessions.length)return'no session linked';
  return d.sessions.map(l=>(l.how==='started'?'started by ':'used by ')+l.name).join(', ');
@@ -10402,7 +10726,7 @@ function renderQueue(s){
  box.hidden=!items.length;
  box.replaceChildren();
  if(!items.length)return;
- el('div','',box,items.length+' queued. Sent one at a time when the session is idle, while this app is open.'+(s.status==='busy'?' Send now interrupts '+who()+' and sends that message straight away'+(who()==='Claude'?', like Claude Code\u2019s own send now':'')+'.':'')).id='queueTitle';
+ el('div','',box,items.length+' queued. Sent one at a time when the session is idle'+(s.provider==='local'?'.':', while this app is open.')+(s.status==='busy'&&s.provider!=='local'?' Send now interrupts '+who()+' and sends that message straight away'+(who()==='Claude'?', like Claude Code\u2019s own send now':'')+'.':'')).id='queueTitle';
  for(const item of items){
   const row=el('div','queued',box),text=el('span','',row);
   if(item.label)el('b','',text,item.label);else text.append(item.text);
@@ -10418,7 +10742,7 @@ function renderQueue(s){
    const b=el('button','',row,label);b.type='button';
    b.addEventListener('click',async()=>{if(await act('unqueue',{id:s.id,item:item.id})&&onDone)onDone()});
   };
-  if(!item.refresh&&!item.retry)button('Edit',()=>{
+  if(!item.refresh&&!item.retry&&!(item.local&&item.text.includes('\n[Attached: ')))button('Edit',()=>{
    const t=$('replyText');t.value=t.value.trim()?t.value+'\n'+item.text:item.text;t.focus();
    for(const name of item.images||[])if(pendingImages.length<5)pendingImages.push(isPictureName(name)?{name,url:uploadUrl(name)}:{name,label:name.slice(33)});
    pastedTexts.push(...(item.pasted||[]));
@@ -10430,7 +10754,7 @@ function renderQueue(s){
    b.addEventListener('click',()=>act('resend',{id:s.id,item:item.id}));
   }
   const firstRefresh=item.refresh&&!item.guard&&items.find(i=>i.refresh)===item;
-  if(s.status==='busy'&&(!item.refresh||firstRefresh)&&!item.retry&&!item.error){
+  if(s.status==='busy'&&!item.local&&(!item.refresh||firstRefresh)&&!item.retry&&!item.error){
    const b=el('button','primary',row,'Send now');b.type='button';
    b.title=item.refresh?'Interrupt '+who()+' and have it write its notes now. The chat is cleared once it confirms they\u2019re saved, then it carries on.':item.text.startsWith('/')?'Interrupt '+who()+', then run this command':'Interrupt '+who()+' and send this now'+(who()==='Claude'?', like Ctrl+X Ctrl+S in Claude Code':'');
    b.addEventListener('click',()=>{b.disabled=true;act('sendnow',{id:s.id,item:item.id})});
@@ -10463,13 +10787,24 @@ function localFoot(s){
  for(const id of ['histTerm','histAdopt','histAllow','histAuto','histRefresh','screen'])$(id).hidden=true;
  $('histEnd').hidden=false;$('replyForm').hidden=false;answerFor=null;
  const busy=s.status==='busy';
- $('replySend').textContent='Send';
- $('replyText').placeholder=busy?'It\u2019s answering. You can type the next message now and send it when it\u2019s done.':'Reply\u2026 (Enter to send, Shift+Enter for a new line)';
- $('replyNote').textContent='This model runs on your computer. It can read files in this folder, but can\u2019t change them or run commands.';
- const want=busy?'busy':'';
+ $('replySend').textContent=s.status==='idle'?'Send':'Queue';
+ $('replyText').placeholder=busy?'It\u2019s answering. Send the next message now and it waits its turn.':'Reply\u2026 (Enter to send, Shift+Enter for a new line)';
+ const asking=s.status==='waiting'&&s.attention&&s.attention.ask?s.attention:null;
+ $('replyNote').textContent=asking?'':'This model runs on your computer. '+(s.mode==='Allow all'?'It changes files and runs commands without asking.':s.mode==='Read only'?'It can read files in this folder, but can\u2019t change them or run commands.':s.mode==='Edits allowed'?'It changes files in this folder without asking, and asks before running a command.':'It asks before changing a file or running a command, unless your message asked for exactly that.');
+ const want=asking?'ask'+asking.ask:busy?'busy':'';
  if(want===keysFor)return;
  keysFor=want;$('keys').replaceChildren();
- if(busy)keyButton('Interrupt','deny',{action:'interrupt'});
+ if(asking){
+  el('div','askline',$('keys'),asking.message+'?');
+  el('pre','askdetail',$('keys'),asking.detail);
+  keyButton('Allow','primary',{action:'allow',ask:asking.ask});
+  keyButton('Deny','deny',{action:'deny',ask:asking.ask});
+  const all=el('button','',$('keys'),'Allow all');all.type='button';
+  all.addEventListener('click',async()=>{
+   if(await ask('Allow everything for the rest of this session? It will change files and run any command without asking, and a command can do anything you can.',{yes:'Allow all',danger:true}))act('key',{id:histSession,action:'allow-all',ask:asking.ask});
+  });
+ }
+ if(busy||asking)keyButton('Interrupt','deny',{action:'interrupt'});
 }
 function updateFoot(s){
  renderQueue(s);
@@ -10487,7 +10822,7 @@ function updateFoot(s){
  if(agentCount!==total){agentCount=total;layoutPreview()}
  $('histName').textContent=s.name;provBadge($('histProv'),s);
  const local=s.provider==='local';
- $('replyAttach').hidden=local;
+ $('replyAttach').hidden=false;
  $('replyCamera').hidden=local||!matchMedia('(pointer:coarse)').matches;
  if(local){localFoot(s);return}
  const a=s.attention||{},permission=s.status==='waiting'&&a.kind==='permission',waiting=s.status==='waiting'&&!s.panel;
@@ -11652,8 +11987,15 @@ async function loadLocal(){
  $('newEngineGet').hidden=i.running||!d.download;
  $('newEngineText').textContent=i.running?'Downloading llama.cpp: '+Math.floor(100*i.done/(i.total||1))+'% of '+gigabytes(i.total):
   i.problem||(d.download?'llama.cpp runs the model, and isn\u2019t installed yet. Click Download llama.cpp: Bullpen fetches it from its GitHub releases ('+gigabytes(d.download)+') and checks it. Start session works once it\u2019s installed.':'There\u2019s no download of llama.cpp for this computer.');
- if(!d.installed&&$('newDlg').open&&$('newProg').value==='local')localTimer=setTimeout(loadLocal,i.running?1000:5000);
+ const m=d.modelInstall;
+ $('newModelGet').hidden=d.models.length>0&&!m.running;
+ $('newModelDownload').hidden=m.running;
+ $('newModelDownload').textContent='Download '+d.modelName+' ('+gigabytes(d.modelSize)+')';
+ $('newModelText').textContent=m.running?'Downloading the model: '+Math.floor(100*m.done/(m.total||1))+'% of '+gigabytes(m.total):
+  m.problem||'No model file was found. Bullpen can download one from Hugging Face and check it.';
+ if((!d.installed||m.running||!d.models.length)&&$('newDlg').open&&$('newProg').value==='local')localTimer=setTimeout(loadLocal,i.running||m.running?1000:5000);
 }
+$('newModelDownload').addEventListener('click',async()=>{$('newErr').textContent='';const d=await post('local-model',{});if(d.error)$('newErr').textContent=d.error;loadLocal()});
 $('newEngineGet').addEventListener('click',async()=>{$('newErr').textContent='';const d=await post('local-install',{});if(d.error)$('newErr').textContent=d.error;loadLocal()});
 $('newProg').addEventListener('change',setProgram);
 let trustAsked=null;
@@ -11668,7 +12010,7 @@ async function startNew(trust){
  start.disabled=yes.disabled=true;start.textContent=yes.textContent='Starting…';$('newErr').textContent='';
  try{
   const r=await fetch('/api/sessions/new',{method:'POST',headers:{'Content-Type':'application/json'},
-   body:JSON.stringify({provider:$('newProg').value,cwd:$('newCwd').value,prompt:$('newPrompt').value,name:$('newName').value,mode:$('newMode').value,model:$('newProg').value==='copilot'?$('newCopilotModel').value.trim():$('newProg').value==='local'?$('newLocalPath').value.trim()||$('newLocalModel').value:$('newModel').value,trust})});
+   body:JSON.stringify({provider:$('newProg').value,cwd:$('newCwd').value,prompt:$('newPrompt').value,name:$('newName').value,mode:$('newMode').value,localMode:$('newLocalMode').value,model:$('newProg').value==='copilot'?$('newCopilotModel').value.trim():$('newProg').value==='local'?$('newLocalPath').value.trim()||$('newLocalModel').value:$('newModel').value,trust})});
   const d=await r.json().catch(()=>({error:'Unexpected response (HTTP '+r.status+').'}));
   if(d.needsTrust){askTrust(d.cwd);return}
   askTrust(null);
@@ -12258,7 +12600,7 @@ def run_web(monitor, port, open_browser, app_browser_command=None, browser_pid=N
                 self.send_json(200, {"code": code})
                 return
             action = POST_ROUTES.get(self.path)
-            if self.on_phone and action in (set_phone, install_engine, install_ffmpeg):
+            if self.on_phone and action in (set_phone, install_engine, install_ffmpeg, install_model):
                 self.respond(403, "text/plain", b"forbidden")  # Only this computer turns phone access on or installs programs.
                 return
             if not action:
