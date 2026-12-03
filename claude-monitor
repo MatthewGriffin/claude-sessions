@@ -260,7 +260,6 @@ UPLOAD_NAME = re.compile(r"^[0-9a-f]{32}(?:\.(?:jpg|png|gif|webp)|-[A-Za-z0-9._-
 PICTURE_NAME = re.compile(r"^[0-9a-f]{32}\.(?:jpg|png|gif|webp)$")
 IMAGE_SOURCE = re.compile(r"^\[Image: source: (.+)\]$")
 UPLOAD_TYPES = {"jpg": "image/jpeg", "png": "image/png", "gif": "image/gif", "webp": "image/webp"}
-DONE_BANNER_SECONDS = 600
 # bypassPermissions and dontAsk are deliberately not offered from the browser.
 NEW_SESSION_MODES = {"manual", "acceptEdits", "plan", "auto"}
 # Claude Code's model aliases, which always mean the latest of each. "" leaves it to Claude Code's own setting.
@@ -1345,6 +1344,9 @@ class Monitor:
         attention = {"kind": "permission", "message": clean(asking["line"])[:MAX_TEXT], "at": asking["at"],
                      "ago": int(time.time() - asking["at"]), "ask": asking["id"],
                      "detail": history_text(asking["detail"], 6000)} if asking else None
+        if not attention and not busy and transcript.done_at:
+            attention = {"kind": "done", "message": transcript.text[:MAX_TEXT], "at": transcript.done_at,
+                         "ago": int(time.time() - transcript.done_at)}
         return {
             "provider": "local", "id": session["sessionId"], "name": session.get("name") or transcript.title[:60] or session["sessionId"][:8],
             "status": "waiting" if asking else "busy" if busy else "idle", "kind": "", "pid": session.get("pid"), "cwd": session.get("cwd", ""),
@@ -3494,8 +3496,6 @@ def read_attention(session):
     kind, status = state.get("kind"), session.get("status")
     if status == "busy" or (kind in ("permission", "question") and status != "waiting"):
         return None  # Answered, or it has moved on; the state file clears when the tool finishes.
-    if kind == "done" and time.time() - state.get("at", 0) > DONE_BANNER_SECONDS:
-        return None
     return {
         "kind": state.get("kind", ""),
         "message": clean(state.get("message", ""))[:MAX_TEXT],
@@ -4671,6 +4671,7 @@ class CopilotTranscript:
         self.turn_open = False
         self.permissions = {}  # Permission request id -> what is being asked, until answered.
         self.permission_details = {}  # Permission request id -> the command or file it is about.
+        self.done_at = 0  # When it last gave its answer, until it's given something else to do.
         self.questions = {}  # ask_user tool call id -> the question, until answered.
         self.waiting_at = 0  # When the prompt now waiting was raised.
         self.agents = {}  # Subagent id -> what it is and is doing.
@@ -4710,6 +4711,9 @@ class CopilotTranscript:
                     "at": self.waiting_at}
         if self.questions:
             return {"kind": "question", "message": list(self.questions.values())[-1], "at": self.waiting_at}
+        # Finished: shown until it's given something else to do, so it's still there to be seen on coming back.
+        if not self.turn_open and self.done_at:
+            return {"kind": "done", "message": self.text[:MAX_TEXT] or "Ready for your reply", "at": self.done_at}
         return None
 
     def find_task_folders(self):
@@ -4789,6 +4793,7 @@ class CopilotTranscript:
         elif kind == "session.context_changed":
             self.branch = str(data.get("branch") or self.branch)
         elif kind == "user.message":
+            self.done_at = 0
             self.human_messages += 1
             self.prompt = clean(str(data.get("content", "")))
             self.title = self.title or self.prompt[:120]
@@ -4799,14 +4804,19 @@ class CopilotTranscript:
             self.model = str(data.get("model") or self.model)  # Each reply names its model; the start of the log may be out of reach.
             if str(data.get("content", "")).strip():
                 self.text = clean(str(data["content"]))
+            if not event.get("agentId"):  # An answer that asks for no tool is the end of the work.
+                self.done_at = at if str(data.get("content", "")).strip() and not data.get("toolRequests") else 0
         elif kind == "assistant.turn_start":
             self.turn_open, self.failure = True, None
         elif kind in ("assistant.turn_end", "abort", "session.task_complete"):
             self.turn_open = False
             if kind == "abort":
+                self.done_at = 0
                 self.permissions.clear()
                 self.questions.clear()
                 self._end_agents()
+            elif kind == "session.task_complete":
+                self.done_at = at
         elif kind == "tool.execution_start":
             name, arguments = str(data.get("toolName", "?")), data.get("arguments")
             description = copilot_describe_tool(name, arguments)
@@ -4842,7 +4852,8 @@ class CopilotTranscript:
             usage = data.get("usage") or {}
             if usage.get("maxPromptTokens") and not agent:  # A subagent has a window of its own.
                 self.context_limit = int(usage["maxPromptTokens"])
-                self.context = int(usage.get("inputTokens") or 0) + int(usage.get("cacheReadTokens") or 0)
+                # The input count includes what was read from the cache.
+                self.context = max(int(usage.get("inputTokens") or 0), int(usage.get("cacheReadTokens") or 0))
         elif kind == "session.usage_checkpoint":
             snapshot = data.get("accountingSnapshot")
             self.accounting = snapshot if isinstance(snapshot, dict) else {**self.accounting, "totalNanoAiu": data.get("totalNanoAiu")}
@@ -5171,6 +5182,7 @@ class LocalTranscript:
         self.human_messages = 0
         self.device_uses = {}
         self.task_folders = {session_id}
+        self.done_at = 0  # When it last gave its answer, until it's given something else to do.
 
     @property
     def context_percent(self):
@@ -5211,10 +5223,12 @@ class LocalTranscript:
         elif kind == "summary":
             self.context = 0
         elif kind == "user":
+            self.done_at = 0
             self.human_messages += 1
             self.prompt = clean(event["text"] or ", ".join(f["name"] for f in event.get("files") or []))
             self.title = self.title or self.prompt[:120]
         elif kind == "assistant":
+            self.done_at = event.get("at", 0) if event.get("text") and not event.get("calls") else 0
             if event.get("text"):
                 self.text = clean(event["text"])
             for call in event.get("calls") or []:
@@ -5225,7 +5239,10 @@ class LocalTranscript:
             self.context_limit = event.get("contextLimit") or self.context_limit
         elif kind == "tool":
             self.pending.pop(event["id"], None)
+        elif kind == "clear":
+            self.done_at = 0
         elif kind == "error":
+            self.done_at = 0
             self.text = clean(event["message"])
             self.pending.clear()
         elif kind == "stopped":
@@ -5399,7 +5416,10 @@ def local_commands():
     listed = [("permissions", "[mode]", "Change what this session may do", modes), ("plan", "", "Plan only: change nothing", []),
               ("allow-all", "", "Stop asking: change files and run any command", []), ("model", "[name]", "Use another model", models),
               ("rename", "[name]", "Rename this session", []), ("compact", "", "Summarise the conversation to make room", []),
-              ("clear", "", "Forget the conversation so far", []), ("help", "", "List these commands", [])]
+              ("clear", "", "Forget the conversation so far", []),
+              ("llama", "[setting value]", "llama.cpp settings, for every local model", [
+                  {"value": key, "description": text} for key, (text, _, _) in bullpen_local.LLAMA_SETTINGS.items()]),
+              ("help", "", "List these commands", [])]
     return [{"name": name, "hint": hint, "description": text, "source": "built-in", **({"options": options} if options else {})}
             for name, hint, text, options in listed]
 
@@ -5424,6 +5444,12 @@ def local_command(monitor, session, name, value):
         bullpen_local.post(session["id"], "set", mode=mode)
         monitor.invalidate()
         return True, f"Permissions: {bullpen_local.MODES[mode]} ({bullpen_local.MODE_ABOUT[mode]})."
+    if name == "llama":
+        key, _, number = value.partition(" ")
+        if key not in bullpen_local.LLAMA_SETTINGS:
+            now = bullpen_local.llama_values()
+            return not value, "llama.cpp: " + ", ".join(f"{k} {now[k] if now[k] is not None else 'auto'}" for k in now) + ". Use /llama SETTING NUMBER, or auto."
+        return bullpen_local.save_llama({key: number.strip()})
     if name == "rename":
         done, message = rename_session(monitor, {"id": session["id"], "name": value})
         return done, message
@@ -5484,6 +5510,10 @@ def end_local_session(monitor, session):
 
 def install_engine(monitor, request):
     return bullpen_local.installer.start()
+
+
+def save_llama_settings(monitor, request):
+    return bullpen_local.save_llama(request.get("values") or {})
 
 
 def install_model(monitor, request):
@@ -8499,6 +8529,7 @@ POST_ROUTES = {
     "/api/sessions/local-install": install_engine,
     "/api/sessions/ffmpeg-install": install_ffmpeg,
     "/api/sessions/local-model": install_model,
+    "/api/sessions/llama-settings": save_llama_settings,
     "/api/sessions/send": send_reply,
     "/api/sessions/unqueue": remove_queued,
     "/api/sessions/sendnow": send_queued_now,
@@ -9899,7 +9930,7 @@ textarea{min-height:110px;resize:vertical}
 <div id="newLocalBox" hidden><label>Model<select id="newLocalModel"></select></label>
 <label>Or the path of a .gguf model file<input id="newLocalPath" autocomplete="off" placeholder="Only if it isn't listed above"></label>
 
-<div id="newEngine" hidden><p id="newEngineText" class="note"></p><button type="button" id="newEngineGet">Download llama.cpp</button></div><div id="newModelGet" hidden><p id="newModelText" class="note"></p><button type="button" id="newModelDownload"></button></div></div>
+<div id="newEngine" hidden><p id="newEngineText" class="note"></p><button type="button" id="newEngineGet">Download llama.cpp</button></div><div id="newModelGet" hidden><p id="newModelText" class="note"></p><button type="button" id="newModelDownload"></button></div><details id="newLlama"><summary>llama.cpp settings (every local model)</summary><div id="newLlamaFields"></div><button type="button" id="newLlamaSave">Save settings</button> <span id="newLlamaSaid" class="note"></span></details></div>
 <label>Folder<input id="newCwd" list="cwds" required placeholder="/path/to/project" autocomplete="off"><datalist id="cwds"></datalist></label>
 <label>What should it do?<textarea id="newPrompt" required></textarea></label>
 <label>Name (optional)<input id="newName" autocomplete="off"></label>
@@ -12187,6 +12218,7 @@ async function loadLocal(){
  $('newEngineGet').hidden=i.running||!d.download;
  $('newEngineText').textContent=i.running?'Downloading llama.cpp: '+Math.floor(100*i.done/(i.total||1))+'% of '+gigabytes(i.total):
   i.problem||(d.download?'llama.cpp runs the model, and isn\u2019t installed yet. Click Download llama.cpp: Bullpen fetches it from its GitHub releases ('+gigabytes(d.download)+') and checks it. Start session works once it\u2019s installed.':'There\u2019s no download of llama.cpp for this computer.');
+ showLlama(d.llama);
  const m=d.modelInstall;
  $('newModelGet').hidden=d.models.length>0&&!m.running;
  $('newModelDownload').hidden=m.running;
@@ -12195,6 +12227,20 @@ async function loadLocal(){
   m.problem||'No model file was found. Bullpen can download one from Hugging Face and check it.';
  if((!d.installed||m.running||!d.models.length)&&$('newDlg').open&&$('newProg').value==='local')localTimer=setTimeout(loadLocal,i.running||m.running?1000:5000);
 }
+// Filled once, so that looking again doesn't undo what's being typed. Empty means llama.cpp decides.
+function showLlama(settings){
+ const box=$('newLlamaFields');
+ if(box.children.length)return;
+ for(const s of settings){
+  const label=el('label','',box,s.label),input=el('input','',label);
+  input.type='number';input.dataset.key=s.key;input.min=s.min;input.max=s.max;input.placeholder='auto';input.value=s.value===null?'':s.value;
+ }
+}
+$('newLlamaSave').addEventListener('click',async()=>{
+ const values={};for(const i of $('newLlamaFields').querySelectorAll('input'))values[i.dataset.key]=i.value.trim();
+ const d=await post('llama-settings',{values});
+ $('newLlamaSaid').textContent=d.error||d.message||'Saved.';
+});
 $('newModelDownload').addEventListener('click',async()=>{$('newErr').textContent='';const d=await post('local-model',{});if(d.error)$('newErr').textContent=d.error;loadLocal()});
 $('newEngineGet').addEventListener('click',async()=>{$('newErr').textContent='';const d=await post('local-install',{});if(d.error)$('newErr').textContent=d.error;loadLocal()});
 $('newProg').addEventListener('change',setProgram);
@@ -12800,7 +12846,7 @@ def run_web(monitor, port, open_browser, app_browser_command=None, browser_pid=N
                 self.send_json(200, {"code": code})
                 return
             action = POST_ROUTES.get(self.path)
-            if self.on_phone and action in (set_phone, install_engine, install_ffmpeg, install_model, open_changed_file):
+            if self.on_phone and action in (set_phone, install_engine, install_ffmpeg, install_model, open_changed_file, save_llama_settings):
                 self.respond(403, "text/plain", b"forbidden")  # Only this computer turns phone access on or installs programs.
                 return
             if not action:

@@ -142,6 +142,11 @@ make or change it, or a command you wrote out (in backticks, on its own line or 
 asks if the message holds anything back ("don't", "but", "leave", "before"...), and always for hidden files.
 Listing the folder (`dir`, `ls`) never asks.
 
+**llama.cpp settings** are in the New session window under Local model, or `/llama` in a session: context size,
+layers on the graphics card (`-ngl`), mixture-of-experts layers kept in main memory (`--n-cpu-moe`), threads (`-t`)
+and how long a model stays loaded. Empty or `auto` leaves it to llama.cpp. They apply to every local model, from
+the next time one loads.
+
 **Commands** change a running session. Type `/` in the reply box for the list: `/permissions`, `/plan`,
 `/allow-all`, `/model`, `/rename`, `/compact`, `/clear` and `/help`. Permissions can be changed while it's working;
 the model, `/compact` and `/clear` wait until it's idle.

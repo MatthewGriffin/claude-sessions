@@ -2824,6 +2824,28 @@ class LocalSessionTests(unittest.TestCase):
         with self.assertRaises(local.Refused):
             local.fetch_page(f"http://127.0.0.1:{server.server_port}/page", lambda url, site: False)
 
+    def test_llama_settings_are_checked_saved_and_passed_on(self):
+        saved = local.read_json(local.SETTINGS_FILE, {})
+        self.addCleanup(local.write_json, local.SETTINGS_FILE, saved)
+        self.assertEqual(local.llama_options(), ["-c", str(local.CONTEXT_TOKENS)])
+        self.assertTrue(local.save_llama({"threads": "6", "gpu_layers": "99", "context": "8192"})[0])
+        self.assertEqual(local.llama_options(), ["-c", "8192", "-ngl", "99", "-t", "6"])
+        for bad in ({"threads": "0"}, {"threads": "6 --port 1"}, {"other": "1"}):
+            self.assertFalse(local.save_llama(bad)[0], bad)
+        self.assertTrue(local.save_llama({"threads": "auto", "context": ""})[0])
+        self.assertEqual(local.llama_options(), ["-c", str(local.CONTEXT_TOKENS), "-ngl", "99"])
+
+    def test_a_finished_local_session_says_so(self):
+        session_id = self.start("hello")
+        self.ended_with(session_id, "assistant")
+
+        def finished():
+            self.monitor.invalidate()
+            session = self.monitor.current(session_id)
+            return session if session and session.get("attention") else None
+        session = wait_for(finished, 20)
+        self.assertEqual((session["attention"]["kind"], session["attention"]["message"], session["status"]), ("done", "You said: hello", "idle"))
+
     def test_reply_interrupt_end_and_resume(self):
         session_id = self.start("hello")
         self.ended_with(session_id, "assistant")
@@ -3348,7 +3370,7 @@ class CopilotSessionTests(unittest.TestCase):
             ("session.usage_record", {"usage": {"inputTokens": 20000, "cacheReadTokens": 5000, "maxPromptTokens": 250000}}),
         ])
         transcript = self.transcript("s")
-        self.assertEqual((transcript.model, transcript.text, transcript.context, transcript.context_percent), ("gpt-6-luna", "Hello", 25000, 10))
+        self.assertEqual((transcript.model, transcript.text, transcript.context, transcript.context_percent), ("gpt-6-luna", "Hello", 20000, 8))
 
     def test_logs_are_read_as_they_grow(self):
         self.session("s", events=[("user.message", {"content": "one"})])
@@ -3367,6 +3389,20 @@ class CopilotSessionTests(unittest.TestCase):
         self.assertEqual({k: v["provider"] for k, v in states.items()}, {"cla": "claude", "cop": "copilot"})
         self.assertFalse(states["cop"]["hosted"])
         self.assertEqual(states["cop"]["status"], "idle")
+
+    def test_a_finished_session_says_so_until_it_is_given_something_else(self):
+        now = time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime())
+        self.session("s", events=[("user.message", {"content": "ok to approve?"}), ("assistant.turn_start", {}),
+                                  ("assistant.message", {"content": "Yes, approve it."}), ("assistant.turn_end", {})])
+        path = os.path.join(app.COPILOT_STATE_DIR, "s", "events.jsonl")
+        with open(path, encoding="utf-8") as handle:
+            events = [json.loads(line) for line in handle]
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.writelines(json.dumps({**e, "timestamp": now}) + "\n" for e in events)
+        done = self.transcript("s").attention()
+        self.assertEqual((done["kind"], done["message"]), ("done", "Yes, approve it."))
+        self.log("s", ("user.message", {"content": "thanks"}), ("assistant.turn_start", {}))
+        self.assertIsNone(self.transcript("s").attention())
 
     def test_waiting_shows_as_needing_you(self):
         self.session("cop", pid=101, events=[("assistant.turn_start", {}), ("permission.requested", {"requestId": "r", "permissionRequest": {"kind": "shell", "intention": "Write a file"}})])
