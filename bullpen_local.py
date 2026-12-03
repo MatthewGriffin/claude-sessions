@@ -467,7 +467,9 @@ LLAMA_FLAGS = {"gpu_layers": "-ngl", "moe_cpu_layers": "--n-cpu-moe", "threads":
 # Sent with each request, so they apply from the next message without loading the model again.
 TEMPERATURE = 0.2  # Low, as coding with tools wants.
 REPLY_SETTINGS = {"temperature": "Temperature, 0 to 2 (0.2 if not set; higher is more varied)",
-                  "reasoning": "Reasoning, for models that can (off if not set)"}
+                  "reasoning": "Reasoning, for models that can (off if not set)",
+                  "reply_tokens": "Longest reply in tokens (2048 if not set, or 8192 when reasoning)"}
+REPLY_TOKENS_RANGE = (256, 131072)
 REASONING = ("off", "on", "low", "medium", "high")  # The levels are for models that take one, such as gpt-oss.
 REASONING_ROOM = 4  # Thinking counts towards the reply's length, so a reasoning reply may be this much longer.
 
@@ -480,6 +482,9 @@ def llama_values():
     temperature = saved.get("temperature")
     values["temperature"] = temperature if isinstance(temperature, (int, float)) and 0 <= temperature <= 2 else None
     values["reasoning"] = saved.get("reasoning") if saved.get("reasoning") in REASONING else None
+    longest = saved.get("reply_tokens")
+    low, high = REPLY_TOKENS_RANGE
+    values["reply_tokens"] = longest if isinstance(longest, int) and low <= longest <= high else None
     return values
 
 
@@ -491,7 +496,8 @@ def reply_options():
     if level in ("low", "medium", "high"):
         template["reasoning_effort"] = level
     return {"temperature": TEMPERATURE if values["temperature"] is None else values["temperature"],
-            "max_tokens": REPLY_TOKENS if level == "off" else REPLY_TOKENS * REASONING_ROOM, "chat_template_kwargs": template}
+            "max_tokens": values["reply_tokens"] or (REPLY_TOKENS if level == "off" else REPLY_TOKENS * REASONING_ROOM),
+            "chat_template_kwargs": template}
 
 
 def save_llama(values):
@@ -512,7 +518,7 @@ def save_llama(values):
                 return False, "Temperature must be a number from 0 to 2, or auto."
             saved[key] = float(value)
         else:
-            text, low, high = LLAMA_SETTINGS[key]
+            text, low, high = LLAMA_SETTINGS[key] if key in LLAMA_SETTINGS else (REPLY_SETTINGS[key], *REPLY_TOKENS_RANGE)
             if not value.isdigit() or not low <= int(value) <= high:
                 return False, f"{text} must be a whole number from {low} to {high}, or auto."
             saved[key] = int(value)
@@ -554,6 +560,8 @@ def overview():
                       for key, (text, low, high) in LLAMA_SETTINGS.items()]
                      + [{"key": "temperature", "label": REPLY_SETTINGS["temperature"], "min": 0, "max": 2, "step": 0.05,
                          "value": llama_values()["temperature"]},
+                        {"key": "reply_tokens", "label": REPLY_SETTINGS["reply_tokens"], "min": REPLY_TOKENS_RANGE[0],
+                         "max": REPLY_TOKENS_RANGE[1], "value": llama_values()["reply_tokens"]},
                         {"key": "reasoning", "label": REPLY_SETTINGS["reasoning"], "choices": list(REASONING),
                          "value": llama_values()["reasoning"]}]}
 
@@ -1720,8 +1728,9 @@ class Agent:
         calls = [{**call, "id": call["id"] or "call-" + secrets.token_hex(6)} for _, call in sorted(calls.items())]
         if finish == "length":
             if calls:
-                raise ModelError("The model's reply was cut off part way through asking for a tool. Try asking for something smaller.")
-            text.append("\n\n(The reply reached its length limit.)")
+                raise ModelError("The model's reply was cut off part way through asking for a tool. Allow longer replies with "
+                                 "/llama reply_tokens 8192, or ask for something smaller.")
+            text.append("\n\n(The reply reached its length limit. /llama reply_tokens 8192 allows longer ones.)")
         return "".join(text).strip(), calls, usage
 
     # ---- changes and commands

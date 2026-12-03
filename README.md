@@ -148,7 +148,9 @@ and how long a model stays loaded. Empty or `auto` leaves it to llama.cpp. They 
 the next time one loads. **Temperature** (0 to 2, 0.2 if not set) and **reasoning** (off if
 not set; `on`, or `low`, `medium` or `high` for models that take a level) apply from the next message. A model that
 can't reason ignores that setting; what one does reason shows folded in the chat. All of these are saved, so new
-sessions use them too, e.g. `/llama temperature 0.7`.
+sessions use them too, e.g. `/llama temperature 0.7`. **Longest reply** (`/llama reply_tokens 8192`,
+2048 if not set) also applies from the next message. A reply shares the context with the conversation, so a long
+limit may need a larger context.
 
 **Commands** change a running session. Type `/` in the reply box for the list: `/permissions`, `/plan`,
 `/allow-all`, `/model`, `/rename`, `/compact`, `/clear` and `/help`. Permissions can be changed while it's working;

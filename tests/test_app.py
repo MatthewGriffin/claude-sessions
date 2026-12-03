@@ -2836,6 +2836,11 @@ class LocalSessionTests(unittest.TestCase):
             self.assertGreater(options["max_tokens"], local.REPLY_TOKENS)
             for bad in ({"temperature": "3"}, {"temperature": "warm"}, {"temperature": "-1"}, {"reasoning": "lots"}):
                 self.assertFalse(local.save_llama(bad)[0], bad)
+            self.assertTrue(local.save_llama({"reply_tokens": "16000"})[0])
+            self.assertEqual(local.reply_options()["max_tokens"], 16000)  # Used as given, reasoning or not.
+            for bad in ({"reply_tokens": "10"}, {"reply_tokens": "lots"}, {"reply_tokens": "999999"}):
+                self.assertFalse(local.save_llama(bad)[0], bad)
+            self.assertTrue(local.save_llama({"reply_tokens": "auto"})[0])
             self.assertTrue(local.save_llama({"temperature": "auto", "reasoning": ""})[0])
             self.assertEqual(local.reply_options()["temperature"], 0.2)
 
