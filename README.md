@@ -80,7 +80,7 @@ tokens and lines changed), since Copilot doesn't report account limits to other 
 **Started from the app** (**New session**, then **GitHub Copilot CLI**: ask first, plan first, allow everything,
 or autopilot, with a model of your choice), a Copilot session can be driven like Claude's:
 
-- Reply (with pictures, which Copilot attaches), queue messages, interrupt, **Send now**, rename, and end it.
+- Reply (with pictures and documents, which Copilot attaches), queue messages, interrupt, **Send now**, rename, and end it.
   The first message is checked against Copilot's own log and typed again if it didn't arrive.
 - Approve or deny a permission, review a plan, and answer its questions (including with text of your own).
   Switch on **Allow all** or **Autopilot**.
@@ -137,7 +137,10 @@ outside that folder, including through links that point out of it.
 An Anycubic printer's built-in camera (tested on a Kobra X) can show beside sessions doing 3D printing
 work. Turn on LAN mode in the printer's network settings, then add it under **Devices**, by its IP
 address or with **Find on my network**. The camera is only on while you're watching it, and needs
-`ffmpeg` installed. A session gets the camera when its commands or files involve slicing or printing
+`ffmpeg`. If it isn't installed, on Windows the camera's tile has a **Download ffmpeg** button, which fetches
+version 9.1 (about 120 MB) from [gyan.dev's releases](https://github.com/GyanD/codexffmpeg/releases) and checks
+it against a known checksum; only the computer running Bullpen can start it. On Linux, install it with your
+package manager. A session gets the camera when its commands or files involve slicing or printing
 (`.gcode`, `.3mf`, `.stl`, slicers, the printer's address), when you mention 3D printing to it, or
 when its name is about printing.
 

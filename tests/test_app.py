@@ -20,6 +20,7 @@ import datetime
 import json
 import types
 import os
+import pathlib
 import re
 import secrets
 import shutil
@@ -1227,6 +1228,36 @@ class PictureTests(unittest.TestCase):
         self.assertFalse(app.save_upload(None, {"data": "not base64!"})[0])
         for bad in ("../queue.json", "x.png", saved["name"].replace(".png", ".sh")):
             self.assertIsNone(app.upload_path(bad))
+
+    def test_keeps_documents_by_what_is_in_them(self):
+        import base64
+
+        def send(name, data):
+            return app.save_upload(None, {"name": name, "data": base64.b64encode(data).decode()})
+
+        office = io.BytesIO()
+        with zipfile.ZipFile(office, "w") as bundle:
+            bundle.writestr("word/document.xml", "<w/>")
+        for name, data, kept in (("notes.md", b"# Notes\n", "notes.md"), ("Q3 plan (final).pdf", b"%PDF-1.7 x", "Q3_plan_final_.pdf"),
+                                 ("a.docx", office.getvalue(), "a.docx"), ("Dockerfile", b"FROM x\n", "Dockerfile"),
+                                 ("..\\..\\evil.txt.", b"x", "evil.txt"), ("x" * 200 + ".csv", b"a,b", "x" * 76 + ".csv")):
+            ok, saved = send(name, data)
+            self.assertTrue(ok, (name, saved))
+            self.assertEqual(saved["name"][33:], kept)
+            self.assertTrue(app.upload_path(saved["name"]), saved)
+        for name, data in (("tool.exe", b"MZ\x90\x00\x03"), ("fake.pdf", b"hello"), ("fake.xlsx", office.getvalue()),
+                           ("empty.txt", b""), ("blob.txt", b"a\x00b")):
+            self.assertFalse(send(name, data)[0], name)
+
+    def test_a_document_is_named_and_a_picture_is_pasted(self):
+        picture, document = "0" * 32 + ".png", "1" * 32 + "-plan.pdf"
+        typed, pasted = [], []
+        with mock.patch.object(app, "type_text", lambda target, text, folded=(): typed.append(text) or True), \
+                mock.patch.object(app, "paste_text", lambda target, text: pasted.append(text) or True), \
+                mock.patch.object(app.time, "sleep"):
+            self.assertTrue(app.type_into({"tmux": "t"}, "Read these", [picture, document], in_box=""))
+        self.assertEqual(typed, ["Read these\n\nAttached file: " + os.path.join(app.uploads_dir(), document) + "\n"])
+        self.assertEqual(pasted, [os.path.join(app.uploads_dir(), picture)])
 
     def test_text_then_each_path_on_its_own(self):
         names = [self.upload()[1]["name"], self.upload()[1]["name"]]
@@ -2620,6 +2651,75 @@ class LocalEngineTests(unittest.TestCase):
             installer.run([("llama.zip", "0" * 64, 6)])
         self.assertIn("checksum", installer.problem)
         self.assertEqual(os.listdir(folder), [])
+
+
+class FfmpegDownloadTests(unittest.TestCase):
+    """The ffmpeg Bullpen downloads for the cameras. The download here is a small file made by the test."""
+
+    def setUp(self):
+        self.folder = tempfile.mkdtemp(prefix="ffmpeg-")
+        self.addCleanup(shutil.rmtree, self.folder, True)
+        archive = os.path.join(self.folder, "build.zip")
+        with zipfile.ZipFile(archive, "w") as bundle:
+            bundle.writestr("ffmpeg-build/bin/" + app.FFMPEG_NAME, "stand-in")
+        with open(archive, "rb") as handle:
+            data = handle.read()
+        self.files = [("build.zip", hashlib.sha256(data).hexdigest(), len(data))]
+        for name, value in (("FFMPEG_DIR", os.path.join(self.folder, "installed")),
+                            ("FFMPEG_URL", pathlib.Path(self.folder).as_uri() + "/")):
+            patcher = mock.patch.object(app, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_a_download_is_used_without_a_restart(self):
+        with mock.patch.object(app.shutil, "which", return_value=None):
+            self.assertIsNone(app.find_ffmpeg())
+            installer = app.FfmpegInstaller()
+            installer.run(self.files)
+            self.assertEqual(installer.problem, "")
+            self.assertTrue(app.find_ffmpeg().endswith(os.path.join("bin", app.FFMPEG_NAME)))
+        with mock.patch.object(app.shutil, "which", return_value="own-ffmpeg"):
+            self.assertEqual(app.find_ffmpeg(), "own-ffmpeg")  # One installed on the computer comes first.
+
+    def test_a_download_that_does_not_match_is_thrown_away(self):
+        installer = app.FfmpegInstaller()
+        installer.run([("build.zip", "0" * 64, self.files[0][2])])
+        self.assertIn("ffmpeg wasn't installed", installer.problem)
+        self.assertIn("checksum", installer.problem)
+        self.assertEqual(os.listdir(app.FFMPEG_DIR), [])
+
+
+@unittest.skipUnless(shutil.which("node"), "needs node")
+class FfmpegTileTests(unittest.TestCase):
+    """A camera's tile without ffmpeg, drawn in node with a small stand-in for the page."""
+
+    def tile(self, ffmpeg, on_phone=False):
+        page = app.PAGE
+        code = page[page.index("const STATES={"):page.index("function syncTiles(")]
+        script = f"""
+const el=()=>({{children:[],hidden:false,textContent:'',classList:{{add(){{}},toggle(){{}}}},style:{{setProperty(){{}}}},
+ addEventListener(type,run){{this.click=run}}}});
+const onPhoneLink={json.dumps(on_phone)},sent=[];let opened=0;
+const post=async name=>{{sent.push(name);return {{}}}},openViewer=()=>{{opened++}},feed=()=>()=>{{}};
+{code}
+const t=makeTile(null,0,()=>false);
+updateTile(t,{{serial:'s',label:'Camera',state:'no ffmpeg',sessions:[],ffmpeg:{json.dumps(ffmpeg)}}});
+t.root.click().then(()=>console.log(JSON.stringify([t.note.textContent,t.get.hidden?'':t.get.textContent,sent,opened])));
+"""
+        result = subprocess.run(["node", "-e", script], capture_output=True, text=True, encoding="utf-8", timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)
+
+    def test_the_tile_offers_the_download_where_there_is_one(self):
+        windows = {"running": False, "done": 0, "total": 0, "problem": "", "download": 119467219, "windows": True}
+        needed = "ffmpeg is needed to show this camera"
+        self.assertEqual(self.tile(windows), [needed, "Download ffmpeg (119 MB)", ["ffmpeg-install"], 0])
+        self.assertEqual(self.tile({**windows, "running": True, "done": 50, "total": 100}),
+                         [needed, "Downloading: 50% of 119 MB", [], 0])
+        self.assertEqual(self.tile(windows, on_phone=True)[1:], ["", [], 1])
+        linux = self.tile({**windows, "download": 0, "windows": False})
+        self.assertIn("package manager", linux[0])
+        self.assertEqual(linux[1:], ["", [], 1])
 
 
 class LocalBundleTests(unittest.TestCase):

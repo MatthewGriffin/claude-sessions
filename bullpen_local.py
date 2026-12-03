@@ -271,10 +271,10 @@ def engine_kind():
     return "linux-vulkan" if sys.platform.startswith("linux") else ""
 
 
-def find_server(folder):
+def find_program(folder, name):
     for root, _, names in os.walk(folder):
-        if SERVER_NAME in names:
-            return os.path.join(root, SERVER_NAME)
+        if name in names:
+            return os.path.join(root, name)
     return ""
 
 
@@ -322,7 +322,20 @@ def unpack(archive, target):
 
 
 class Installer:
-    """Downloads llama.cpp when asked, and says how far it has got."""
+    """Downloads llama.cpp when asked, and says how far it has got. A subclass downloads another program."""
+
+    label = "llama.cpp"
+
+    def source(self):
+        """Where the files come from and go, and the program that must be among them."""
+        return ENGINE_URL, ENGINE_DIR, ENGINE_TAG, SERVER_NAME
+
+    def files(self):
+        """Each file to download for this computer, as (name, SHA-256, size). [] if there's none."""
+        return ENGINES.get(engine_kind(), [])
+
+    def no_download(self):
+        return f'There\'s no download of llama.cpp for this computer. To use your own, set "llama_server" to its path in {SETTINGS_FILE}.'
 
     def __init__(self):
         self.lock = threading.Lock()
@@ -335,43 +348,43 @@ class Installer:
         return {"running": self.running, "done": self.done, "total": self.total, "problem": self.problem}
 
     def start(self):
-        kind = engine_kind()
-        if not kind:
-            return False, ("There's no download of llama.cpp for this computer. To use your own, set "
-                           f'"llama_server" to its path in {SETTINGS_FILE}.')
+        files = self.files()
+        if not files:
+            return False, self.no_download()
         with self.lock:
             if self.running:
                 return True, "Already downloading."
             self.running, self.done, self.problem = True, 0, ""
-            self.total = sum(size for _, _, size in ENGINES[kind])
-        threading.Thread(target=self.run, args=(ENGINES[kind],), daemon=True).start()
-        return True, "Downloading llama.cpp."
+            self.total = sum(size for _, _, size in files)
+        threading.Thread(target=self.run, args=(files,), daemon=True).start()
+        return True, f"Downloading {self.label}."
 
     def run(self, files):
+        url, folder, version, program = self.source()
         staging = ""
         try:
-            private_folder(ENGINE_DIR)
-            if shutil.disk_usage(ENGINE_DIR).free < self.total * 4:
+            private_folder(folder)
+            if shutil.disk_usage(folder).free < self.total * 4:
                 raise OSError(f"it needs about {self.total * 4 / 1024 ** 3:.1f} GB of free disk space")
-            staging = tempfile.mkdtemp(prefix="download-", dir=ENGINE_DIR)
+            staging = tempfile.mkdtemp(prefix="download-", dir=folder)
             unpacked = os.path.join(staging, "files")
             os.mkdir(unpacked)
             for name, expected, size in files:
                 archive = os.path.join(staging, name)
-                self.download(ENGINE_URL + name, archive, size, expected)
+                self.download(url + name, archive, size, expected)
                 unpack(archive, unpacked)
                 os.unlink(archive)
-            server = find_server(unpacked)
-            if not server:
-                raise OSError("the download has no llama-server in it")
+            found = find_program(unpacked, program)
+            if not found:
+                raise OSError(f"the download has no {program} in it")
             if not WINDOWS:
-                os.chmod(server, 0o755)
-            write_json(os.path.join(unpacked, "installed.json"), {"server": os.path.relpath(server, unpacked)})
-            final = os.path.join(ENGINE_DIR, ENGINE_TAG)
+                os.chmod(found, 0o755)
+            write_json(os.path.join(unpacked, "installed.json"), {"server": os.path.relpath(found, unpacked)})
+            final = os.path.join(folder, version)
             shutil.rmtree(final, ignore_errors=True)
             os.rename(unpacked, final)
         except (OSError, ValueError, http.client.HTTPException, zipfile.BadZipFile, tarfile.TarError) as exc:
-            self.problem = f"llama.cpp wasn't installed: {exc}"
+            self.problem = f"{self.label} wasn't installed: {exc}"
         finally:
             if staging:
                 shutil.rmtree(staging, ignore_errors=True)
