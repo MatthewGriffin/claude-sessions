@@ -1779,6 +1779,23 @@ class CommandPanelTests(unittest.TestCase):
                 self.assertEqual(set(app.read_session_files()), {11})
 
 
+class ScratchpadChildTests(unittest.TestCase):
+    OWNER = "1f5fe789-5851-4b5d-8c54-b9e29c76f946"
+
+    def test_a_session_in_a_scratchpad_belongs_to_that_claude_session(self):
+        for cwd in (rf"C:\Users\x\AppData\Local\Temp\claude\ab12\{self.OWNER}\scratchpad\probe",
+                    f"/tmp/claude-1000/-home-x-game/{self.OWNER}/scratchpad"):
+            self.assertEqual(app.scratchpad_owner(cwd), self.OWNER)
+        self.assertEqual(app.scratchpad_owner("/home/x/scratchpad"), "")
+        parent = {"id": self.OWNER, "name": "main", "status": "busy", "cwd": "/home/x"}
+        child = {"id": "c", "name": "probe", "status": "busy", "provider": "copilot", "cwd": f"/tmp/claude/p/{self.OWNER}/scratchpad"}
+        app.link_started_sessions([parent, child])
+        self.assertEqual((child["startedBy"]["id"], [s["id"] for s in parent["started"]]), (self.OWNER, ["c"]))
+        child.update(hosted=True, tmux="own")  # Started from the app: the user's, wherever it works.
+        app.link_started_sessions([parent, child])
+        self.assertIsNone(child["startedBy"])
+
+
 class StartedSessionTests(unittest.TestCase):
     """A session started from another session's shell shows in that session's office."""
 
@@ -5067,6 +5084,16 @@ with open(FAKE_BROWSER, "w", encoding="utf-8") as _handle:
     _handle.write("import sys, os\nopen(os.environ['FAKE_BROWSER_LOG'], 'a').write([a for a in sys.argv if a.startswith('--app=')][0] + '\\n')\n")
 
 
+def use_a_title_of_its_own(test):
+    """Windows are found, focused and closed by their title, so a test must never use the real one: it would
+    close the Bullpen window of whoever is running the tests."""
+    title = "Bullpen test window " + secrets.token_hex(8)
+    for name, value in (("TRAY_TITLE", title), ("APP_WINDOW_TITLE", re.compile(re.escape(title)))):
+        patch = mock.patch.object(app, name, value)
+        patch.start()
+        test.addCleanup(patch.stop)
+
+
 @unittest.skipUnless(WINDOWS, "the notification-area icon is Windows only")
 class TrayTests(unittest.TestCase):
     """The icon in the notification area: open from it, quit from it, and it stays while the window is closed."""
@@ -5120,6 +5147,9 @@ class TrayTests(unittest.TestCase):
 @unittest.skipUnless(WINDOWS, "windows are found by their title on Windows")
 class AppWindowTests(unittest.TestCase):
     """Finding the app's open window, so the icon brings it forward instead of opening a second."""
+
+    def setUp(self):
+        use_a_title_of_its_own(self)
 
     def make_window(self, title):
         """A visible window with the default behaviour, on a thread with a message loop, as a browser's is: it closes when it is asked to."""
@@ -5214,6 +5244,7 @@ class AppLifetimeTests(unittest.TestCase):
     """With an icon to open it again and quit from, closing the window doesn't end the app."""
 
     def run_app(self, no_tray=False):
+        use_a_title_of_its_own(self)
         self.PORT = 18800 + secrets.randbelow(1000)  # Each run its own, as a stopped server's port is held back for a while.
         self.log = os.path.join(tempfile.mkdtemp(prefix="tray-log-"), "opened.txt")
         self.addCleanup(shutil.rmtree, os.path.dirname(self.log), True)
@@ -5453,7 +5484,9 @@ class StartMenuShortcutTests(unittest.TestCase):
         app.start_menu_shortcut()
         self.assertTrue(os.path.exists(os.path.join(self.menu, "Bullpen.lnk")))
         target, arguments, description = self.shortcut("Bullpen").split("|")
-        self.assertEqual((os.path.normcase(target), arguments), (os.path.normcase(sys.executable), "--app"))
+        # The shortcut spells a short (8.3) folder name out in full.
+        same = lambda path: os.path.normcase(os.path.realpath(path))
+        self.assertEqual((same(target), arguments), (same(sys.executable), "--app"))
         self.assertIn("GitHub Copilot CLI", description)
 
     def test_the_one_with_the_old_name_is_taken_away(self):
