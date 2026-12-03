@@ -5822,3 +5822,10 @@ class DroppedSlashTests(unittest.TestCase):
     def test_a_file_named_without_its_folder_is_found(self):
         with self.assertRaisesRegex(app.bullpen_local.Refused, "read one of these: code/a.py"):
             self.files.read_file("a.py")
+
+    def test_a_missing_path_says_where_it_was_looked_for(self):
+        full = os.path.join(self.root, "no", "such.py")
+        for call in (lambda: self.files.read_file("no/such.py"), lambda: self.files.search("x", "no/such.py")):
+            with self.assertRaises(app.bullpen_local.Refused) as refused:
+                call()
+            self.assertIn(f"no/such.py (looked for {full})", str(refused.exception))

@@ -724,7 +724,7 @@ class Files:
     def list_files(self, folder="."):
         top = self.resolve(folder)
         if not os.path.isdir(top):
-            raise Refused(f"No such folder: {folder}. Use list_files with no folder to see what there is.")
+            raise Refused(f"No such folder: {self.tried(folder)}. Use list_files with no folder to see what there is.")
         names = []
         for path in self.walk(top):
             if len(names) >= MAX_LISTED:
@@ -746,7 +746,7 @@ class Files:
             raise Refused("search needs some text to look for.")
         top = self.resolve(folder)
         if not os.path.exists(top):
-            raise Refused(f"No such file or folder: {folder}")
+            raise Refused(f"No such file or folder: {self.tried(folder)}")
         needle, found, started, count, big = str(text).lower(), [], time.monotonic(), 0, []
         for path in ([top] if os.path.isfile(top) else self.walk(top)):
             count += 1
@@ -790,13 +790,20 @@ class Files:
                         found.append(self.shown(entry.path))
         return found[:5]
 
+    def tried(self, name):
+        """A path that wasn't found, with where it was looked for when that differs, so a mistake in it shows.
+        Only ever used after resolve has allowed it."""
+        name = str(name or ".").strip().strip('"')
+        full = os.path.realpath(os.path.join(self.root, os.path.expanduser(name) if name.startswith("~") else name))
+        return name if full == name else f"{name} (looked for {full})"
+
     def read_file(self, path, start_line=1):
         full = self.resolve(path)
         if not os.path.isfile(full):
             elsewhere = self.same_name(path)
             if elsewhere:
-                raise Refused(f"No such file: {path}. There are files of that name here, so read one of these: {', '.join(elsewhere)}")
-            raise Refused(f"No such file: {path}. Use list_files or search to find it.")
+                raise Refused(f"No such file: {self.tried(path)}. There are files of that name here, so read one of these: {', '.join(elsewhere)}")
+            raise Refused(f"No such file: {self.tried(path)}. Use list_files or search to find it.")
         content = self.text_of(full)
         if content is None:
             raise Refused(f"{path} is too big or isn't a text file.")
@@ -858,7 +865,7 @@ class Files:
         full = self.writable(path)
         before = self.current(full, path)
         if before is None:
-            raise Refused(f"No such file: {path}. Use write_file to make a new one.")
+            raise Refused(f"No such file: {self.tried(path)}. Use write_file to make a new one.")
         old, new = str(old_text), str(new_text)
         if "\r\n" in before:
             old, new = (text.replace("\r\n", "\n").replace("\n", "\r\n") for text in (old, new))
