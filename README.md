@@ -30,6 +30,13 @@ claude-monitor --setup
 `--setup` adds the app's hooks to `~/.claude/settings.json` (backing it up first), adds a status line if
 you don't have one, and puts **Bullpen** in your applications menu.
 
+**Live view:** what a session is testing shows beside its chat while it runs: an Android emulator, a browser with a
+debugging port, a printer camera, and on Windows any window opened by a program the session started (a browser,
+a game, your own app). Only those windows are ever captured, not the rest of your screen, and consoles are left
+out. A minimised window can't be shown. On Windows, a program is linked to its session only while the processes
+that started it are still running. Emulators and app windows aren't covered everywhere yet: emulators are found
+on Linux only, and app windows on Windows only.
+
 Sessions can see the previews shown beside their chat (an emulator, a browser, a 3D printer camera):
 `claude-monitor --preview` saves a current picture of each and prints where, and a hook tells Claude
 about it the first time a preview is linked to its session.
@@ -110,26 +117,43 @@ Copilot sets nothing for them to read), and the guard that stops a session launc
 **New session**, then **Local model**, runs a model on your own computer, with Bullpen itself as the coding agent.
 No other AI program, account or subscription is involved, and nothing you or the model write is sent anywhere.
 
-**This first version only reads.** The model can list, search and read the files in the folder you choose, and
-answer questions about them. It can't change a file, run a command or use the internet, and it can't read
-outside that folder, including through links that point out of it.
+**What it can do** is chosen when you start the session. By default it can list, search and read the files in the
+folder you choose, and **asks before changing a file or running a command**, showing you the change or the command
+with **Allow** and **Deny**. It can instead change files without asking (commands still ask), **allow everything**,
+or only read. **Allow all** on a question switches a running session to allowing everything.
+
+When it asks first, it doesn't ask for what your message plainly asked for: a file you named by its path in a
+request to make or change it, or a command you wrote out (in backticks, on its own line or straight after "run").
+It still asks if the message holds anything back ("don't", "but", "leave", "before"...), and always for hidden
+files. Listing the folder (`dir`, `ls`) never asks.
+
+- Its file tools can't reach outside that folder, including through links that point out of it, or change anything
+  in `.git`.
+- **A command you allow is not confined:** it runs as you, and can do anything you can, including using the network.
+  Read it before allowing it. It's stopped after 10 minutes, or when you press **Interrupt**.
+- Files it changes are listed in the **Files** tab. Windows opened by its commands show in the live view.
+- **Plain text files** can be attached (up to 20,000 characters a message). Pictures, PDFs and Office documents
+  can't. Attached text never approves anything.
+- A message sent while it's busy **waits its turn**, and can be removed until then.
 
 - **The model** is a `.gguf` file you already have. Bullpen lists those in LM Studio's download folders, in
   `~/.claude/monitor/local/models`, and in any folders listed as `model_folders` in
   `~/.claude/monitor/local/settings.json`; or type a file's path. It must be a chat model that can use tools.
-  Bullpen doesn't download models yet.
+  If none is found, the New session window can download Qwen3.5-4B (2.4 GB) from Hugging Face and check it.
 - **llama.cpp** runs it. The first time, **Download llama.cpp** fetches a fixed version from its GitHub releases
   and checks each file against a known checksum: the CUDA build on Windows with an NVIDIA GPU (about 0.7 GB),
   otherwise the Vulkan build (about 40 MB). Only the computer running Bullpen can start that download. To use
   your own, set `llama_server` in `settings.json` to its path.
 - **Memory:** sessions share one loaded model, one at a time. Bullpen checks there's enough free memory before
-  loading it and unloads it after 10 minutes without use. The server listens on `127.0.0.1` only, with a new key
+  loading it, and unloads it 5 seconds after the last request finishes (including while a session waits for your
+  approval), so the next message loads it again. `keep_loaded_seconds` in `settings.json` keeps it longer. The server listens on `127.0.0.1` only, with a new key
   each time.
 - **In a session** you can reply, watch the reply being written, **Interrupt** it, rename the session and end it.
   Sessions keep going while the app restarts or updates. Ended ones are under Previous sessions, with their
   conversation, until you forget them.
 - **Length:** a model is loaded with room for 16,000 tokens (`context` in `settings.json` changes it). Reading
-  files fills that quickly, and a full conversation can't be shortened yet: start a new session.
+  files fills that quickly. When it gets long, the model
+  writes notes on it and carries on from those, which can lose detail.
 - Small models make mistakes. Check what one tells you.
 
 ## 3D printer cameras
