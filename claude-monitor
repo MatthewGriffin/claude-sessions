@@ -5267,6 +5267,8 @@ class LocalHistoryReader(HistoryReader):
             self.previous_turn_at[id(self.turn)] = self.entry_at
             self.turn = self.new_turn(text, self.entry_at)
         elif kind == "assistant":
+            if str(event.get("thinking", "")).strip():
+                self.add({"role": "thinking", "text": history_text(event["thinking"], HISTORY_TEXT)})
             if str(event.get("text", "")).strip():
                 self.add({"role": "claude", "text": history_text(event["text"], HISTORY_TEXT)})
             for call in event.get("calls") or []:
@@ -5427,8 +5429,9 @@ def local_commands():
               ("allow-all", "", "Stop asking: change files and run any command", []), ("model", "[name]", "Use another model", models),
               ("rename", "[name]", "Rename this session", []), ("compact", "", "Summarise the conversation to make room", []),
               ("clear", "", "Forget the conversation so far", []),
-              ("llama", "[setting value]", "llama.cpp settings, for every local model", [
-                  {"value": key, "description": text} for key, (text, _, _) in bullpen_local.LLAMA_SETTINGS.items()]),
+              ("llama", "[setting value]", "llama.cpp settings, kept for every local session", [
+                  {"value": key, "description": text} for key, text in [*((k, v[0]) for k, v in bullpen_local.LLAMA_SETTINGS.items()),
+                                                    *bullpen_local.REPLY_SETTINGS.items()]]),
               ("help", "", "List these commands", [])]
     return [{"name": name, "hint": hint, "description": text, "source": "built-in", **({"options": options} if options else {})}
             for name, hint, text, options in listed]
@@ -5456,7 +5459,7 @@ def local_command(monitor, session, name, value):
         return True, f"Permissions: {bullpen_local.MODES[mode]} ({bullpen_local.MODE_ABOUT[mode]})."
     if name == "llama":
         key, _, number = value.partition(" ")
-        if key not in bullpen_local.LLAMA_SETTINGS:
+        if key not in bullpen_local.LLAMA_SETTINGS and key not in bullpen_local.REPLY_SETTINGS:
             now = bullpen_local.llama_values()
             return not value, "llama.cpp: " + ", ".join(f"{k} {now[k] if now[k] is not None else 'auto'}" for k in now) + ". Use /llama SETTING NUMBER, or auto."
         return bullpen_local.save_llama({key: number.strip()})
@@ -12244,12 +12247,15 @@ function showLlama(settings){
  const box=$('newLlamaFields');
  if(box.children.length)return;
  for(const s of settings){
-  const label=el('label','',box,s.label),input=el('input','',label);
-  input.type='number';input.dataset.key=s.key;input.min=s.min;input.max=s.max;input.placeholder='auto';input.value=s.value===null?'':s.value;
+  const label=el('label','',box,s.label),input=el(s.choices?'select':'input','',label);
+  input.dataset.key=s.key;
+  if(s.choices){for(const c of ['',...s.choices]){const o=el('option','',input,c||'auto');o.value=c}}
+  else{input.type='number';input.min=s.min;input.max=s.max;if(s.step)input.step=s.step;input.placeholder='auto'}
+  input.value=s.value===null?'':s.value;
  }
 }
 $('newLlamaSave').addEventListener('click',async()=>{
- const values={};for(const i of $('newLlamaFields').querySelectorAll('input'))values[i.dataset.key]=i.value.trim();
+ const values={};for(const i of $('newLlamaFields').querySelectorAll('input,select'))values[i.dataset.key]=i.value.trim();
  const d=await post('llama-settings',{values});
  $('newLlamaSaid').textContent=d.error||d.message||'Saved.';
 });

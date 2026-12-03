@@ -464,34 +464,64 @@ LLAMA_SETTINGS = {
     "keep_loaded_seconds": ("Seconds a model stays loaded after the last request", 0, 86400),
 }
 LLAMA_FLAGS = {"gpu_layers": "-ngl", "moe_cpu_layers": "--n-cpu-moe", "threads": "-t"}
+# Sent with each request, so they apply from the next message without loading the model again.
+TEMPERATURE = 0.2  # Low, as coding with tools wants.
+REPLY_SETTINGS = {"temperature": "Temperature, 0 to 2 (0.2 if not set; higher is more varied)",
+                  "reasoning": "Reasoning, for models that can (off if not set)"}
+REASONING = ("off", "on", "low", "medium", "high")  # The levels are for models that take one, such as gpt-oss.
+REASONING_ROOM = 4  # Thinking counts towards the reply's length, so a reasoning reply may be this much longer.
 
 
 def llama_values():
     """The settings as saved: None where nothing is."""
     saved = read_json(SETTINGS_FILE, {})
-    return {key: saved[key] if isinstance(saved.get(key), int) and low <= saved[key] <= high else None
-            for key, (_, low, high) in LLAMA_SETTINGS.items()}
+    values = {key: saved[key] if isinstance(saved.get(key), int) and low <= saved[key] <= high else None
+              for key, (_, low, high) in LLAMA_SETTINGS.items()}
+    temperature = saved.get("temperature")
+    values["temperature"] = temperature if isinstance(temperature, (int, float)) and 0 <= temperature <= 2 else None
+    values["reasoning"] = saved.get("reasoning") if saved.get("reasoning") in REASONING else None
+    return values
+
+
+def reply_options():
+    """What each request to the model carries from the settings."""
+    values = llama_values()
+    level = values["reasoning"] or "off"
+    template = {"enable_thinking": level != "off"}
+    if level in ("low", "medium", "high"):
+        template["reasoning_effort"] = level
+    return {"temperature": TEMPERATURE if values["temperature"] is None else values["temperature"],
+            "max_tokens": REPLY_TOKENS if level == "off" else REPLY_TOKENS * REASONING_ROOM, "chat_template_kwargs": template}
 
 
 def save_llama(values):
-    """Save some of LLAMA_SETTINGS; "" or "auto" removes one. Returns (succeeded, message)."""
+    """Save some of LLAMA_SETTINGS and REPLY_SETTINGS; "" or "auto" removes one. Returns (succeeded, message)."""
     saved = read_json(SETTINGS_FILE, {})
     for key, value in values.items():
-        if key not in LLAMA_SETTINGS:
+        if key not in LLAMA_SETTINGS and key not in REPLY_SETTINGS:
             return False, f"There's no llama.cpp setting called {key}."
-        text, low, high = LLAMA_SETTINGS[key]
         value = str(value).strip().lower()
         if value in ("", "auto"):
             saved.pop(key, None)
-        elif value.isdigit() and low <= int(value) <= high:
-            saved[key] = int(value)
+        elif key == "reasoning":
+            if value not in REASONING:
+                return False, f"Reasoning must be one of {', '.join(REASONING)}, or auto."
+            saved[key] = value
+        elif key == "temperature":
+            if not re.fullmatch(r"\d(\.\d{1,3})?|\.\d{1,3}", value) or not 0 <= float(value) <= 2:
+                return False, "Temperature must be a number from 0 to 2, or auto."
+            saved[key] = float(value)
         else:
-            return False, f"{text} must be a whole number from {low} to {high}, or auto."
+            text, low, high = LLAMA_SETTINGS[key]
+            if not value.isdigit() or not low <= int(value) <= high:
+                return False, f"{text} must be a whole number from {low} to {high}, or auto."
+            saved[key] = int(value)
     private_folder(BASE)
     write_json(SETTINGS_FILE, saved)
     now = llama_values()
     changed = ", ".join(f"{key} {now[key] if now[key] is not None else 'auto'}" for key in values)
-    return True, f"Saved{': ' + changed if changed else ''}. It applies when the model next loads."
+    when = "from the next message" if values and set(values) <= set(REPLY_SETTINGS) else "when the model next loads"
+    return True, f"Saved{': ' + changed if changed else ''}. It applies {when}, to every local session."
 
 
 def context_window(model):
@@ -521,7 +551,11 @@ def overview():
             "modelInstall": model_installer.state(), "modelName": MODEL_NAME.removesuffix(".gguf"), "modelSize": MODEL_FILE[2],
             "freeMemory": free_memory(),
             "llama": [{"key": key, "label": text, "min": low, "max": high, "value": llama_values()[key]}
-                      for key, (text, low, high) in LLAMA_SETTINGS.items()]}
+                      for key, (text, low, high) in LLAMA_SETTINGS.items()]
+                     + [{"key": "temperature", "label": REPLY_SETTINGS["temperature"], "min": 0, "max": 2, "step": 0.05,
+                         "value": llama_values()["temperature"]},
+                        {"key": "reasoning", "label": REPLY_SETTINGS["reasoning"], "choices": list(REASONING),
+                         "value": llama_values()["reasoning"]}]}
 
 
 # ---------------------------------------------------------------- the model manager
@@ -1628,9 +1662,9 @@ class Agent:
         server = self.server()
         self.set_state("working")
         offered = {"tools": [*TOOLS, WEB_TOOL, *([] if self.mode == "read" else ACTION_TOOLS)]} if tools else {}
-        body = json.dumps({"messages": messages, **offered, "temperature": 0.2, "max_tokens": REPLY_TOKENS, "stream": True,
-                           "stream_options": {"include_usage": True}, "cache_prompt": True,
-                           "chat_template_kwargs": {"enable_thinking": False}}).encode()
+        body = json.dumps({"messages": messages, **offered, **reply_options(), "stream": True,
+                           "stream_options": {"include_usage": True}, "cache_prompt": True}).encode()
+        thought = self.thought = []  # What it reasoned before replying, if it does.
         text, calls, usage, finish, shown = [], {}, {}, "", 0
         self.partial = text
         connection = http.client.HTTPConnection("127.0.0.1", server["port"], timeout=900)
@@ -1661,6 +1695,8 @@ class Agent:
                 for choice in piece.get("choices") or []:
                     delta = choice.get("delta") or {}
                     finish = choice.get("finish_reason") or finish
+                    if delta.get("reasoning_content"):
+                        thought.append(delta["reasoning_content"])
                     if delta.get("content"):
                         text.append(delta["content"])
                     for part in delta.get("tool_calls") or []:
@@ -1863,7 +1899,8 @@ class Agent:
                 if not text and not calls:
                     raise ModelError("The model sent back an empty reply.")
                 append_event(self.id, "assistant", text=text, calls=calls, model=model_label(self.about["model"]),
-                             context=self.context, contextLimit=self.context_limit)
+                             context=self.context, contextLimit=self.context_limit,
+                             **({"thinking": "".join(self.thought).strip()[-20000:]} if "".join(self.thought).strip() else {}))
                 if not calls:  # A reply in plain words is the answer.
                     return
                 for call in calls:

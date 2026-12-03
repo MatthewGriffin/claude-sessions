@@ -2824,6 +2824,21 @@ class LocalSessionTests(unittest.TestCase):
         with self.assertRaises(local.Refused):
             local.fetch_page(f"http://127.0.0.1:{server.server_port}/page", lambda url, site: False)
 
+    def test_temperature_and_reasoning(self):
+        folder = tempfile.mkdtemp(dir=CONFIG)
+        with mock.patch.object(local, "SETTINGS_FILE", os.path.join(folder, "settings.json")), mock.patch.object(local, "BASE", folder):
+            self.assertEqual(local.reply_options(), {"temperature": 0.2, "max_tokens": local.REPLY_TOKENS,
+                                                     "chat_template_kwargs": {"enable_thinking": False}})
+            self.assertIn("from the next message", local.save_llama({"temperature": "0.7", "reasoning": "High"})[1])
+            options = local.reply_options()
+            self.assertEqual((options["temperature"], options["chat_template_kwargs"]),
+                             (0.7, {"enable_thinking": True, "reasoning_effort": "high"}))
+            self.assertGreater(options["max_tokens"], local.REPLY_TOKENS)
+            for bad in ({"temperature": "3"}, {"temperature": "warm"}, {"temperature": "-1"}, {"reasoning": "lots"}):
+                self.assertFalse(local.save_llama(bad)[0], bad)
+            self.assertTrue(local.save_llama({"temperature": "auto", "reasoning": ""})[0])
+            self.assertEqual(local.reply_options()["temperature"], 0.2)
+
     def test_llama_settings_are_checked_saved_and_passed_on(self):
         saved = local.read_json(local.SETTINGS_FILE, {})
         self.addCleanup(local.write_json, local.SETTINGS_FILE, saved)
