@@ -1534,7 +1534,8 @@ class Monitor:
         btw = [{k: e.get(k) for k in ("id", "kind", "question", "verb", "command", "title", "text", "at", "state", "answer", "answered")}
                for e in btw_for(session_id)]
         context = self.context_usage(session_id)
-        btw_revision = hashlib.sha256(json.dumps([btw, context]).encode()).hexdigest()[:12] if btw or context else ""
+        typed = typed_local_commands(session_id)  # Only a local session has any.
+        btw_revision = hashlib.sha256(json.dumps([btw, context, typed]).encode()).hexdigest()[:12] if btw or context or typed else ""
         # A separate lock, so a very long transcript's first read doesn't hold up the session list.
         with self.history_lock:
             try:
@@ -1560,7 +1561,7 @@ class Monitor:
                     "changes": changes,
                     "requests": reader.request_list(),
                     "btw": btw,
-                    "commands": reader.commands,
+                    "commands": [*reader.commands, *typed][-MAX_COMMANDS:],
                     "context": context,
                 }
             except OSError:
@@ -5483,6 +5484,25 @@ def local_command(monitor, session, name, value):
     return True, "Conversation cleared." if name == "clear" else "Summarising the conversation."
 
 
+def local_commands_file(session_id):
+    # The app's own, beside the session's record, which only its agent writes.
+    return os.path.join(bullpen_local.session_dir(session_id), "commands.json")
+
+
+def typed_local_commands(session_id):
+    """The commands typed into a local session and what each answered, as the Commands tab lists them."""
+    if not SESSION_ID.match(session_id):
+        return []
+    found = (bullpen_local.read_json(local_commands_file(session_id)) or {}).get("commands")
+    return [c for c in found if isinstance(c, dict) and c.get("command")] if isinstance(found, list) else []
+
+
+def note_local_command(session_id, text, answer):
+    entry = {"command": history_text(text, 300), "at": time.time(), "output": str(answer)[:MAX_COMMAND_OUTPUT]}
+    with contextlib.suppress(OSError):
+        bullpen_local.write_json(local_commands_file(session_id), {"commands": [*typed_local_commands(session_id), entry][-MAX_COMMANDS:]})
+
+
 def send_local_message(session, request, monitor=None):
     text = HISTORY_CONTROL_CHARS.sub(" ", str(request.get("text", ""))).strip()
     files, problem = local_attachments(request.get("images") or [])
@@ -5501,7 +5521,9 @@ def send_local_message(session, request, monitor=None):
             return False, problem
     command = None if files else re.fullmatch(r"/([a-z][a-z-]*)(?:\s+(.*))?", text, re.S)
     if command:
-        return local_command(monitor, session, command[1], (command[2] or "").strip())
+        succeeded, message = local_command(monitor, session, command[1], (command[2] or "").strip())
+        note_local_command(session["id"], text, message)
+        return succeeded, message
     bullpen_local.post(session["id"], "message", text=text, **({"files": files} if files else {}))
     return True, "Queued. It'll be sent when this one is done." if busy else "Sent."
 

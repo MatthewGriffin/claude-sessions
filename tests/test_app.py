@@ -2633,6 +2633,11 @@ class LocalSessionTests(unittest.TestCase):
         self.assertIn("MAX_RETRIES", self.monitor.tool_details(session_id, row["id"])["result"])
         self.assertEqual(self.monitor.context_usage(session_id)["window"], app.format_tokens(local.CONTEXT_TOKENS))
         self.assertIn("clear", [c["name"] for c in self.monitor.commands(session_id)])
+        self.monitor.invalidate()
+        self.assertTrue(app.send_reply(self.monitor, {"id": session_id, "text": "/help"})[0])
+        listed = self.monitor.history(session_id)["commands"]
+        self.assertEqual(listed[-1]["command"], "/help")
+        self.assertIn("/llama", listed[-1]["output"])
 
     def asked(self, session_id):
         """The session once it's waiting to be allowed something."""
