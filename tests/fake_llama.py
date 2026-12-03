@@ -60,6 +60,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.call("write_file", {"path": asked.splitlines()[0].split(" ", 1)[1], "content": "made\n"})
         elif asked.startswith(("run ", "x ")) and last["role"] == "user":
             self.call("run_command", {"command": asked.split(" ", 1)[1]})
+        elif asked.startswith("fetch ") and last["role"] == "user":
+            self.call("fetch_url", {"url": asked[6:]})
         elif asked.startswith("read ") and last["role"] == "user":
             self.call("read_file", {"path": asked[5:]})
         else:

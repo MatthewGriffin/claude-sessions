@@ -117,18 +117,37 @@ Copilot sets nothing for them to read), and the guard that stops a session launc
 **New session**, then **Local model**, runs a model on your own computer, with Bullpen itself as the coding agent.
 No other AI program, account or subscription is involved, and nothing you or the model write is sent anywhere.
 
-**What it can do** is chosen when you start the session. By default it can list, search and read the files in the
-folder you choose, and **asks before changing a file or running a command**, showing you the change or the command
-with **Allow** and **Deny**. It can instead change files without asking (commands still ask), **allow everything**,
-or only read. **Allow all** on a question switches a running session to allowing everything.
+**Permissions** are chosen when you start the session, as for Claude Code and Copilot. It can always list, search
+and read the files in the folder you choose.
 
-When it asks first, it doesn't ask for what your message plainly asked for: a file you named by its path in a
-request to make or change it, or a command you wrote out (in backticks, on its own line or straight after "run").
-It still asks if the message holds anything back ("don't", "but", "leave", "before"...), and always for hidden
-files. Listing the folder (`dir`, `ls`) never asks.
+**Outside that folder, and on the web,** it asks first, in every level but Allow everything: once for each folder
+(with the folders inside it) and once for each website, remembered for the rest of the session. An allowed folder
+then follows the same rules as the project folder. In Auto, an address in your own message opens without asking.
+Once a site is allowed, the model can open any address on it, so what it sends in an address goes to that site.
+Web pages are read as text, without signing in: for a private repository it has to use `git` or `gh`. It can never
+use Bullpen's own records or Claude's sign-in, or change Claude's settings, through its file tools.
 
-- Its file tools can't reach outside that folder, including through links that point out of it, or change anything
-  in `.git`.
+| Permissions | Changing files | Running commands | `/permissions` |
+|---|---|---|---|
+| **Auto** (default) | asks, unless your message asked for it | asks, unless your message asked for it | `auto` |
+| **Ask me first** | asks | asks | `ask` |
+| **Accept edits** | without asking | asks | `accept-edits` |
+| **Plan only** | never | never | `plan` |
+| **Allow everything** | without asking | without asking | `allow-all` |
+
+A question shows the change or the command, with **Allow**, **Deny** and **Allow all**.
+
+In **Auto**, it doesn't ask for what your message plainly asked for: a file you named by its path in a request to
+make or change it, or a command you wrote out (in backticks, on its own line or straight after "run"). It still
+asks if the message holds anything back ("don't", "but", "leave", "before"...), and always for hidden files.
+Listing the folder (`dir`, `ls`) never asks.
+
+**Commands** change a running session. Type `/` in the reply box for the list: `/permissions`, `/plan`,
+`/allow-all`, `/model`, `/rename`, `/compact`, `/clear` and `/help`. Permissions can be changed while it's working;
+the model, `/compact` and `/clear` wait until it's idle.
+
+- Its file tools can't leave the folders you've allowed, including through links that point out of them, or change
+  anything in `.git`.
 - **A command you allow is not confined:** it runs as you, and can do anything you can, including using the network.
   Read it before allowing it. It's stopped after 10 minutes, or when you press **Interrupt**.
 - Files it changes are listed in the **Files** tab. Windows opened by its commands show in the live view.
@@ -145,8 +164,8 @@ files. Listing the folder (`dir`, `ls`) never asks.
   otherwise the Vulkan build (about 40 MB). Only the computer running Bullpen can start that download. To use
   your own, set `llama_server` in `settings.json` to its path.
 - **Memory:** sessions share one loaded model, one at a time. Bullpen checks there's enough free memory before
-  loading it, and unloads it 5 seconds after the last request finishes (including while a session waits for your
-  approval), so the next message loads it again. `keep_loaded_seconds` in `settings.json` keeps it longer. The server listens on `127.0.0.1` only, with a new key
+  loading it, and unloads it 5 minutes after the last request finishes (including while a session waits for your
+  approval), so a message after that loads it again. `keep_loaded_seconds` in `settings.json` changes how long. The server listens on `127.0.0.1` only, with a new key
   each time.
 - **In a session** you can reply, watch the reply being written, **Interrupt** it, rename the session and end it.
   Sessions keep going while the app restarts or updates. Ended ones are under Previous sessions, with their
