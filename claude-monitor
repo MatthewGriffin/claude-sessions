@@ -11849,7 +11849,9 @@ $('replyForm').addEventListener('submit',async e=>{
   if(ok&&lastActMessage==='Sent.'){echo.posting=false;echo.timing=lastActTiming;showEcho();quickPoll()}
   else{sentEcho=null;showEcho()}  // Queued messages show in the queue; failures say why below the box.
  }
- $('replySlow').textContent=slowSend(lastActTiming);
+ // What a command answered, such as "Saved" or a setting's value, is shown here, or it would seem to do nothing.
+ const answered=ok&&text.trim().startsWith('/')&&!/^(Sent|Queued)\.$/.test(lastActMessage)?lastActMessage:'';
+ $('replySlow').textContent=answered||slowSend(lastActTiming);
  if(ok){$('replyText').value='';pendingImages=[];pastedTexts=[];renderPending()}
  // The answer shows in its own tab, not the chat, so that tab opens.
  if(ok&&/^\/\S/.test(text.trim())&&lastActMessage==='Sent.'){selectSideTab('btw');setFilesOpen(true,true);quickPoll()}

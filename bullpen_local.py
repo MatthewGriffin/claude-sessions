@@ -489,7 +489,9 @@ def save_llama(values):
             return False, f"{text} must be a whole number from {low} to {high}, or auto."
     private_folder(BASE)
     write_json(SETTINGS_FILE, saved)
-    return True, "Saved. It applies when the model next loads."
+    now = llama_values()
+    changed = ", ".join(f"{key} {now[key] if now[key] is not None else 'auto'}" for key in values)
+    return True, f"Saved{': ' + changed if changed else ''}. It applies when the model next loads."
 
 
 def llama_options():
@@ -608,6 +610,7 @@ class Manager:
                 self.process.kill()
                 self.process.wait(15)
         self.process, self.model, self.port, self.key, self.ready = None, "", 0, "", False
+        self.context = 0  # Or the old size would go on being reported after the setting changed.
 
     def fail(self, model, why):
         self.errors[model] = (time.time(), why)
