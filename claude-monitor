@@ -172,6 +172,7 @@ BUILTIN_COMMANDS = [
     ("add-dir", "<path>", "Add another working folder"),
     ("branch", "[name]", "Branch the conversation at this point"),
     ("btw", "<question>", "Ask a quick side question without interrupting"),
+    ("chrome", "", "Open Claude in Chrome settings"),
     ("clear", "", "Start a new session with empty context; the old one stays on disk"),
     ("compact", "[instructions]", "Free up context by summarizing the conversation so far"),
     ("config", "", "Open settings"),
@@ -12214,7 +12215,11 @@ $('replyText').addEventListener('keydown',e=>{
   // Likewise a complete value after a command, such as "/model opus".
   const typed=$('replyText').value.slice(1).toLowerCase(),arg=/^([\w.:-]+) (\S+)$/.exec(typed);
   const whole=arg?commandMatches.some(c=>c.arg&&c.name.toLowerCase()===arg[2]):commandList.some(c=>c.name.toLowerCase()===typed);
-  if(e.key==='Tab'||(e.key==='Enter'&&!e.shiftKey&&!whole)){e.preventDefault();pickCommand(commandPick);return}
+  // A command typed in full that the list doesn't know is sent as typed, not swapped for the nearest match.
+  // Enter completes only what the typing is the start of, or what was moved to with the arrows.
+  const word=/^[\w:.-]+$/.test(typed),pick=commandMatches[commandPick];
+  const completes=commandPick>0||!word||(pick&&String(pick.name).toLowerCase().startsWith(typed));
+  if(e.key==='Tab'||(e.key==='Enter'&&!e.shiftKey&&!whole&&completes)){e.preventDefault();pickCommand(commandPick);return}
   if(e.key==='Escape'){e.preventDefault();e.stopPropagation();closeCommands();return}
  }
  if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing){e.preventDefault();closeCommands();$('replyForm').requestSubmit()}
