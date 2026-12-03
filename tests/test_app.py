@@ -1779,6 +1779,28 @@ class CommandPanelTests(unittest.TestCase):
                 self.assertEqual(set(app.read_session_files()), {11})
 
 
+class BuildInUseTests(unittest.TestCase):
+    def test_a_folder_set_aside_while_it_runs_gets_its_name_back(self):
+        root = tempfile.mkdtemp(prefix="builds-")
+        self.addCleanup(shutil.rmtree, root, True)
+        folder = os.path.join(root, "claude-sessions-windows-0.1.2-abc123")
+        aside = folder + ".0123abcd.download"
+        program = os.path.join(folder, "claude-sessions-windows-0.1.2.exe")
+        os.makedirs(aside)
+        open(os.path.join(aside, os.path.basename(program)), "wb").close()
+        app.restore_builds_in_use([os.path.join(root, "other.exe")])
+        self.assertTrue(os.path.isdir(aside))
+        app.restore_builds_in_use([program])
+        self.assertEqual(os.listdir(root), [os.path.basename(folder)])
+        self.assertTrue(app.in_use(folder, [os.path.join(folder, "_internal", "winpty", "OpenConsole.exe")]))
+        self.assertTrue(app.in_use(program, [program]))
+        self.assertFalse(app.in_use(folder, [folder + "x" + os.sep + "a.exe"]))
+
+    @unittest.skipUnless(WINDOWS, "reads Windows' process list")
+    def test_running_programs_are_listed(self):
+        self.assertTrue(app.in_use(sys.base_prefix, app.running_program_paths()) or app.in_use(sys.prefix, app.running_program_paths()))
+
+
 class ScratchpadChildTests(unittest.TestCase):
     OWNER = "1f5fe789-5851-4b5d-8c54-b9e29c76f946"
 
@@ -2509,7 +2531,7 @@ class LocalFileToolTests(unittest.TestCase):
             self.assertFalse(local.asked_for_command(message, command), message)
 
     def test_changes_stay_in_the_folder_and_edits_must_be_exact(self):
-        for name in ("../secret.txt", ".git/config", ".GIT/hooks/x", ".", "src"):
+        for name in ("../secret.txt", ".git/config", ".GIT/hooks/x", ".", "src", ".claude.json"):
             with self.assertRaises(local.Refused, msg=name):
                 self.files.plan_write(name, "x")
         with self.assertRaises(local.Refused):
@@ -2610,7 +2632,7 @@ class LocalSessionTests(unittest.TestCase):
         self.assertEqual((row["pending"], row["error"]), (False, False))
         self.assertIn("MAX_RETRIES", self.monitor.tool_details(session_id, row["id"])["result"])
         self.assertEqual(self.monitor.context_usage(session_id)["window"], app.format_tokens(local.CONTEXT_TOKENS))
-        self.assertEqual(self.monitor.commands(session_id), [])
+        self.assertIn("clear", [c["name"] for c in self.monitor.commands(session_id)])
 
     def asked(self, session_id):
         """The session once it's waiting to be allowed something."""
@@ -2667,6 +2689,10 @@ class LocalSessionTests(unittest.TestCase):
         self.assertEqual(local.meta(session_id)["mode"], "all")
 
     def test_the_model_is_unloaded_once_nothing_is_asking_for_it(self):
+        self.assertEqual(local.settings()["keep_loaded_seconds"], 300)
+        saved = local.read_json(local.SETTINGS_FILE, {})
+        self.addCleanup(local.write_json, local.SETTINGS_FILE, saved)
+        local.write_json(local.SETTINGS_FILE, {**saved, "keep_loaded_seconds": 2})  # Not five minutes, here.
         session_id = self.start("hello")
         self.ended_with(session_id, "assistant")
         held = os.path.join(local.BASE, "manager.lock")
@@ -2720,6 +2746,83 @@ class LocalSessionTests(unittest.TestCase):
             self.assertEqual(app.send_reply(self.monitor, {"id": session_id, "text": "again"}), (True, "Sent."))
         self.assertEqual(self.ended_with(session_id, "assistant", turns=2)[-1]["text"], "You said: again")
         self.assertNotEqual(local.agent_state(session_id)["pid"], old)
+
+    def test_commands_change_a_running_session_and_never_reach_the_model(self):
+        session_id = self.start("hello")
+        self.ended_with(session_id, "assistant")
+        say = lambda text: app.send_reply(self.monitor, {"id": session_id, "text": text})
+        self.monitor.invalidate()
+        self.monitor.snapshot()
+        self.assertIn("permissions", [c["name"] for c in self.monitor.commands(session_id)])
+        self.assertIn("Auto", say("/permissions")[1])
+        self.assertTrue(say("/plan")[0])
+        self.assertTrue(wait_for(lambda: local.meta(session_id)["mode"] == "read", 20))
+        self.assertTrue(say("/permissions accept-edits")[0])
+        self.assertTrue(wait_for(lambda: local.agent_state(session_id).get("mode") == "edits", 20))
+        self.assertEqual((say("/permissions sideways")[0], say("/nonsense")[0]), (False, False))
+        self.monitor.invalidate()
+        self.assertTrue(say("w made.txt")[0])  # Accept edits: no question.
+        self.ended_with(session_id, "assistant", turns=2)
+        events = local.read_events(local.events_path(session_id))
+        self.assertEqual([e["text"] for e in events if e["type"] == "user"], ["hello", "w made.txt"])
+        said = [m["content"] for m in local.conversation(events) if m["role"] == "user"][-1]
+        self.assertIn('changed to "Accept edits"', said)
+        self.assertIn("Permissions changed to: Plan only", str(self.monitor.history(session_id)["messages"]))
+        self.monitor.invalidate()
+        self.assertTrue(say("/clear")[0])
+        self.assertTrue(wait_for(lambda: local.conversation(local.read_events(local.events_path(session_id))) == [], 20))
+
+    def test_a_folder_outside_is_asked_about_once_and_bullpens_own_never(self):
+        outside = tempfile.mkdtemp(prefix="elsewhere-")
+        self.addCleanup(shutil.rmtree, outside, True)
+        for name in ("one.txt", "two.txt"):
+            with open(os.path.join(outside, name), "w", encoding="utf-8") as handle:
+                handle.write("from " + name)
+        session_id = self.start("read " + os.path.join(outside, "one.txt"))
+        asking = self.asked(session_id)
+        self.assertEqual(os.path.realpath(asking["attention"]["detail"]), os.path.realpath(outside))
+        self.assertEqual(self.answer(asking, "allow"), (True, "Sent."))
+        self.assertIn("from one.txt", self.ended_with(session_id, "assistant")[-1]["text"])
+        self.monitor.invalidate()
+        app.send_reply(self.monitor, {"id": session_id, "text": "read " + os.path.join(outside, "two.txt")})  # Not asked again.
+        self.assertIn("from two.txt", self.ended_with(session_id, "assistant", turns=2)[-1]["text"])
+        self.monitor.invalidate()
+        app.send_reply(self.monitor, {"id": session_id, "text": "read " + os.path.join(local.session_dir(session_id), "meta.json")})
+        self.assertIn("private", self.ended_with(session_id, "assistant", turns=3)[-1]["text"])
+
+    def test_a_site_is_asked_about_once_and_a_redirect_elsewhere_again(self):
+        import http.server
+
+        class Pages(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path == "/away":
+                    self.send_response(302)
+                    self.send_header("Location", f"http://localhost:{self.server.server_port}/page")
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.end_headers()
+                self.wfile.write(b"<head><title>t</title></head><script>no()</script><p>Hello &amp; welcome</p>")
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Pages)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        asked = []
+        permit = lambda url, site: asked.append(site) or True
+        said = local.fetch_page(f"http://127.0.0.1:{server.server_port}/away", permit)
+        self.assertEqual(asked, [f"127.0.0.1:{server.server_port}", f"localhost:{server.server_port}"])
+        self.assertTrue(said.endswith("Hello & welcome"), said)
+        self.assertNotIn("no()", said)
+        for address in ("file:///c:/x", "http://user:pw@example.com/", "example.com"):
+            with self.assertRaises(local.Refused, msg=address):
+                local.fetch_page(address, permit)
+        with self.assertRaises(local.Refused):
+            local.fetch_page(f"http://127.0.0.1:{server.server_port}/page", lambda url, site: False)
 
     def test_reply_interrupt_end_and_resume(self):
         session_id = self.start("hello")

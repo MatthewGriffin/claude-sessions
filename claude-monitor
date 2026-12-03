@@ -1354,7 +1354,7 @@ class Monitor:
             "title": transcript.title[:MAX_TEXT], "prompt": transcript.prompt[:MAX_TEXT], "said": transcript.text[:MAX_TEXT],
             "now": now[:MAX_TEXT], "actions": [a[:MAX_TEXT] for a in reversed(transcript.actions)], "subagents": [],
             "background": [], "job": "", "hosted": False, "tmux": None, "attention": attention, "heldBusy": False, "panel": False,
-            "waitingFor": "", "draft": "", "mode": bullpen_local.MODES.get(state.get("mode"), "Read only"),
+            "waitingFor": "", "draft": "", "mode": bullpen_local.MODES.get(state.get("mode"), "Auto"),
         }
 
     @staticmethod
@@ -1502,7 +1502,7 @@ class Monitor:
         if not session:
             return None
         if session.get("provider") == "local":
-            return []
+            return local_commands()
         if session.get("provider") == "copilot":
             found = {c["name"]: c for c in [*copilot_commands(), *copilot_skills(session.get("cwd") or "")]}  # Skills after commands: what is typed runs the later one.
             return sorted(found.values(), key=lambda c: c["name"])
@@ -5259,6 +5259,12 @@ class LocalHistoryReader(HistoryReader):
                 self.changed_turn = self.turn
             tool["message"].update(pending=False, result=preview(result), error=bool(event.get("failed")),
                                    done=round(self.entry_at, 1), more=tool["message"]["more"] or len(result) > HISTORY_TOOL_TEXT)
+        elif kind == "mode":
+            self._add_note("Permissions changed to: " + bullpen_local.MODES.get(event.get("mode"), "unknown"))
+        elif kind == "model":
+            self._add_note("Model changed to " + clean(str(event.get("model", ""))))
+        elif kind == "clear":
+            self._add_note("Conversation cleared: the model no longer sees what is above")
         elif kind == "summary":
             self._add_note("The earlier conversation was summarised, to make room")
         elif kind in ("error", "stopped"):
@@ -5304,7 +5310,7 @@ def start_local_session(monitor, request):
         return False, f"That isn't a model file Bullpen can use (a .gguf chat model): {model}"
     if not bullpen_local.server_command():
         return False, "llama.cpp, which runs the model, isn't installed yet. Click Download llama.cpp first."
-    mode = str(request.get("localMode") or "ask")
+    mode = str(request.get("localMode") or "auto")
     if mode not in bullpen_local.MODES:
         return False, "Choose what the session may do."
     session_id = bullpen_local.create(cwd, model, prompt, clean(request.get("name", ""))[:MAX_NAME], mode)
@@ -5379,7 +5385,60 @@ def replace_outdated_agent(session_id):
     return bullpen_local.start_agent(session_id)
 
 
-def send_local_message(session, request):
+def local_commands():
+    """The slash commands a local session takes. Bullpen carries them out; the model never sees them."""
+    modes = [{"value": name, "description": f"{bullpen_local.MODES[mode]}: {bullpen_local.MODE_ABOUT[mode]}"}
+             for name, mode in (("ask", "ask"), ("auto", "auto"), ("accept-edits", "edits"), ("plan", "read"), ("allow-all", "all"))]
+    models = [{"value": m["name"], "description": gigabytes_text(m["size"])} for m in bullpen_local.find_models()]
+    listed = [("permissions", "[mode]", "Change what this session may do", modes), ("plan", "", "Plan only: change nothing", []),
+              ("allow-all", "", "Stop asking: change files and run any command", []), ("model", "[name]", "Use another model", models),
+              ("rename", "[name]", "Rename this session", []), ("compact", "", "Summarise the conversation to make room", []),
+              ("clear", "", "Forget the conversation so far", []), ("help", "", "List these commands", [])]
+    return [{"name": name, "hint": hint, "description": text, "source": "built-in", **({"options": options} if options else {})}
+            for name, hint, text, options in listed]
+
+
+def gigabytes_text(size):
+    return f"{size / 1024 ** 3:.1f} GB"
+
+
+def local_command(monitor, session, name, value):
+    """Carry out one of local_commands(). Returns (succeeded, message)."""
+    name = {"mode": "permissions"}.get(name, name)
+    state = bullpen_local.agent_state(session["id"]) or {}
+    if name in ("plan", "allow-all"):
+        name, value = "permissions", name
+    if name == "help":
+        return True, "Commands: " + ", ".join("/" + c["name"] + (" " + c["hint"] if c["hint"] else "") for c in local_commands())
+    if name == "permissions":
+        mode = bullpen_local.MODE_NAMES.get(value.lower())
+        if not mode:
+            now = bullpen_local.MODES.get(state.get("mode"), "unknown")
+            return not value, f"Permissions are \u201c{now}\u201d. To change: /permissions ask, auto, accept-edits, plan or allow-all."
+        bullpen_local.post(session["id"], "set", mode=mode)
+        monitor.invalidate()
+        return True, f"Permissions: {bullpen_local.MODES[mode]} ({bullpen_local.MODE_ABOUT[mode]})."
+    if name == "rename":
+        done, message = rename_session(monitor, {"id": session["id"], "name": value})
+        return done, message
+    if name not in ("model", "compact", "clear"):
+        return False, f"/{name} isn't a command here. Type /help for the list."
+    if session["status"] != "idle":
+        return False, f"/{name} has to wait until it's idle."
+    if name == "model":
+        models = bullpen_local.find_models()
+        path = value if os.path.isabs(value) else next((m["path"] for m in models if m["name"].lower() == value.lower()), "")
+        if not path or not bullpen_local.usable_model(path):
+            return False, "Models: " + (", ".join(m["name"] for m in models) or "none found") + ". Use /model NAME."
+        bullpen_local.post(session["id"], "set", model=path)
+        monitor.invalidate()
+        return True, f"Model: {bullpen_local.model_label(path)}."
+    bullpen_local.post(session["id"], name)
+    monitor.invalidate()
+    return True, "Conversation cleared." if name == "clear" else "Summarising the conversation."
+
+
+def send_local_message(session, request, monitor=None):
     text = HISTORY_CONTROL_CHARS.sub(" ", str(request.get("text", ""))).strip()
     files, problem = local_attachments(request.get("images") or [])
     if problem:
@@ -5395,6 +5454,9 @@ def send_local_message(session, request):
         replaced, problem = replace_outdated_agent(session["id"])
         if not replaced:
             return False, problem
+    command = None if files else re.fullmatch(r"/([a-z][a-z-]*)(?:\s+(.*))?", text, re.S)
+    if command:
+        return local_command(monitor, session, command[1], (command[2] or "").strip())
     bullpen_local.post(session["id"], "message", text=text, **({"files": files} if files else {}))
     return True, "Queued. It'll be sent when this one is done." if busy else "Sent."
 
@@ -7638,7 +7700,7 @@ def send_reply(monitor, request):
     """Send a message now if the session is free, otherwise add it to the end of its queue."""
     local = local_session(monitor, request)
     if local and local["provider"] == "local":
-        return send_local_message(local, request)
+        return send_local_message(local, request, monitor)
     text = HISTORY_CONTROL_CHARS.sub(" ", str(request.get("text", ""))).strip()
     images = request.get("images") or []
     if not isinstance(images, list) or len(images) > MAX_IMAGES:
@@ -9769,7 +9831,7 @@ textarea{min-height:110px;resize:vertical}
 <label>Program<select id="newProg"><option value="claude">Claude Code</option><option value="copilot">GitHub Copilot CLI</option><option value="local">Local model</option></select></label>
 <div id="newLocalBox" hidden><label>Model<select id="newLocalModel"></select></label>
 <label>Or the path of a .gguf model file<input id="newLocalPath" autocomplete="off" placeholder="Only if it isn't listed above"></label>
-<label>What may it do?<select id="newLocalMode"><option value="ask">Ask first, except for what my message asks for</option><option value="edits">Change files, ask before commands</option><option value="all">Allow everything, commands too (never asks)</option><option value="read">Read files only</option></select></label>
+
 <div id="newEngine" hidden><p id="newEngineText" class="note"></p><button type="button" id="newEngineGet">Download llama.cpp</button></div><div id="newModelGet" hidden><p id="newModelText" class="note"></p><button type="button" id="newModelDownload"></button></div></div>
 <label>Folder<input id="newCwd" list="cwds" required placeholder="/path/to/project" autocomplete="off"><datalist id="cwds"></datalist></label>
 <label>What should it do?<textarea id="newPrompt" required></textarea></label>
@@ -10843,7 +10905,7 @@ function localFoot(s){
  $('replySend').textContent=s.status==='idle'?'Send':'Queue';
  $('replyText').placeholder=busy?'It\u2019s answering. Send the next message now and it waits its turn.':'Reply\u2026 (Enter to send, Shift+Enter for a new line)';
  const asking=s.status==='waiting'&&s.attention&&s.attention.ask?s.attention:null;
- $('replyNote').textContent=asking?'':'This model runs on your computer. '+(s.mode==='Allow all'?'It changes files and runs commands without asking.':s.mode==='Read only'?'It can read files in this folder, but can\u2019t change them or run commands.':s.mode==='Edits allowed'?'It changes files in this folder without asking, and asks before running a command.':'It asks before changing a file or running a command, unless your message asked for exactly that.');
+ $('replyNote').textContent=asking?'':'This model runs on your computer. '+(s.mode==='Allow everything'?'It changes files and runs commands without asking.':s.mode==='Plan only'?'It reads files and plans, but changes nothing.':s.mode==='Accept edits'?'It changes files in this folder without asking, and asks before running a command.':s.mode==='Ask me first'?'It asks before every change and command.':'It asks before changing a file or running a command, unless your message asked for exactly that.')+' Type / to change settings.';
  const want=asking?'ask'+asking.ask:busy?'busy':'';
  if(want===keysFor)return;
  keysFor=want;$('keys').replaceChildren();
@@ -12006,7 +12068,7 @@ $('replyText').addEventListener('keydown',e=>{
 });
 const NEW_MODES={
  claude:[['manual','Ask me first'],['acceptEdits','Accept file edits automatically'],['plan','Plan only'],['auto','Auto (Claude Code decides what needs asking)']],
- local:[['read','Read only']],
+ local:[['auto','Auto (asks, except for what your message asks for)'],['ask','Ask me first'],['edits','Accept file edits automatically'],['read','Plan only'],['all','Allow everything (files and commands, never asks)']],
  copilot:[['manual','Ask me first'],['plan','Plan first (works out a plan for you to review before it changes anything)'],['allow-all','Allow everything (all tools, paths and URLs)'],['autopilot','Autopilot (works on its own, with everything allowed)']]
 };
 // The model and Chrome choices are Claude Code's, and each program has its own permission choices.
@@ -12018,7 +12080,7 @@ function setProgram(){
  $('newModelRow').hidden=p!=='claude';
  $('newCopilotModelRow').hidden=p!=='copilot';
  $('newLocalBox').hidden=$('newLocalNote').hidden=p!=='local';
- $('newModeRow').hidden=$('newNote').hidden=p==='local';
+ $('newNote').hidden=p==='local';
  if(p==='local')loadLocal();
 }
 const gigabytes=n=>(n/1073741824).toFixed(1)+' GB';
@@ -12063,7 +12125,7 @@ async function startNew(trust){
  start.disabled=yes.disabled=true;start.textContent=yes.textContent='Starting…';$('newErr').textContent='';
  try{
   const r=await fetch('/api/sessions/new',{method:'POST',headers:{'Content-Type':'application/json'},
-   body:JSON.stringify({provider:$('newProg').value,cwd:$('newCwd').value,prompt:$('newPrompt').value,name:$('newName').value,mode:$('newMode').value,localMode:$('newLocalMode').value,model:$('newProg').value==='copilot'?$('newCopilotModel').value.trim():$('newProg').value==='local'?$('newLocalPath').value.trim()||$('newLocalModel').value:$('newModel').value,trust})});
+   body:JSON.stringify({provider:$('newProg').value,cwd:$('newCwd').value,prompt:$('newPrompt').value,name:$('newName').value,mode:$('newMode').value,localMode:$('newMode').value,model:$('newProg').value==='copilot'?$('newCopilotModel').value.trim():$('newProg').value==='local'?$('newLocalPath').value.trim()||$('newLocalModel').value:$('newModel').value,trust})});
   const d=await r.json().catch(()=>({error:'Unexpected response (HTTP '+r.status+').'}));
   if(d.needsTrust){askTrust(d.cwd);return}
   askTrust(null);
@@ -12821,6 +12883,47 @@ def older_windows_builds():
     return found
 
 
+def running_program_paths():
+    """The program file of every process that will say, as it was started: a later rename doesn't show. Windows only."""
+    kernel = ctypes.WinDLL("kernel32")
+    kernel.OpenProcess.restype = wintypes.HANDLE
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel.QueryFullProcessImageNameW.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)]
+    found = []
+    for pid in windows_processes():
+        handle = kernel.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            continue
+        name, length = ctypes.create_unicode_buffer(1024), wintypes.DWORD(1024)
+        if kernel.QueryFullProcessImageNameW(handle, 0, name, ctypes.byref(length)):
+            found.append(name.value)
+        kernel.CloseHandle(handle)
+    return found
+
+
+def restore_builds_in_use(programs):
+    """Give a version's folder its name back if it was set aside for deletion while still running. Windows can allow
+    that, and the session host then can't find the files it opens terminals with."""
+    for program in programs:
+        folder = os.path.dirname(program)
+        parent, name = os.path.split(folder)
+        if os.path.exists(folder) or not WINDOWS_BUILD_NAME.match(os.path.basename(program)):
+            continue
+        with contextlib.suppress(OSError):
+            for entry in os.listdir(parent):
+                aside = os.path.join(parent, entry)
+                if (re.fullmatch(re.escape(name) + r"\.[0-9a-f]{8}\.download", entry, re.I)
+                        and os.path.isfile(os.path.join(aside, os.path.basename(program)))):
+                    os.rename(aside, folder)
+                    break
+
+
+def in_use(path, programs):
+    """Whether a running program is this file, or is inside this folder."""
+    path = os.path.normcase(os.path.abspath(path))
+    return any(p == path or p.startswith(path + os.sep) for p in map(os.path.normcase, programs))
+
+
 def tidy_windows(monitor):
     """Start menu, then delete earlier versions once nothing needs them.
 
@@ -12833,6 +12936,7 @@ def tidy_windows(monitor):
     start_menu_shortcut()
     for wait in [5] * 12 + [600] * 1000:
         time.sleep(wait)
+        restore_builds_in_use(running_program_paths())
         try:
             saved = os.path.getmtime(PROGRAM_PATH)
         except OSError:
@@ -12842,7 +12946,11 @@ def tidy_windows(monitor):
         if any((s.get("startedAt") or 0) / 1000 < saved for s in sessions):
             continue
         left = []
+        programs = running_program_paths()
         for path in older_windows_builds():
+            if in_use(path, programs):
+                left.append(path)  # Nothing of it goes while any of it runs.
+                continue
             try:
                 if os.path.isdir(path):
                     # Renamed first: Windows refuses while anything in it runs, so none of it goes then.
