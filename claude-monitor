@@ -249,11 +249,13 @@ HOST_IDLE_SECONDS = 120  # How long the session host waits with no sessions befo
 TERM_COLUMNS, TERM_ROWS = 120, 40
 START_TIMEOUT_SECONDS = 45 if WINDOWS else 20  # A cold claude.exe, scanned by antivirus, is slow.
 MAX_REPLY_BYTES = 32768
-MAX_IMAGES = 5  # Pictures in one message.
-MAX_UPLOAD_BYTES = 10 * 1024 * 1024  # One picture, after the page has shrunk it.
+MAX_IMAGES = 5  # Pictures and documents in one message.
+MAX_UPLOAD_BYTES = 10 * 1024 * 1024  # One document, or one picture after the page has shrunk it.
 UPLOAD_REQUEST_BYTES = MAX_UPLOAD_BYTES * 4 // 3 + 4096
 UPLOAD_KEEP_DAYS = 30
-UPLOAD_NAME = re.compile(r"^[0-9a-f]{32}\.(?:jpg|png|gif|webp)$")
+# A picture is a random name; a document is a random name, then its own, made safe to type.
+UPLOAD_NAME = re.compile(r"^[0-9a-f]{32}(?:\.(?:jpg|png|gif|webp)|-[A-Za-z0-9._-]{0,79}[A-Za-z0-9_-])$")
+PICTURE_NAME = re.compile(r"^[0-9a-f]{32}\.(?:jpg|png|gif|webp)$")
 IMAGE_SOURCE = re.compile(r"^\[Image: source: (.+)\]$")
 UPLOAD_TYPES = {"jpg": "image/jpeg", "png": "image/png", "gif": "image/gif", "webp": "image/webp"}
 DONE_BANNER_SECONDS = 600
@@ -2308,6 +2310,49 @@ def printer_control(monitor, request):
     return True, {"text": message, "print": printer_camera(host).current_status()}
 
 
+# ffmpeg reads the cameras. One installed on this computer is used first; on Windows, Bullpen can download one.
+FFMPEG_VERSION = "9.1"
+FFMPEG_URL = f"https://github.com/GyanD/codexffmpeg/releases/download/{FFMPEG_VERSION}/"
+# The file's SHA-256, as GitHub reported it for that release.
+FFMPEG_FILES = [("ffmpeg-9.1-essentials_build.zip", "b9bbbb3acece000cbeec994f856649354e52c773807841e78908374b24d658fd", 119467219)]
+FFMPEG_DIR = os.path.join(bullpen_local.BASE, "ffmpeg")
+FFMPEG_NAME = "ffmpeg.exe" if os.name == "nt" else "ffmpeg"
+
+
+class FfmpegInstaller(bullpen_local.Installer):
+    label = "ffmpeg"
+
+    def source(self):
+        return FFMPEG_URL, FFMPEG_DIR, FFMPEG_VERSION, FFMPEG_NAME
+
+    def files(self):
+        import platform
+        return FFMPEG_FILES if os.name == "nt" and platform.machine().lower() in ("amd64", "x86_64", "arm64") else []
+
+    def no_download(self):
+        return "There's no download of ffmpeg for this computer. Install it with your package manager."
+
+
+ffmpeg_installer = FfmpegInstaller()
+
+
+def find_ffmpeg():
+    """The ffmpeg to run, or None. Looked for each time, so a new download is used without a restart."""
+    found = shutil.which("ffmpeg")
+    if found:
+        return found
+    folder = os.path.join(FFMPEG_DIR, FFMPEG_VERSION)
+    marker = bullpen_local.read_json(os.path.join(folder, "installed.json"), {})
+    program = os.path.join(folder, marker["server"]) if marker.get("server") else ""
+    return program if program and os.path.isfile(program) else None
+
+
+def ffmpeg_download():
+    """What a camera's tile needs to offer the download."""
+    return {**ffmpeg_installer.state(), "download": sum(size for _, _, size in ffmpeg_installer.files()),
+            "windows": os.name == "nt"}
+
+
 class PrinterCamera:
     """One printer's camera, on while anyone looks at it. Viewers share the latest frame."""
 
@@ -2477,7 +2522,7 @@ class PrinterCamera:
         return True, PRINTER_DONE.get(control, "Done.")
 
     def _stream_once(self):
-        ffmpeg = shutil.which("ffmpeg")
+        ffmpeg = find_ffmpeg()
         if not ffmpeg:
             self.problem = "ffmpeg isn't installed, and it's needed to show the camera"  # The print details still come.
         with self._connected() as (sock, send):
@@ -2595,7 +2640,7 @@ def printer_devices():
             camera = printer_state["cameras"].get(host)
         name = clean(str(info.get("deviceName") or info.get("modelName") or "")) if info else ""
         state = "device" if info else "checking" if not known else "printer offline"
-        if info and not shutil.which("ffmpeg"):
+        if info and not find_ffmpeg():
             state = "no ffmpeg"
         devices.append({
             "serial": f"printer-{host}", "label": (name or "3D printer") + " camera", "state": state,
@@ -2603,6 +2648,7 @@ def printer_devices():
             "problem": camera.problem if camera else "",
             "print": camera.current_status() if camera else None,
             "shared": bool(share_link(host)),
+            **({"ffmpeg": ffmpeg_download()} if state == "no ffmpeg" else {}),
         })
     return devices
 
@@ -2746,7 +2792,7 @@ class NetworkCamera(PrinterCamera):
         return None  # A camera knows nothing about the print.
 
     def _stream_once(self):
-        ffmpeg = shutil.which("ffmpeg")
+        ffmpeg = find_ffmpeg()
         if not ffmpeg:
             raise OSError("ffmpeg isn't installed, and it's needed to show the camera")
         self.process = process = subprocess.Popen(
@@ -2791,7 +2837,7 @@ def network_camera(camera_id_):
 def camera_whole_picture(camera_id_):
     """One JPEG of a camera's whole view, ignoring its zoom, for choosing a new zoom box. Or None."""
     camera = next((c for c in read_cameras() if c["id"] == camera_id_), None)
-    ffmpeg = shutil.which("ffmpeg")
+    ffmpeg = find_ffmpeg()
     if not camera or not ffmpeg:
         return None
     with contextlib.suppress(subprocess.SubprocessError, OSError):
@@ -2825,12 +2871,13 @@ def camera_devices():
                 threading.Thread(target=check_camera, args=(camera["id"], camera["url"]), daemon=True).start()
             feed = camera_state["feeds"].get(camera["id"])
         state = "checking" if not known or not known["at"] else "device" if known["answered"] else "camera offline"
-        if state == "device" and not shutil.which("ffmpeg"):
+        if state == "device" and not find_ffmpeg():
             state = "no ffmpeg"
         devices.append({
             "serial": f"camera-{camera['id']}", "label": camera["name"], "state": state, "host": camera_host_port(camera["url"])[0],
             "starter": "", "starter_pid": None, "started": 0, "kind": "camera",
             "problem": feed.problem if feed else "", "print": None, "shared": False,
+            **({"ffmpeg": ffmpeg_download()} if state == "no ffmpeg" else {}),
         })
     return devices
 
@@ -4954,7 +5001,7 @@ def start_local_session(monitor, request):
     if not os.path.isabs(model) or not bullpen_local.usable_model(model):
         return False, f"That isn't a model file Bullpen can use (a .gguf chat model): {model}"
     if not bullpen_local.server_command():
-        return False, "llama.cpp, which runs the model, isn't installed yet. Install it first."
+        return False, "llama.cpp, which runs the model, isn't installed yet. Click Download llama.cpp first."
     session_id = bullpen_local.create(cwd, model, prompt, clean(request.get("name", ""))[:MAX_NAME])
     started, message = bullpen_local.start_agent(session_id)
     if not started:
@@ -4986,7 +5033,7 @@ def local_session(monitor, request):
 def send_local_message(session, request):
     text = HISTORY_CONTROL_CHARS.sub(" ", str(request.get("text", ""))).strip()
     if request.get("images"):
-        return False, "Local model sessions can't be sent pictures yet."
+        return False, "Local model sessions can't be sent files yet."
     if not text:
         return False, "Type a message first."
     if len(text.encode()) > MAX_REPLY_BYTES:
@@ -5013,6 +5060,10 @@ def end_local_session(monitor, session):
 
 def install_engine(monitor, request):
     return bullpen_local.installer.start()
+
+
+def install_ffmpeg(monitor, request):
+    return ffmpeg_installer.start()
 
 
 def tmux(*args, stdin=None):
@@ -6330,7 +6381,7 @@ def is_heif(data):
 
 def heif_to_jpeg(data):
     """Turn a HEIC or AVIF photo into a JPEG at most 2000 pixels across, as the page does. None if it can't."""
-    ffmpeg = shutil.which("ffmpeg")
+    ffmpeg = find_ffmpeg()
     if not ffmpeg:
         return None
     with tempfile.TemporaryDirectory() as folder:
@@ -6351,23 +6402,60 @@ def heif_to_jpeg(data):
     return converted if image_type(converted) == "jpg" else None
 
 
+OFFICE_PARTS = {"docx": "word/", "xlsx": "xl/", "pptx": "ppt/"}
+
+
+def document_problem(data, name):
+    """Why a file that isn't a picture can't be sent, or "". PDFs, Word, Excel and PowerPoint files and any
+    plain text file can be; each is checked by what's in it, not only by what it's called."""
+    extension = name.rsplit(".", 1)[-1].lower() if "." in name else ""
+    refused = "Only pictures, PDF, Word, Excel, PowerPoint and plain text files can be sent."
+    if not data:
+        return "That file is empty."
+    if extension == "pdf":
+        return "" if data.startswith(b"%PDF-") else refused
+    if extension in OFFICE_PARTS:
+        try:
+            with zipfile.ZipFile(io.BytesIO(data)) as bundle:
+                return "" if any(part.startswith(OFFICE_PARTS[extension]) for part in bundle.namelist()) else refused
+        except (zipfile.BadZipFile, ValueError, OSError):
+            return refused
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return ""  # UTF-16 text, as some Windows programs save it.
+    return refused if re.search(rb"[\x00-\x08\x0e-\x1a\x1c-\x1f]", data) else ""
+
+
+def document_name(name):
+    """A file's own name with only characters that need no quoting when its path is typed."""
+    name = re.sub(r"[^A-Za-z0-9._-]+", "_", re.split(r"[/\\]", name)[-1]).rstrip(".")
+    if len(name) > 80:
+        stem, dot, extension = name.rpartition(".")
+        name = stem[:79 - len(extension)] + dot + extension if dot and len(extension) < 12 else name[:80]
+    return name.rstrip(".") or "file"
+
+
 def save_upload(monitor, request):
-    """Keep a picture the page sent, for a message to attach. Returns its name."""
+    """Keep a picture or document the page sent, for a message to attach. Returns its name."""
     try:
         data = base64.b64decode(str(request.get("data", "")), validate=True)
     except ValueError:
-        return False, "That picture couldn't be read."
+        return False, "That file couldn't be read."
     if len(data) > MAX_UPLOAD_BYTES:
-        return False, "That picture is too large."
+        return False, "That file is too large. The limit is 10 MB."
     if is_heif(data):
         # The phone's browser couldn't open it to shrink it, so it sent the photo as it is.
         data = heif_to_jpeg(data)
         if not data:
-            reason = "this computer couldn't convert it" if shutil.which("ffmpeg") else "converting it needs ffmpeg, which this computer doesn't have"
+            reason = "this computer couldn't convert it" if find_ffmpeg() else "converting it needs ffmpeg, which this computer doesn't have"
             return False, f"That photo is HEIC, and {reason}. Use Take a photo instead, which gives a JPEG."
     kind = image_type(data)
+    own = str(request.get("name") or "")  # Sent for documents only.
     if not kind:
-        return False, "Only JPEG, PNG, GIF, WebP and HEIC pictures can be sent."
+        if not own:
+            return False, "Only JPEG, PNG, GIF, WebP and HEIC pictures can be sent."
+        problem = document_problem(data, own)
+        if problem:
+            return False, problem
     folder = uploads_dir()
     os.makedirs(folder, mode=0o700, exist_ok=True)
     cutoff = time.time() - UPLOAD_KEEP_DAYS * 86400
@@ -6376,7 +6464,7 @@ def save_upload(monitor, request):
         with contextlib.suppress(OSError):
             if UPLOAD_NAME.match(old) and os.path.getmtime(path) < cutoff:
                 os.remove(path)
-    name = f"{secrets.token_hex(16)}.{kind}"
+    name = f"{secrets.token_hex(16)}.{kind}" if kind else f"{secrets.token_hex(16)}-{document_name(own)}"
     descriptor = os.open(os.path.join(folder, name), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
     with os.fdopen(descriptor, "wb") as handle:
         handle.write(data)
@@ -6384,7 +6472,7 @@ def save_upload(monitor, request):
 
 
 def upload_path(name):
-    """The file of an uploaded picture, or None if the name isn't one."""
+    """An uploaded picture or document's file, or None if the name isn't one."""
     if not isinstance(name, str) or not UPLOAD_NAME.match(name):
         return None
     path = os.path.join(uploads_dir(), name)
@@ -6489,6 +6577,12 @@ def type_into(session, text, images=(), pasted=(), in_box=None):
         # Copilot attaches a file that is mentioned as @path, so the pictures are named at the end of the message.
         text = (text + " " if text else "") + " ".join(copilot_mention(os.path.join(uploads_dir(), name)) for name in images) + " "
         images = ()
+    # Claude Code attaches a pasted picture's path. A document is named for it to read.
+    documents = [name for name in images if not PICTURE_NAME.match(name)]
+    if documents:
+        listed = "\n".join("Attached file: " + os.path.join(uploads_dir(), name) for name in documents)
+        text = (text + "\n\n" if text else ("\n\n" if in_box else "")) + listed
+        images = [name for name in images if name not in documents]
     if text and not type_text(session["tmux"], text + ("\n" if images else ""), pasted):
         return False
     for name in images:
@@ -7187,13 +7281,13 @@ def send_reply(monitor, request):
     text = HISTORY_CONTROL_CHARS.sub(" ", str(request.get("text", ""))).strip()
     images = request.get("images") or []
     if not isinstance(images, list) or len(images) > MAX_IMAGES:
-        return False, f"Up to {MAX_IMAGES} pictures can go in one message."
+        return False, f"Up to {MAX_IMAGES} files can go in one message."
     if not all(upload_path(name) for name in images):
-        return False, "A picture is no longer available. Remove it and add it again."
+        return False, "An attached file is no longer available. Remove it and add it again."
     if not text and not images:
         return False, "Type a message first."
     if text.startswith("/") and images:
-        return False, "Pictures can't go with a command."
+        return False, "Attached files can't go with a command."
     if len(text.encode()) > MAX_REPLY_BYTES:
         return False, "That message is too long."
     # Long texts pasted into the reply box, which are pasted on as they are. The rest is typed.
@@ -7961,6 +8055,7 @@ POST_ROUTES = {
     "/api/sessions/rename": rename_session,
     "/api/sessions/new": start_session,
     "/api/sessions/local-install": install_engine,
+    "/api/sessions/ffmpeg-install": install_ffmpeg,
     "/api/sessions/send": send_reply,
     "/api/sessions/unqueue": remove_queued,
     "/api/sessions/sendnow": send_queued_now,
@@ -8973,6 +9068,8 @@ button.update svg{flex:none}
 .dev.nopic img{visibility:hidden}
 .devtext{display:grid;gap:2px;min-width:0;overflow-wrap:anywhere}
 .devtext b{font-weight:700}.devtext small{color:var(--dim);font-size:12px}
+.devget:not([hidden]){align-self:flex-start;font-size:12px;border:1px solid var(--line);border-radius:4px;background:#2b2e40;padding:3px 10px}
+#histDevices .devget:not([hidden]){position:relative;z-index:1;display:block;margin:10px;width:max-content;max-width:calc(100% - 20px)}
 #devDlg{width:min(900px,calc(100vw - 32px));max-height:calc(100vh - 32px)}
 #devGrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,190px),1fr));gap:12px;padding:16px}
 #devGrid .dev{flex-direction:column}#devGrid .dev img{width:100%}
@@ -9248,7 +9345,9 @@ button.deny{color:var(--bad)}
 .pimg img{width:64px;height:64px;object-fit:cover;border-radius:4px;display:block;border:1px solid var(--line)}
 .pimg button{position:absolute;top:-6px;right:-6px;width:22px;height:22px;padding:0;border-radius:50%;font-size:14px;line-height:1}
 #replyAttach,#replyCamera{flex:none;align-self:stretch;padding:0 10px}
-.qimgs{display:flex;gap:4px;margin-top:4px}.qimgs img{width:36px;height:36px;object-fit:cover;border-radius:3px}
+.qimgs{display:flex;flex-wrap:wrap;gap:4px;margin-top:4px}.qimgs img{width:36px;height:36px;object-fit:cover;border-radius:3px}
+.filechip{font-size:11px;border:1px solid var(--line);border-radius:4px;padding:3px 6px;overflow-wrap:anywhere}
+.pimg.pfile{width:auto;max-width:180px;display:flex;align-items:center;padding-right:8px}.pfile .filechip{overflow:hidden;max-height:100%}
 .msg.system a.picture img{max-width:min(320px,100%);max-height:240px;border-radius:4px;display:block;margin-top:2px}
 .msg.system:has(a.picture){max-height:none}
 #newDlg{width:min(560px,calc(100vw - 32px))}
@@ -9274,7 +9373,7 @@ textarea{min-height:110px;resize:vertical}
 <section id="previous" aria-labelledby="prevTitle"><div id="prevHead"><h2 id="prevTitle">Previous sessions</h2><button id="prevAll" type="button" hidden>Resume all</button><select id="prevClear" aria-label="Clear old previous sessions" title="Removes older sessions from this list. Their conversations are not deleted." hidden></select><label title="Keeps a list of sessions that have ended, for example after a restart, so you can bring them back. Turning this off clears the list."><input id="prevRemember" type="checkbox">Remember sessions</label></div><div id="prevErr" role="alert"></div><div id="prevList"></div><div id="prevPager" hidden></div></section>
 <dialog id="askDlg" aria-labelledby="askText"><form method="dialog" id="askForm"><p id="askText"></p><div class="askbtns"><button value="no" id="askNo">Cancel</button><button value="yes" id="askYes" class="primary">OK</button></div></form></dialog><dialog id="hist" aria-labelledby="histName"><div class="dhead"><button id="histClose" aria-label="Back to sessions">←<span class="wide"> Sessions</span></button><span id="histProv" class="prov"></span><h2 id="histName"></h2><span id="histModel" title="The model this session is using"></span><span id="histCtx"></span><button id="histMore" type="button" aria-expanded="false" aria-label="More actions" title="More actions">⋯</button><button id="histUpdateApp" class="primary update" hidden><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M8 1.5v8.5M4.5 6.5 8 10l3.5-3.5M2.5 12.5v2h11v-2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg><span></span></button><button id="histRestartApp" class="primary" title="Loads the new version of this app. Your sessions keep running." hidden>Restart to update</button><form id="renameForm" hidden><input id="renameText" aria-label="Session name" maxlength="80" autocomplete="off" placeholder="Leave empty for its original name"><button type="submit" class="primary">Save</button><button type="button" id="renameCancel">Cancel</button></form><button id="histRename">Rename</button><span id="histUsage" class="usage"></span><button id="histRefresh" title="Save progress to the project's notes, clear the chat, then read the notes and carry on">Fresh start</button><button id="histFiles" aria-expanded="false">Files changed</button><button id="histAgents" hidden>Subagents</button><button id="histTerm">Open in terminal</button><button id="histAdopt" hidden title="Ends the copy in its own terminal and carries on with the same session here">Move into app</button><button id="histEnd">End session</button><button id="histAllow" hidden title="Same as typing /allow-all: stop asking for permission in this session">Allow all</button><button id="histAuto" hidden title="Same as typing /autopilot: let it keep going without you">Autopilot</button></div><div id="previewHandle" class="resizer" role="separator" aria-orientation="vertical" aria-label="Resize the preview. Double-click to reset." tabindex="0" title="Drag to resize. Double-click to reset." hidden></div><div id="histPage"><div id="histDevices" aria-label="Live preview" hidden><section id="printCtl" aria-label="Printer controls" hidden></section></div><div id="histChat"><div id="histHint"></div><div id="histBody"></div>
 <div id="histFoot"><div id="failBox" role="alert" hidden><span id="failText"></span><button id="failNow" type="button">Retry now</button><button id="failReset" type="button" class="primary"></button><button id="failCancel" type="button">Cancel retry</button><button id="failDismiss" type="button">Dismiss</button></div><pre id="screen" hidden></pre><div id="keys"></div><div id="replyErr" role="alert"></div><div id="replySlow" role="status"></div><div id="replyNote"></div><div id="replyDraft" hidden><span id="replyDraftText"></span> <button id="replyDraftClear" type="button">Empty its input box</button></div><div id="queue" hidden></div>
-<div id="replyImages" aria-label="Pictures to send" hidden></div><form id="replyForm"><div id="cmdList" role="listbox" aria-label="Commands" hidden></div><button id="replyCamera" type="button" title="Take a photo" aria-label="Take a photo" hidden><svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="M2 4.5h3l1.2-2h3.6l1.2 2h3v9H2z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><circle cx="8" cy="8.7" r="2.5" fill="none" stroke="currentColor" stroke-width="1.5"/></svg></button><input id="replyCameraFile" type="file" accept="image/jpeg" capture="environment" hidden><button id="replyAttach" type="button" title="Add pictures. You can also paste or drop them into the reply box." aria-label="Add pictures"><svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><rect x="2" y="3" width="12" height="10" rx="1" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M3 12l3.5-4 2.5 3 1.5-1.5L13 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><circle cx="10.5" cy="6" r="1" fill="currentColor"/></svg></button><input id="replyFile" type="file" accept="image/*" multiple hidden><textarea id="replyText" aria-label="Reply" aria-controls="cmdList" aria-autocomplete="list" placeholder="Reply…"></textarea><button id="replySend" type="submit" class="primary">Send</button></form></div></div><div id="sideHandle" class="resizer" role="separator" aria-orientation="vertical" aria-label="Resize the side panel. Double-click to reset." tabindex="0" title="Drag to resize. Double-click to reset." hidden></div><aside id="histSide" hidden><div id="sideTabs" role="tablist" aria-label="What to show" hidden><button id="tabChat" type="button" role="tab" hidden>Chat</button><button id="tabPreview" type="button" role="tab">Preview</button><button id="tabRequests" type="button" role="tab" hidden>Requests</button><button id="tabBtw" type="button" role="tab" title="Slash commands: what they showed, side questions (/btw), and any panel open now" hidden>Commands</button><button id="tabFiles" type="button" role="tab">Files changed</button><button id="tabContext" type="button" role="tab" title="What fills this session's context window">Context</button><button id="tabAgents" type="button" role="tab" hidden>Subagents</button></div><div id="histChanges" aria-label="Files changed"></div><div id="reqBox" aria-label="Requests" hidden></div><div id="btwBox" aria-label="Commands" hidden><section id="panelLive" aria-label="Panel open on its screen" hidden><h3 id="panelTitle"></h3><div class="reqnote">A command has this panel open on the session’s screen. Use the buttons as you would the keys. Messages wait in the queue until it closes.</div><pre id="panelText"></pre><div id="panelOpts" class="panelbtns"></div><div id="panelKeys" class="panelbtns"></div><form id="panelType"><input id="panelTypeText" aria-label="Type into the panel" placeholder="Type into it, such as to search or filter" maxlength="200" autocomplete="off"><button type="submit">Type</button></form><div id="panelErr" class="err"></div></section><div id="cmdHist"></div></div><div id="ctxBox" aria-label="Context" hidden></div><div id="startedBox" aria-label="Sessions it started" hidden></div><div id="agentList" aria-label="Subagents" hidden></div></aside></div></dialog>
+<div id="replyImages" aria-label="Files to send" hidden></div><form id="replyForm"><div id="cmdList" role="listbox" aria-label="Commands" hidden></div><button id="replyCamera" type="button" title="Take a photo" aria-label="Take a photo" hidden><svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="M2 4.5h3l1.2-2h3.6l1.2 2h3v9H2z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><circle cx="8" cy="8.7" r="2.5" fill="none" stroke="currentColor" stroke-width="1.5"/></svg></button><input id="replyCameraFile" type="file" accept="image/jpeg" capture="environment" hidden><button id="replyAttach" type="button" title="Add pictures or documents. You can also drop them onto the session, or paste pictures into the reply box." aria-label="Add files"><svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><rect x="2" y="3" width="12" height="10" rx="1" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M3 12l3.5-4 2.5 3 1.5-1.5L13 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><circle cx="10.5" cy="6" r="1" fill="currentColor"/></svg></button><input id="replyFile" type="file" multiple hidden><textarea id="replyText" aria-label="Reply" aria-controls="cmdList" aria-autocomplete="list" placeholder="Reply…"></textarea><button id="replySend" type="submit" class="primary">Send</button></form></div></div><div id="sideHandle" class="resizer" role="separator" aria-orientation="vertical" aria-label="Resize the side panel. Double-click to reset." tabindex="0" title="Drag to resize. Double-click to reset." hidden></div><aside id="histSide" hidden><div id="sideTabs" role="tablist" aria-label="What to show" hidden><button id="tabChat" type="button" role="tab" hidden>Chat</button><button id="tabPreview" type="button" role="tab">Preview</button><button id="tabRequests" type="button" role="tab" hidden>Requests</button><button id="tabBtw" type="button" role="tab" title="Slash commands: what they showed, side questions (/btw), and any panel open now" hidden>Commands</button><button id="tabFiles" type="button" role="tab">Files changed</button><button id="tabContext" type="button" role="tab" title="What fills this session's context window">Context</button><button id="tabAgents" type="button" role="tab" hidden>Subagents</button></div><div id="histChanges" aria-label="Files changed"></div><div id="reqBox" aria-label="Requests" hidden></div><div id="btwBox" aria-label="Commands" hidden><section id="panelLive" aria-label="Panel open on its screen" hidden><h3 id="panelTitle"></h3><div class="reqnote">A command has this panel open on the session’s screen. Use the buttons as you would the keys. Messages wait in the queue until it closes.</div><pre id="panelText"></pre><div id="panelOpts" class="panelbtns"></div><div id="panelKeys" class="panelbtns"></div><form id="panelType"><input id="panelTypeText" aria-label="Type into the panel" placeholder="Type into it, such as to search or filter" maxlength="200" autocomplete="off"><button type="submit">Type</button></form><div id="panelErr" class="err"></div></section><div id="cmdHist"></div></div><div id="ctxBox" aria-label="Context" hidden></div><div id="startedBox" aria-label="Sessions it started" hidden></div><div id="agentList" aria-label="Subagents" hidden></div></aside></div></dialog>
 <dialog id="devDlg" aria-labelledby="devTitle"><div class="dhead"><h2 id="devTitle">Devices</h2><button id="devClose" style="margin-left:auto">Close</button></div><div id="devEmpty">No emulators or devices found. Emulators appear here once they start, and -no-window keeps them from opening their own window.</div><div id="devGrid"></div>
 <section id="printerBox" aria-labelledby="printerTitle"><h3 id="printerTitle">3D printer cameras</h3><p class="note">For Anycubic printers with LAN mode turned on. A printer's camera shows beside sessions doing 3D printing work, and is only on while you're watching it.</p>
 <ul id="printerList"></ul><form id="printerForm"><input id="printerHost" aria-label="Printer IP address" placeholder="Printer IP address, such as 192.168.0.50" inputmode="decimal" autocomplete="off"><button type="submit">Add printer</button><button type="button" id="printerFind">Find on my network</button></form><div id="printerFound"></div><p id="printerErr" role="alert"></p>
@@ -9695,7 +9794,7 @@ function feed(img,serial,interval,paused,onStatus){
  tick();
  return ()=>{live=false;clearTimeout(timer);img.onload=img.onerror=null;img.removeAttribute('src')};
 }
-const STATES={'printer offline':'printer not answering; is it on, with LAN mode turned on?','camera offline':'camera not answering; is it on?',checking:'looking for the printer','no ffmpeg':'ffmpeg is needed to show this camera; install it, then restart the app',device:'running',offline:'offline, may still be booting',starting:'starting',unauthorized:'not authorized for adb','no adb':'adb not found; set ANDROID_HOME to see its screen'};
+const STATES={'printer offline':'printer not answering; is it on, with LAN mode turned on?','camera offline':'camera not answering; is it on?',checking:'looking for the printer','no ffmpeg':'ffmpeg is needed to show this camera',device:'running',offline:'offline, may still be booting',starting:'starting',unauthorized:'not authorized for adb','no adb':'adb not found; set ANDROID_HOME to see its screen'};
 function linkText(d){
  if(!d.sessions.length)return'no session linked';
  return d.sessions.map(l=>(l.how==='started'?'started by ':'used by ')+l.name).join(', ');
@@ -9707,8 +9806,13 @@ function makeTile(parent,delay,paused){
  t.img.alt='';
  const text=el('span','devtext',b);t.name=el('b','',text);t.line=el('small','',text);t.note=el('small','',text);
  t.print=el('span','devprint',b);t.print.hidden=true;
+ t.get=el('span','devget',b);t.get.hidden=true;  // The tile is the button, so this only looks like one.
  t.paused=paused;t.delay=delay;
- b.addEventListener('click',()=>openViewer(t.device.serial));
+ b.addEventListener('click',async()=>{
+  if(t.get.hidden){openViewer(t.device.serial);return}
+  if(t.device.ffmpeg.running)return;
+  const d=await post('ffmpeg-install',{});if(d.error)t.note.textContent=d.error;
+ });
  return t;
 }
 function updateTile(t,d){
@@ -9730,6 +9834,14 @@ function updateTile(t,d){
    t.root.classList.toggle('nopic',!ok);
    t.note.textContent=ok?'view only':(t.device.kind==='printer'||t.device.kind==='camera')?(t.device.problem||'starting the camera\u2026 this takes a few seconds'):'no picture yet; it may still be booting';
   });
+ }
+ const f=d.state==='no ffmpeg'?d.ffmpeg:null;
+ t.get.hidden=!f||!f.download||onPhoneLink;
+ if(f){
+  const mb=Math.round(f.download/1e6)+' MB';
+  t.note.textContent=f.problem||STATES[d.state]+(!f.windows?'; install it with your package manager, such as sudo apt install ffmpeg':
+   !f.download?'; install it, then restart the app':onPhoneLink?'; download it in Bullpen on your computer':'');
+  t.get.textContent=f.running?'Downloading: '+Math.floor(100*f.done/(f.total||1))+'% of '+mb:'Download ffmpeg ('+mb+')';
  }
 }
 function syncTiles(box,list,delay,paused){
@@ -10296,7 +10408,10 @@ function renderQueue(s){
   if(item.label)el('b','',text,item.label);else text.append(item.text);
   if(item.images&&item.images.length){
    const strip=el('div','qimgs',text);
-   for(const name of item.images){const i=el('img','',strip);i.src=uploadUrl(name);i.alt='Picture'}
+   for(const name of item.images){
+    if(!isPictureName(name)){el('span','filechip',strip,name.slice(33));continue}
+    const i=el('img','',strip);i.src=uploadUrl(name);i.alt='Picture';
+   }
   }
   if(item.error)el('small','',text,'Not sent: '+item.error);
   const button=(label,onDone)=>{
@@ -10305,7 +10420,7 @@ function renderQueue(s){
   };
   if(!item.refresh&&!item.retry)button('Edit',()=>{
    const t=$('replyText');t.value=t.value.trim()?t.value+'\n'+item.text:item.text;t.focus();
-   for(const name of item.images||[])if(pendingImages.length<5)pendingImages.push({name,url:uploadUrl(name)});
+   for(const name of item.images||[])if(pendingImages.length<5)pendingImages.push(isPictureName(name)?{name,url:uploadUrl(name)}:{name,label:name.slice(33)});
    pastedTexts.push(...(item.pasted||[]));
    renderPending();
   });
@@ -11144,9 +11259,9 @@ for(const [id,text] of [['histAllow','/allow-all'],['histAuto','/autopilot']])$(
 $('replyForm').addEventListener('submit',async e=>{
  e.preventDefault();
  const text=$('replyText').value,images=pendingImages.map(p=>p.name),pasted=pastedTexts.filter(p=>text.includes(p));
- if(imagesLoading){$('replyErr').textContent='Still adding a picture. Send again in a moment.';return}
+ if(imagesLoading){$('replyErr').textContent='Still adding a file. Send again in a moment.';return}
  if(answerFor){
-  if(images.length){$('replyErr').textContent='Pictures can\u2019t go with an answer. Answer first, then send them.';return}
+  if(images.length){$('replyErr').textContent='Files can\u2019t go with an answer. Answer first, then send them.';return}
   if(text.trim()&&await act('key',{id:histSession,action:'type',text,...answerFor})){$('replyText').value='';pastedTexts=[]}
   return;
  }
@@ -11189,7 +11304,7 @@ function showEcho(){
  const r=el('div','msg you pending',body);r.id='sentEcho';
  el('b','',r,'You');
  if(sentEcho.text)r.append(sentEcho.text);
- if(sentEcho.images)el('div','',r,sentEcho.images+' picture'+(sentEcho.images>1?'s':''));
+ if(sentEcho.images)el('div','',r,sentEcho.images+' attached file'+(sentEcho.images>1?'s':''));
  const shell=/^\s*!/.test(sentEcho.text||'');  // A "!" command runs in the terminal; its progress shows below.
  if(shell)r.classList.add('shell');
  el('small','',r,sentEcho.posting?'Sending\u2026':shell?'Running in the terminal\u2026 its output shows below, and here once it has finished.':Date.now()-sentEcho.at>15000?'Sent. '+whoCode()+' hasn\u2019t recorded it yet.':'Sent. Waiting for '+whoCode()+'\u2026');
@@ -11208,12 +11323,15 @@ var pendingImages=[],imagesLoading=0;
 // Long texts pasted into the reply box. Only these reach Claude as a paste; the rest is typed.
 var pastedTexts=[];
 const uploadUrl=name=>'/api/upload?name='+encodeURIComponent(name);
+const isPictureName=name=>/^[0-9a-f]{32}\.(jpg|png|gif|webp)$/.test(name);
 function renderPending(){
  const box=$('replyImages');
  box.hidden=!pendingImages.length;
  box.replaceChildren(...pendingImages.map((p,i)=>{
-  const d=el('div','pimg'),img=el('img','',d);img.src=p.url;img.alt='Picture '+(i+1)+' to send';
-  const b=el('button','',d,'×');b.type='button';b.title='Remove';b.setAttribute('aria-label','Remove picture '+(i+1));
+  const d=el('div',p.url?'pimg':'pimg pfile');
+  if(p.url){const img=el('img','',d);img.src=p.url;img.alt='Picture '+(i+1)+' to send'}
+  else{el('span','filechip',d,p.label);d.title=p.label}
+  const b=el('button','',d,'×');b.type='button';b.title='Remove';b.setAttribute('aria-label','Remove attachment '+(i+1));
   b.addEventListener('click',()=>{pendingImages.splice(i,1);renderPending()});
   return d;
  }));
@@ -11239,23 +11357,32 @@ function fileData(file){
  return new Promise((done,fail)=>{
   const r=new FileReader();
   r.onload=()=>done(r.result.slice(r.result.indexOf(',')+1));
-  r.onerror=()=>fail(new Error('That picture couldn\u2019t be read.'));
+  r.onerror=()=>fail(new Error('That file couldn\u2019t be read.'));
   r.readAsDataURL(file);
  });
 }
-async function addImages(files){
+// SVG is a picture to the browser but text to the session, so it goes as a document.
+const isPictureFile=f=>(f.type.startsWith('image/')&&f.type!=='image/svg+xml')||/\.(heic|heif|avif)$/i.test(f.name);
+async function addFiles(files){
  $('replyErr').textContent='';
- for(const file of [...files].filter(f=>f.type.startsWith('image/')||/\.(heic|heif|avif)$/i.test(f.name))){
-  if(pendingImages.length+imagesLoading>=5){$('replyErr').textContent='Up to 5 pictures can go in one message.';break}
+ for(const file of [...files]){
+  if(pendingImages.length+imagesLoading>=5){$('replyErr').textContent='Up to 5 files can go in one message.';break}
   imagesLoading++;
   try{
+   if(!isPictureFile(file)){
+    if(file.size>10*1024*1024)throw new Error(file.name+' is too large. The limit is 10 MB.');
+    const d=await post('upload',{name:file.name,data:await fileData(file)});
+    if(d.error)throw new Error(file.name+': '+d.error);
+    pendingImages.push({name:d.message.name,label:file.name});renderPending();
+    continue;
+   }
    const url=await shrinkImage(file);
    // A photo this browser can't open, often HEIC from a phone, goes as it is for the computer to convert.
    if(!url&&file.size>10*1024*1024)throw new Error('That picture is too large to send as it is.');
    const d=await post('upload',{data:url?url.slice(url.indexOf(',')+1):await fileData(file)});
    if(d.error)throw new Error(d.error);
    pendingImages.push({name:d.message.name,url:url||uploadUrl(d.message.name)});renderPending();
-  }catch(e){$('replyErr').textContent=e.message||'Could not add that picture.'}
+  }catch(e){$('replyErr').textContent=e.message||'Could not add that file.'}
   finally{imagesLoading--}
  }
 }
@@ -11395,21 +11522,23 @@ $('phoneClose').addEventListener('click',()=>$('phoneDlg').close());
 $('phoneOn').addEventListener('change',()=>phoneAction($('phoneOn').checked?'on':'off'));
 $('phoneRenew').addEventListener('click',async()=>{if(await ask('Make a new link? Phones using the current one will need to scan the new code.',{yes:'Make a new link'}))phoneAction('renew')});
 $('replyAttach').addEventListener('click',()=>$('replyFile').click());
-$('replyFile').addEventListener('change',()=>{addImages($('replyFile').files);$('replyFile').value=''});
+$('replyFile').addEventListener('change',()=>{addFiles($('replyFile').files);$('replyFile').value=''});
 // On a phone or tablet, a button that opens the camera straight away. Its photos come back as JPEG.
 $('replyCamera').hidden=!matchMedia('(pointer:coarse)').matches;
 $('replyCamera').addEventListener('click',()=>$('replyCameraFile').click());
-$('replyCameraFile').addEventListener('change',()=>{addImages($('replyCameraFile').files);$('replyCameraFile').value=''});
+$('replyCameraFile').addEventListener('change',()=>{addFiles($('replyCameraFile').files);$('replyCameraFile').value=''});
 $('replyText').addEventListener('paste',e=>{
  const files=[...(e.clipboardData&&e.clipboardData.files||[])].filter(f=>f.type.startsWith('image/'));
- if(files.length){e.preventDefault();addImages(files);return}
+ if(files.length){e.preventDefault();addFiles(files);return}
  const text=(e.clipboardData&&e.clipboardData.getData('text/plain')||'').replace(/\r\n?/g,'\n').trim();
  if(text.split('\n').length>=4||text.length>800)pastedTexts.push(text);
 });
-for(const id of ['replyForm','replyImages']){
- $(id).addEventListener('dragover',e=>{if([...e.dataTransfer.types].includes('Files'))e.preventDefault()});
- $(id).addEventListener('drop',e=>{if(e.dataTransfer.files.length){e.preventDefault();addImages(e.dataTransfer.files)}});
-}
+// A file can be dropped anywhere on an open session that can be sent files. Dropped anywhere else it does nothing,
+// rather than the browser opening it in place of the app.
+const takesFiles=()=>$('hist').open&&!$('replyForm').hidden&&!$('replyAttach').hidden;
+const hasFiles=e=>[...(e.dataTransfer&&e.dataTransfer.types||[])].includes('Files');
+document.addEventListener('dragover',e=>{if(!hasFiles(e))return;e.preventDefault();e.dataTransfer.dropEffect=takesFiles()?'copy':'none'});
+document.addEventListener('drop',e=>{if(!hasFiles(e))return;e.preventDefault();if(takesFiles())addFiles(e.dataTransfer.files)});
 // Slash command suggestions, while the first word of the reply is a command being typed.
 let commandList=[],commandsFor=null,commandMatches=[],commandPick=0;
 async function loadCommands(){
@@ -11495,6 +11624,7 @@ const NEW_MODES={
 // The model and Chrome choices are Claude Code's, and each program has its own permission choices.
 function setProgram(){
  const p=$('newProg').value,was=$('newMode').value;
+ $('newStart').disabled=false;  // loadLocal() holds it while llama.cpp is missing.
  $('newMode').replaceChildren(...NEW_MODES[p].map(([value,text])=>{const o=document.createElement('option');o.value=value;o.textContent=text;return o}));
  if(NEW_MODES[p].some(m=>m[0]===was))$('newMode').value=was;
  $('newModelRow').hidden=p!=='claude';
@@ -11518,9 +11648,10 @@ async function loadLocal(){
  if(d.models.some(m=>m.path===chosen))list.value=chosen;
  const i=d.install;
  $('newEngine').hidden=d.installed;
+ $('newStart').disabled=$('newProg').value==='local'&&!d.installed;
  $('newEngineGet').hidden=i.running||!d.download;
  $('newEngineText').textContent=i.running?'Downloading llama.cpp: '+Math.floor(100*i.done/(i.total||1))+'% of '+gigabytes(i.total):
-  i.problem||(d.download?'llama.cpp runs the model, and isn\u2019t installed yet. Bullpen can download it from its GitHub releases ('+gigabytes(d.download)+') and check it.':'There\u2019s no download of llama.cpp for this computer.');
+  i.problem||(d.download?'llama.cpp runs the model, and isn\u2019t installed yet. Click Download llama.cpp: Bullpen fetches it from its GitHub releases ('+gigabytes(d.download)+') and checks it. Start session works once it\u2019s installed.':'There\u2019s no download of llama.cpp for this computer.');
  if(!d.installed&&$('newDlg').open&&$('newProg').value==='local')localTimer=setTimeout(loadLocal,i.running?1000:5000);
 }
 $('newEngineGet').addEventListener('click',async()=>{$('newErr').textContent='';const d=await post('local-install',{});if(d.error)$('newErr').textContent=d.error;loadLocal()});
@@ -12062,7 +12193,7 @@ def run_web(monitor, port, open_browser, app_browser_command=None, browser_pid=N
             elif parts.path == "/api/upload":
                 name = query.get("name", [""])[0]
                 path = upload_path(name)
-                if not path:
+                if not path or not PICTURE_NAME.match(name):  # Only pictures are ever shown back.
                     self.respond(404, "text/plain", b"not found")
                 else:
                     with open(path, "rb") as handle:
@@ -12127,7 +12258,7 @@ def run_web(monitor, port, open_browser, app_browser_command=None, browser_pid=N
                 self.send_json(200, {"code": code})
                 return
             action = POST_ROUTES.get(self.path)
-            if self.on_phone and action in (set_phone, install_engine):
+            if self.on_phone and action in (set_phone, install_engine, install_ffmpeg):
                 self.respond(403, "text/plain", b"forbidden")  # Only this computer turns phone access on or installs programs.
                 return
             if not action:
