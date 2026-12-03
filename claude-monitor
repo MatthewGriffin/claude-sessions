@@ -9767,7 +9767,7 @@ details.detail pre{margin:4px 0 0;white-space:pre-wrap;overflow-wrap:anywhere;fo
 #screen{margin:0;white-space:pre-wrap;overflow-wrap:anywhere;background:#14161f;border:1px solid var(--warn);border-radius:4px;padding:8px;max-height:40vh;overflow:auto;font-size:12px}
 #keys{display:flex;flex-wrap:wrap;gap:8px}
 button.deny{color:var(--bad)}
-#replyForm{display:flex;gap:8px;align-items:flex-end;position:relative}
+#replyForm{display:flex;gap:8px;align-items:stretch;position:relative}
 #cmdList{position:absolute;left:0;right:0;bottom:100%;margin-bottom:6px;z-index:2;max-height:min(50vh,340px);overflow:auto;background:var(--card);border:1px solid var(--line);border-radius:6px;padding:4px;display:grid;box-shadow:0 6px 20px #0008}
 .cmd{display:grid;grid-template-columns:auto auto minmax(0,1fr);gap:2px 10px;align-items:baseline;text-align:left;border:0;border-radius:4px;background:none;padding:6px 8px;color:var(--text);min-width:0}
 .cmd[aria-selected="true"]{background:#2b2e40}
@@ -9781,7 +9781,8 @@ button.deny{color:var(--bad)}
 .queued span{flex:1;min-width:0;white-space:pre-wrap;overflow-wrap:anywhere;font-size:13px}
 .queued small{display:block;color:var(--bad)}
 .queued button{flex:none;font-size:12px;padding:0 7px}
-#replyForm textarea{min-height:60px;height:60px;flex:1}
+#replyForm textarea{min-height:60px;height:60px;flex:1;min-width:0}
+#replySend{flex:none}
 #replyNote{color:var(--dim);font-size:12px;overflow-wrap:anywhere}#replyNote:empty{display:none}
 #replyErr{color:var(--bad);overflow-wrap:anywhere}#replyErr:empty{display:none}
 #replySlow{color:var(--dim);font-size:12px;overflow-wrap:anywhere}#replySlow:empty{display:none}
@@ -11025,8 +11026,11 @@ function updateFoot(s){
  answerFor=own?{prompt:a.at,key:own.key,label:own.label}:null;
  const sendsNow=s.status==='idle'&&!(s.queue&&s.queue.length)&&!s.panel;
  $('replySend').textContent=answerFor?'Answer':sendsNow?'Send':'Queue';
- $('replyText').placeholder=s.panel&&!waiting&&!answerFor?'A command’s panel is open on its screen (see Commands). Messages wait until it closes.':answerFor?'Type your own answer, or pick one above (Enter to answer, Shift+Enter for a new line)':
-  (sendsNow?'Reply…':waiting?'Queue a message for after you answer the prompt…':'Queue a message for when it finishes…')+' (Enter to '+(sendsNow?'send':'queue')+', Shift+Enter for a new line)';
+ // Kept short, as a narrow box cuts a long one off. The rest is in the tooltip.
+ const held=s.panel&&!waiting&&!answerFor;
+ $('replyText').placeholder=held?'Held until the panel closes…':answerFor?'Type your own answer…':sendsNow?'Reply…':waiting?'Queue until you answer…':'Queue a message…';
+ $('replyText').title=(held?'A command’s panel is open on its screen (see Commands). Messages wait until it closes. ':'')+
+  'Enter to '+(answerFor?'answer':sendsNow?'send':'queue')+', Shift+Enter for a new line';
  syncDraft(s);
  $('replyNote').textContent=s.hosted?'':s.job?'Started outside this app. To reply, use Open in terminal.':s.inBackground?'This session is running in the background of another one in the same terminal. Switch to it there to reply.':s.provider==='copilot'?'A GitHub Copilot session started in its own terminal, so it is read-only here. Reply there, or use Move into app.':'Started in its own terminal. Reply there.';
  const want=!s.hosted?'':waiting&&options.length?'menu:'+a.at+':'+JSON.stringify(options):permission?'perm:'+a.at:waiting?'wait':s.status==='busy'?'busy':'';
