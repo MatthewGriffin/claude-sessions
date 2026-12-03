@@ -674,6 +674,11 @@ class Files:
         if name.startswith(("\\\\", "//")):
             raise Refused("Network paths can't be used.")  # Before it's looked up: that could reach the network.
         full = os.path.realpath(os.path.join(self.root, os.path.expanduser(name) if name.startswith("~") else name))
+        if not WINDOWS and not os.path.isabs(name) and not name.startswith("~") and "/" in name and not os.path.exists(full):
+            # Small models drop the leading "/" from a full path. Taken as meant only when that names something
+            # real and the folder here doesn't have its first part. Everything below still applies to it.
+            if not os.path.exists(os.path.join(self.root, name.split("/")[0])) and os.path.exists("/" + name):
+                full = os.path.realpath("/" + name)
         if self.private(full):
             raise Refused(f"{name} is private to Bullpen or Claude, and can't be used.")
         if os.path.exists(full) and not (os.path.isfile(full) or os.path.isdir(full)):
@@ -768,9 +773,29 @@ class Files:
             found.append(f"(not searched, as they are over 1 MB: {', '.join(big[:5])}{' and more' if len(big) > 5 else ''})")
         return "\n".join(found)
 
+    def same_name(self, path):
+        """Files in the project with the name of one that wasn't found where it was looked for, nearest the top first."""
+        wanted = os.path.normcase(os.path.basename(str(path).strip().strip('"')))
+        found, started, folders = [], time.monotonic(), [self.root]
+        # A level at a time: a deep folder met first mustn't use up the time before one near the top is seen.
+        for folder in folders:  # Grows as it goes.
+            if len(found) >= 5 or len(folders) > MAX_SEARCH_FILES * 4 or time.monotonic() - started > SEARCH_SECONDS:
+                break
+            with contextlib.suppress(OSError), os.scandir(folder) as entries:
+                for entry in sorted(entries, key=lambda e: e.name.lower()):
+                    if entry.is_dir(follow_symlinks=False):
+                        if entry.name not in SKIPPED_FOLDERS and not entry.name.startswith(".") and not self.private(os.path.realpath(entry.path)):
+                            folders.append(entry.path)
+                    elif os.path.normcase(entry.name) == wanted and entry.is_file(follow_symlinks=False):
+                        found.append(self.shown(entry.path))
+        return found[:5]
+
     def read_file(self, path, start_line=1):
         full = self.resolve(path)
         if not os.path.isfile(full):
+            elsewhere = self.same_name(path)
+            if elsewhere:
+                raise Refused(f"No such file: {path}. There are files of that name here, so read one of these: {', '.join(elsewhere)}")
             raise Refused(f"No such file: {path}. Use list_files or search to find it.")
         content = self.text_of(full)
         if content is None:
@@ -1253,7 +1278,9 @@ def delete(session_id):
 
 # ---------------------------------------------------------------- the agent
 
-SYSTEM_PROMPT = """You are a coding assistant working in the project folder "{project}".
+SYSTEM_PROMPT = """You are a coding assistant working in the project folder "{project}". A path starting with "/" or \
+a drive letter is a full path: give it to the tools exactly as the user wrote it. list_files may not show everything, so \
+try a path the user named before saying it doesn't exist.
 
 {abilities} You can also open web pages with fetch_url, and use files outside the project folder by giving their \
 full path; the user is asked before either, so just try. This limits only what your tools do: in your replies you can explain, summarise and write whatever you are \
@@ -1294,6 +1321,24 @@ def transcript_text(messages, room):
         lines.append(f"{message['role']}: {str(message.get('content') or '')[:1500]}{calls}")
     text = "\n\n".join(lines)
     return text if len(text) <= room else text[:room // 4] + "\n\n(...)\n\n" + text[-(room - room // 4):]
+
+
+FULL_PATH = re.compile(r"""(?<![\w./~:-])~?/[^\s"'`<>|*?]+""")
+
+
+def named_paths(text):
+    """A note on the full paths in a message that are really there. Small models can decide a file doesn't exist
+    without ever trying the path they were given. It grants nothing: the tools still ask as they would."""
+    found = []
+    for match in FULL_PATH.findall(str(text or ""))[:20]:
+        path = os.path.expanduser(match.rstrip(".,;:!)]}"))
+        kind = "file" if os.path.isfile(path) else "folder" if os.path.isdir(path) and path != "/" else ""
+        if kind and (kind, path) not in found:
+            found.append((kind, path))
+    if not found:
+        return ""
+    listed = "".join(f"\n- {kind}: {path}" for kind, path in found[:5])
+    return f"\n\n(Note from Bullpen: these paths in the latest message exist. Give the tools these exact paths, starting with \"/\".{listed})"
 
 
 def conversation(events):
@@ -1676,7 +1721,7 @@ class Agent:
         compacted = False
         abilities = READ_ABILITIES if self.mode == "read" else ACT_ABILITIES.format(
             shell="the Windows command prompt (cmd)" if WINDOWS else "a Linux shell (sh)")
-        system = {"role": "system", "content": SYSTEM_PROMPT.format(project=os.path.basename(files.root) or files.root, abilities=abilities)}
+        system = {"role": "system", "content": SYSTEM_PROMPT.format(project=files.root, abilities=abilities) + named_paths(message)}
         asked = {}
         self.wanting_since = time.time()
         self.partial = []

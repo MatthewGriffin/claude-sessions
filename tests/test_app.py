@@ -5789,3 +5789,36 @@ class OpenChangedFileTests(unittest.TestCase):
         with mock.patch.object(app.subprocess, "Popen") as started:
             self.assertFalse(app.open_on_computer(self.file("x.exe", b"MZ\0\0"))[0])
         started.assert_not_called()
+
+
+@unittest.skipIf(WINDOWS, "about paths that start with a slash")
+class DroppedSlashTests(unittest.TestCase):
+    """A small model often drops the leading "/" of a full path it was given."""
+
+    def setUp(self):
+        self.root = os.path.realpath(tempfile.mkdtemp(prefix="claude-sessions-slash-"))
+        self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
+        os.makedirs(os.path.join(self.root, "code"))
+        with open(os.path.join(self.root, "code", "a.py"), "w") as handle:
+            handle.write("x")
+        self.files = app.bullpen_local.Files(self.root)
+
+    def test_taken_as_the_full_path(self):
+        full = os.path.join(self.root, "code", "a.py")
+        self.assertEqual(self.files.resolve(full.lstrip("/")), full)
+        self.assertEqual(self.files.resolve("code/a.py"), full)
+
+    def test_still_not_allowed_outside_the_project(self):
+        with self.assertRaises(app.bullpen_local.Refused):
+            self.files.resolve("etc/hosts")
+
+    def test_a_named_path_that_exists_is_pointed_out(self):
+        full = os.path.join(self.root, "code", "a.py")
+        sent = app.bullpen_local.named_paths(f"In {full}, find x. Not /no/such/file.")
+        self.assertIn(f"- file: {full}", sent)
+        self.assertNotIn("- file: /no/such", sent)
+        self.assertEqual(app.bullpen_local.named_paths("see http://example.com/etc and and/or"), "")
+
+    def test_a_file_named_without_its_folder_is_found(self):
+        with self.assertRaisesRegex(app.bullpen_local.Refused, "read one of these: code/a.py"):
+            self.files.read_file("a.py")
