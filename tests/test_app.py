@@ -52,6 +52,7 @@ def load(path, name):
 
 CONFIG = tempfile.mkdtemp(prefix="claude-sessions-test-")
 os.environ["CLAUDE_CONFIG_DIR"] = CONFIG
+os.environ["CLAUDE_SESSIONS_NO_TRAY"] = "1"  # No icons on the real desktop from tests.
 os.environ["CLAUDE_SESSIONS_NO_MENU"] = "1"  # Setup runs in tests must leave the real applications menu alone.
 os.environ["COPILOT_HOME"] = tempfile.mkdtemp(prefix="copilot-sessions-test-")  # So no test sees the real Copilot sessions.
 os.environ["CLAUDE_SESSIONS_TMUX_SOCKET"] = "claude-sessions-test-" + secrets.token_hex(4)
@@ -5372,8 +5373,7 @@ class AppWindowTests(unittest.TestCase):
 
 class TrayWithoutWindowsTests(unittest.TestCase):
     @unittest.skipIf(WINDOWS, "this is for the other systems")
-    def test_there_is_no_icon_elsewhere_and_nothing_breaks(self):
-        self.assertIsNone(app.Tray)
+    def test_there_are_no_windows_to_handle_elsewhere_and_nothing_breaks(self):
         self.assertFalse(app.focus_app_window())
         self.assertIsNone(app.close_app_windows())
 
@@ -5959,3 +5959,16 @@ class SearchFirstTests(unittest.TestCase):
         self.assertNotIn("old.py", note)
         self.assertNotIn("b.py", note)
         self.assertEqual(app.bullpen_local.read_so_far([{"type": "user", "text": "x"}]), "")
+
+
+@unittest.skipIf(WINDOWS, "the Windows icon has tests of its own")
+class LinuxTrayMenuTests(unittest.TestCase):
+    def test_the_menu_and_what_its_entries_do(self):
+        done = []
+        tray = app.Tray(lambda: "2 live", lambda: {"version": "9.9.9"}, lambda: done.append("open"),
+                        lambda: done.append("quit"), lambda: done.append("restart"))
+        self.assertEqual([label for _, label in tray.items()],
+                         [f"Open {app.TRAY_TITLE}", "Update to 9.9.9: open to install", "", "Restart", "Quit"])
+        for command in (tray.RESTART, tray.QUIT, tray.OPEN, 9):
+            tray.command(command)
+        self.assertTrue(wait_for(lambda: sorted(done) == ["open", "quit", "restart"], 5), done)

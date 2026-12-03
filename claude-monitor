@@ -12455,10 +12455,11 @@ if WINDOWS:
         The Win32 calls are made directly, so it needs nothing installed. Its tooltip says how many sessions
         are live and how many need you, and it is kept up to date while the window is closed."""
 
-        OPEN, UPDATE, QUIT = 1, 2, 3
+        OPEN, UPDATE, QUIT, RESTART = 1, 2, 3, 4
 
-        def __init__(self, status, offer, on_open, on_quit):
+        def __init__(self, status, offer, on_open, on_quit, on_restart=None):
             self.status, self.offer, self.on_open, self.on_quit = status, offer, on_open, on_quit
+            self.on_restart = on_restart
             self.hwnd, self.added, self.ready = None, False, threading.Event()
             self.thread = None
             self._proc_ref = _WNDPROC(self._proc)  # Kept, or the callback is collected and the next message crashes.
@@ -12571,6 +12572,8 @@ if WINDOWS:
                 threading.Thread(target=self.on_open, daemon=True).start()
             elif command == self.QUIT:
                 threading.Thread(target=self.on_quit, daemon=True).start()
+            elif command == self.RESTART and self.on_restart:
+                threading.Thread(target=self.on_restart, daemon=True).start()
 
         def _menu(self, hwnd):
             user32 = _user32()
@@ -12580,6 +12583,7 @@ if WINDOWS:
             if offered:
                 user32.AppendMenuW(menu, 0, self.UPDATE, f"Update to {offered['version']}: open to install")
             user32.AppendMenuW(menu, 0x800, 0, None)  # A separator.
+            user32.AppendMenuW(menu, 0, self.RESTART, "Restart")
             user32.AppendMenuW(menu, 0, self.QUIT, "Quit")
             user32.SetMenuDefaultItem(menu, 0, 1)
             point = wintypes.POINT()
@@ -12591,13 +12595,167 @@ if WINDOWS:
             if chosen:
                 self._act(chosen)
 else:
-    Tray = None
+    # The KDE and freedesktop tray protocols, spoken over D-Bus with PyGObject, which desktops that have a tray
+    # nearly always have installed. Without it, or without a tray, there's no icon and the window is the app.
+    TRAY_XML = """<node>
+ <interface name="org.kde.StatusNotifierItem">
+  <property name="Category" type="s" access="read"/><property name="Id" type="s" access="read"/>
+  <property name="Title" type="s" access="read"/><property name="Status" type="s" access="read"/>
+  <property name="IconName" type="s" access="read"/><property name="ToolTip" type="(sa(iiay)ss)" access="read"/>
+  <property name="ItemIsMenu" type="b" access="read"/><property name="Menu" type="o" access="read"/>
+  <method name="Activate"><arg type="i" direction="in"/><arg type="i" direction="in"/></method>
+  <method name="SecondaryActivate"><arg type="i" direction="in"/><arg type="i" direction="in"/></method>
+  <method name="ContextMenu"><arg type="i" direction="in"/><arg type="i" direction="in"/></method>
+  <method name="Scroll"><arg type="i" direction="in"/><arg type="s" direction="in"/></method>
+  <signal name="NewToolTip"/>
+ </interface>
+ <interface name="com.canonical.dbusmenu">
+  <property name="Version" type="u" access="read"/><property name="Status" type="s" access="read"/>
+  <method name="GetLayout"><arg type="i" direction="in"/><arg type="i" direction="in"/><arg type="as" direction="in"/>
+   <arg type="u" direction="out"/><arg type="(ia{sv}av)" direction="out"/></method>
+  <method name="GetGroupProperties"><arg type="ai" direction="in"/><arg type="as" direction="in"/><arg type="a(ia{sv})" direction="out"/></method>
+  <method name="GetProperty"><arg type="i" direction="in"/><arg type="s" direction="in"/><arg type="v" direction="out"/></method>
+  <method name="Event"><arg type="i" direction="in"/><arg type="s" direction="in"/><arg type="v" direction="in"/><arg type="u" direction="in"/></method>
+  <method name="AboutToShow"><arg type="i" direction="in"/><arg type="b" direction="out"/></method>
+  <signal name="LayoutUpdated"><arg type="u"/><arg type="i"/></signal>
+ </interface>
+</node>"""
+    TRAY_WATCHER = "org.kde.StatusNotifierWatcher"
+
+    class Tray:
+        """An icon in the desktop's tray: click it to open the window, right-click for Open, Restart and Quit."""
+
+        OPEN, UPDATE, QUIT, RESTART = 1, 2, 3, 4
+
+        def __init__(self, status, offer, on_open, on_quit, on_restart=None):
+            self.status, self.offer, self.on_open, self.on_quit = status, offer, on_open, on_quit
+            self.on_restart = on_restart
+            self.added, self.ready, self.loop, self.revision, self.shown = False, threading.Event(), None, 1, None
+
+        def start(self):
+            """Show the icon. True once the desktop's tray has it."""
+            threading.Thread(target=self._run, daemon=True).start()
+            self.ready.wait(10)
+            return self.added
+
+        def stop(self):
+            if self.loop:
+                self.loop.quit()
+
+        def tip(self):
+            return f"{TRAY_TITLE}\n{self.status()}"[:127]
+
+        def items(self):
+            """The menu as (id, label); an empty label is a separator."""
+            offered = self.offer()
+            found = [(self.OPEN, f"Open {TRAY_TITLE}")]
+            if offered:
+                found.append((self.UPDATE, f"Update to {offered['version']}: open to install"))
+            return [*found, (9, ""), (self.RESTART, "Restart"), (self.QUIT, "Quit")]
+
+        def command(self, command):
+            action = {self.OPEN: self.on_open, self.UPDATE: self.on_open, self.QUIT: self.on_quit,
+                      self.RESTART: self.on_restart}.get(command)
+            if action:  # Not on the tray's own thread: restarting and quitting end the process.
+                threading.Thread(target=action, daemon=True).start()
+
+        def _run(self):
+            registered, bus = [], None
+            try:
+                from gi.repository import Gio, GLib
+                context = GLib.MainContext.new()
+                context.push_thread_default()
+                self.loop = GLib.MainLoop.new(context, False)
+                bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+                node = Gio.DBusNodeInfo.new_for_xml(TRAY_XML)
+
+                def properties(item_id, label):
+                    if not label:
+                        return {"type": GLib.Variant("s", "separator")}
+                    return {"label": GLib.Variant("s", label.replace("_", "__"))}
+
+                def layout():
+                    children = [GLib.Variant("(ia{sv}av)", (i, properties(i, label), [])) for i, label in self.items()]
+                    return GLib.Variant("(u(ia{sv}av))", (self.revision, (0, {"children-display": GLib.Variant("s", "submenu")}, children)))
+
+                def called(_bus, _sender, _path, _interface, method, arguments, invocation):
+                    try:
+                        values = arguments.unpack()
+                        if method == "Activate":
+                            self.command(self.OPEN)
+                        if method == "GetLayout":
+                            return invocation.return_value(layout())
+                        if method == "GetGroupProperties":
+                            wanted = [(i, properties(i, label)) for i, label in self.items() if not values[0] or i in values[0]]
+                            return invocation.return_value(GLib.Variant("(a(ia{sv}))", (wanted,)))
+                        if method == "GetProperty":
+                            value = properties(values[0], dict(self.items()).get(values[0], "")).get(values[1]) or GLib.Variant("s", "")
+                            return invocation.return_value(GLib.Variant("(v)", (value,)))
+                        if method == "Event" and values[1] == "clicked":
+                            self.command(values[0])
+                        if method == "AboutToShow":
+                            return invocation.return_value(GLib.Variant("(b)", (False,)))
+                        invocation.return_value(None)
+                    except Exception as exc:  # A failure here mustn't take the loop, and the icon, down.
+                        invocation.return_dbus_error("org.freedesktop.DBus.Error.Failed", clean(exc))
+
+                def read(_bus, _sender, _path, interface, name):
+                    if interface == "com.canonical.dbusmenu":
+                        return GLib.Variant("u", 3) if name == "Version" else GLib.Variant("s", "normal")
+                    return {"Category": GLib.Variant("s", "ApplicationStatus"), "Id": GLib.Variant("s", APP_CLASS),
+                            "Title": GLib.Variant("s", TRAY_TITLE), "Status": GLib.Variant("s", "Active"),
+                            "IconName": GLib.Variant("s", "claude-sessions"),
+                            "ToolTip": GLib.Variant("(sa(iiay)ss)", ("", [], TRAY_TITLE, self.status())),
+                            "ItemIsMenu": GLib.Variant("b", False), "Menu": GLib.Variant("o", "/MenuBar")}.get(name)
+
+                for path, interface in (("/StatusNotifierItem", node.interfaces[0]), ("/MenuBar", node.interfaces[1])):
+                    registered.append(bus.register_object(path, interface, called, read, None))
+
+                def register():
+                    bus.call_sync(TRAY_WATCHER, "/StatusNotifierWatcher", TRAY_WATCHER, "RegisterStatusNotifierItem",
+                                  GLib.Variant("(s)", (bus.get_unique_name(),)), None, Gio.DBusCallFlags.NONE, 5000, None)
+
+                def watcher_changed(*signal):
+                    if signal[5].unpack()[2]:  # The desktop's panel restarted, and has forgotten the icon.
+                        with contextlib.suppress(Exception):
+                            register()
+
+                bus.signal_subscribe("org.freedesktop.DBus", "org.freedesktop.DBus", "NameOwnerChanged", "/org/freedesktop/DBus",
+                                     TRAY_WATCHER, Gio.DBusSignalFlags.NONE, watcher_changed)
+                register()
+                self.added = True
+
+                def refresh():
+                    now = (self.tip(), self.items())
+                    if self.shown and now[0] != self.shown[0]:
+                        bus.emit_signal(None, "/StatusNotifierItem", "org.kde.StatusNotifierItem", "NewToolTip", None)
+                    if self.shown and now[1] != self.shown[1]:
+                        self.revision += 1
+                        bus.emit_signal(None, "/MenuBar", "com.canonical.dbusmenu", "LayoutUpdated", GLib.Variant("(ui)", (self.revision, 0)))
+                    self.shown = now
+                    return True
+
+                timer = GLib.timeout_source_new_seconds(5)
+                timer.set_callback(lambda *_: refresh())
+                timer.attach(context)
+            except Exception:
+                self.added = False
+            finally:
+                self.ready.set()
+            if self.added:
+                self.loop.run()
+            for number in registered:
+                with contextlib.suppress(Exception):
+                    bus.unregister_object(number)
 
     def focus_app_window():
         return False
 
     def close_app_windows():
-        pass
+        """Close the window this app opened, while it is still our own child (so the id can't be another program's)."""
+        with contextlib.suppress(OSError, TypeError):
+            if attached_browser_pid and os.waitpid(attached_browser_pid, os.WNOHANG) == (0, 0):
+                os.kill(attached_browser_pid, signal.SIGTERM)
 
 
 def stop_tray():
@@ -12979,8 +13137,8 @@ def run_web(monitor, port, open_browser, app_browser_command=None, browser_pid=N
             return f"{len(sessions)} live" + (f" · {waiting} need you" if waiting else "")
 
         active_tray = None
-        if WINDOWS and Tray and os.environ.get("CLAUDE_SESSIONS_NO_TRAY") != "1":
-            active_tray = Tray(tray_status, releases.offer, open_window, quit_chosen.set)
+        if os.environ.get("CLAUDE_SESSIONS_NO_TRAY") != "1":
+            active_tray = Tray(tray_status, releases.offer, open_window, quit_chosen.set, restart_server)
             if not active_tray.start():
                 active_tray = None  # No notification area to put it in: the window is the app, as before.
         if active_tray:
