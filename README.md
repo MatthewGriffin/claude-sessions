@@ -155,6 +155,12 @@ limit may need a larger context.
 `/allow-all`, `/model`, `/rename`, `/compact`, `/clear` and `/help`. Permissions can be changed while it's working;
 the model, `/compact` and `/clear` wait until it's idle.
 
+- **Project instructions:** if the session's folder has an `AGENTS.md` (or else a `CLAUDE.md`), the model is given
+  it (up to 4,000 characters). It can't allow anything you'd be asked about, and the model changing it is always
+  shown to you first, in every permission level.
+- **Edits** still need the old text to be in the file exactly once, but curly quotes, long dashes, unusual spaces and
+  trailing spaces are forgiven. Indentation isn't.
+- **Reading** a long file gives about a tenth of the context at a time.
 - Its file tools can't leave the folders you've allowed, including through links that point out of them, or change
   anything in `.git`.
 - **A command you allow is not confined:** it runs as you, and can do anything you can, including using the network.

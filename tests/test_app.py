@@ -6017,3 +6017,62 @@ class ModelMemoryTests(unittest.TestCase):
                     handle.write(str(value * self.GB))
         with mock.patch.object(self.local, "GPU_SYSFS", self.folder), mock.patch.object(self.local.shutil, "which", lambda name: None):
             self.assertEqual(self.local.free_gpu_memory(), 22 * self.GB)
+
+
+class ForgivingEditTests(unittest.TestCase):
+    def setUp(self):
+        self.local = app.bullpen_local
+        self.root = os.path.realpath(tempfile.mkdtemp(dir=CONFIG))
+        self.files = self.local.Files(self.root)
+
+    def put(self, name, text):
+        with open(os.path.join(self.root, name), "wb") as handle:
+            handle.write(text.encode("utf-8"))
+
+    def test_lookalikes_and_trailing_spaces_are_forgiven_and_the_rest_kept(self):
+        self.put("a.py", "x = 1\r\nsay(\u201chello\u201d)   \r\ny = 2\r\n")
+        _, before, after = self.files.plan_edit("a.py", 'say("hello")\n', 'say("bye")\n')
+        self.assertEqual(after, 'x = 1\r\nsay("bye")\r\ny = 2\r\n')
+        _, _, after = self.files.plan_edit("a.py", 'say("hello")', 'say("bye")')
+        self.assertEqual(after, 'x = 1\r\nsay("bye")\r\ny = 2\r\n')
+
+    def test_indentation_and_two_matches_are_not(self):
+        self.put("b.py", "def f():\n    return 1\n")
+        with self.assertRaisesRegex(self.local.Refused, "line 2, and it is indented by 4 characters, and yours by 1"):
+            self.files.plan_edit("b.py", "\treturn 1", "\treturn 2")
+        self.put("c.py", "a = \u2019x\u2019\na = \u2019x\u2019\n")
+        with self.assertRaisesRegex(self.local.Refused, "appears 0 times"):
+            self.files.plan_edit("c.py", "a = 'x'", "a = 'y'")
+
+    def test_a_read_page_grows_with_the_context(self):
+        self.assertEqual([self.local.page_size(c) for c in (8192, 32000, 200000)], [6000, 11200, self.local.MAX_PAGE])
+        self.put("long.txt", "".join(f"line {n} " + "x" * 40 + "\n" for n in range(2000)))
+        big = self.local.Files(self.root, page=11200)
+        result, failed = self.local.run_tool(big, "read_file", json.dumps({"path": "long.txt"}))
+        self.assertFalse(failed)
+        self.assertTrue(8000 < len(result) <= 11200, len(result))
+        self.assertIn("read on with start_line=", result)
+
+
+class ProjectInstructionTests(unittest.TestCase):
+    def test_agents_first_then_claude_and_kept_short(self):
+        local = app.bullpen_local
+        root = tempfile.mkdtemp(dir=CONFIG)
+        self.assertEqual(local.project_instructions(root), "")
+        with open(os.path.join(root, "CLAUDE.md"), "w") as handle:
+            handle.write("Use tabs.")
+        self.assertIn("from CLAUDE.md", local.project_instructions(root))
+        with open(os.path.join(root, "AGENTS.md"), "w") as handle:
+            handle.write("Be brief. " * 2000)
+        found = local.project_instructions(root)
+        self.assertIn("from AGENTS.md", found)
+        self.assertLess(len(found), local.MAX_INSTRUCTIONS + 500)
+        self.assertIn("Cut short", found)
+
+    @unittest.skipIf(WINDOWS, "needs links")
+    def test_a_link_out_of_the_project_is_not_followed(self):
+        root, outside = tempfile.mkdtemp(dir=CONFIG), tempfile.mkdtemp(dir=CONFIG)
+        with open(os.path.join(outside, "secret"), "w") as handle:
+            handle.write("secret")
+        os.symlink(os.path.join(outside, "secret"), os.path.join(root, "AGENTS.md"))
+        self.assertEqual(app.bullpen_local.project_instructions(root), "")

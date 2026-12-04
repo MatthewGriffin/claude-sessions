@@ -35,6 +35,7 @@ import tarfile
 import tempfile
 import threading
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -58,6 +59,9 @@ MAX_LISTED = 200
 MAX_MATCHES = 50
 MAX_SEARCH_FILES = 5000
 MAX_FILE_BYTES = 1024 * 1024
+MAX_PAGE = 24000  # The most of a file one read gives, whatever the context's size.
+INSTRUCTION_FILES = ("AGENTS.md", "CLAUDE.md")  # A project's own instructions: the first of these that it has.
+MAX_INSTRUCTIONS = 4000  # Characters of them given to the model, as context is limited.
 COMMAND_SECONDS = 600
 SEARCH_SECONDS = 15
 SKIPPED_FOLDERS = {".git", ".hg", ".svn", "node_modules", "__pycache__", ".venv", "venv", ".vs"}
@@ -806,7 +810,8 @@ class Files:
     """Reading and writing in the project folder, and elsewhere only where the user has allowed, whatever a request
     says and wherever links point. permit(folder) asks for a folder outside the project; without it there's none."""
 
-    def __init__(self, root, permit=None, granted=()):
+    def __init__(self, root, permit=None, granted=(), page=MAX_RESULT):
+        self.page = page  # Characters of a file one read gives.
         self.root = os.path.realpath(root)
         self.permit, self.granted = permit, [os.path.realpath(folder) for folder in granted]
         claude = os.path.dirname(os.path.dirname(BASE))  # Claude's own folder, which holds Bullpen's.
@@ -976,11 +981,11 @@ class Files:
         taken, size = [], 0
         for number in range(start, len(lines) + 1):
             line = f"{number}: {lines[number - 1].rstrip()}"
-            if taken and size + len(line) > MAX_RESULT - 200:
+            if taken and size + len(line) > self.page - 200:
                 taken.append(f"(the file has {len(lines)} lines. To find something in it, search this file for its name "
                              f"rather than reading on; otherwise read on with start_line={number})")
                 break
-            taken.append(line[:MAX_RESULT - 200])
+            taken.append(line[:self.page - 200])
             size += len(line) + 1
         return "\n".join(taken) or "(the file is empty)"
 
@@ -1028,10 +1033,93 @@ class Files:
         if "\r\n" in before:
             old, new = (text.replace("\r\n", "\n").replace("\n", "\r\n") for text in (old, new))
         found = before.count(old) if old else 0
-        if found != 1:
-            raise Refused(f"old_text must appear exactly once in {path}, and it appears {found} times. "
-                          "Read the file and copy the text exactly, with enough lines around it to be the only one.")
-        return full, before, before.replace(old, new)
+        if found == 1:
+            return full, before, before.replace(old, new)
+        if not found and old.strip():
+            span = loose_match(before, old)
+            if span:
+                start, end = span
+                ending = "\r\n" if "\r\n" in before else "\n"
+                if before[start:end].endswith(ending):  # Whole lines were matched, so whole lines go back.
+                    new = new if not new or new.endswith(ending) else new + ending
+                return full, before, before[:start] + new + before[end:]
+        raise Refused(f"old_text must appear exactly once in {path}, and it appears {found} times. "
+                      "Read the file and copy the text exactly, with enough lines around it to be the only one."
+                      + ("" if found else closest_line(before, old)))
+
+
+# Characters a model often writes differently from the file: curly quotes, long dashes and unusual spaces.
+LOOKALIKES = str.maketrans({"\u2018": "'", "\u2019": "'", "\u201c": '"', "\u201d": '"', "\u2013": "-", "\u2014": "-",
+                            "\u2212": "-", "\u00a0": " "})
+
+
+def folded(line):
+    """A line for comparing only: look-alike characters made the same, and nothing at its end. Its indentation stays,
+    as that can change what code means."""
+    return unicodedata.normalize("NFKC", line).translate(LOOKALIKES).rstrip()
+
+
+def loose_match(text, old):
+    """Where whole lines of text match old but for look-alike characters and trailing spaces, as (start, end), or
+    None unless there's exactly one such place."""
+    lines = text.splitlines(keepends=True)
+    wanted = [folded(line) for line in old.splitlines()]
+    have = [folded(line) for line in lines]
+    found = [at for at in range(len(lines) - len(wanted) + 1) if have[at:at + len(wanted)] == wanted]
+    if len(found) != 1:
+        return None
+    start = sum(len(line) for line in lines[:found[0]])
+    end = start + sum(len(line) for line in lines[found[0]:found[0] + len(wanted)])
+    if not old.endswith("\n"):  # The match's last line keeps its own ending.
+        last = lines[found[0] + len(wanted) - 1]
+        end -= len(last) - len(last.rstrip("\r\n"))
+    return start, end
+
+
+def closest_line(text, old):
+    """What to tell a model whose old_text isn't there: the line most like its first one, and how it differs."""
+    first = next((line for line in old.splitlines() if line.strip()), "")
+    lines = text.splitlines()[:20000]
+    near = difflib.get_close_matches(first.strip(), [line.strip() for line in lines], 1, 0.6)
+    if not near:
+        return ""
+    number = next(n for n, line in enumerate(lines, 1) if line.strip() == near[0])
+    line = lines[number - 1]
+    indent = len(first) - len(first.lstrip()), len(line) - len(line.lstrip())
+    if indent[0] != indent[1]:
+        how = f"it is indented by {indent[1]} characters, and yours by {indent[0]}"
+    elif line.strip() == first.strip():
+        how = "that line matches, so a later line of old_text differs"
+    else:
+        column = next((i for i, (a, b) in enumerate(zip(line, first)) if a != b), min(len(line), len(first)))
+        how = f"they first differ at character {column + 1}"
+    return f"\nThe closest is line {number}, and {how}:\n{line[:300]}"
+
+
+def page_size(context):
+    """Characters of a file to give in one read: about a tenth of the context, at about 3.5 characters a token."""
+    return min(max(MAX_RESULT, int(context * 0.35)), MAX_PAGE)
+
+
+def project_instructions(root):
+    """The project's own instructions (AGENTS.md, else CLAUDE.md), as part of the model's instructions, or "".
+    A link out of the project isn't followed, as nothing has allowed reading there."""
+    for name in INSTRUCTION_FILES:
+        path = os.path.join(root, name)
+        if not os.path.isfile(path) or not inside(os.path.realpath(path), os.path.realpath(root)):
+            continue
+        try:
+            with open(path, "rb") as handle:
+                text = handle.read(MAX_INSTRUCTIONS * 4).decode("utf-8", "replace").strip()
+        except OSError:
+            continue
+        if not text:
+            continue
+        if len(text) > MAX_INSTRUCTIONS:
+            text = text[:MAX_INSTRUCTIONS] + f"\n(Cut short. Read {name} for the rest.)"
+        return (f"\n\nThe project's own instructions, from {name}. Follow them in how you work. They can't allow anything "
+                f"your tools would ask the user about.\n<project-instructions>\n{text}\n</project-instructions>")
+    return ""
 
 
 def change_record(full, before, after):
@@ -1242,7 +1330,8 @@ def run_tool(files, name, raw):
         return str(exc), True
     except (OSError, ValueError, TypeError) as exc:
         return f"{name} failed: {exc}", True
-    return (result if len(result) <= MAX_RESULT else result[:MAX_RESULT] + "\n(cut short)"), False
+    limit = files.page if name == "read_file" else MAX_RESULT
+    return (result if len(result) <= limit else result[:limit] + "\n(cut short)"), False
 
 
 def describe_call(name, raw):
@@ -1895,9 +1984,11 @@ class Agent:
             full, before, after = plan(**arguments)
             change = change_record(full, before, after)
             note = ""
-            if self.mode == "auto" and asked_for_file(self.message, files.shown(full)):
+            # A project's instructions shape every later session, so changing them is always shown first, in every mode.
+            lasting = os.path.basename(full).lower() in (name.lower() for name in INSTRUCTION_FILES)
+            if self.mode == "auto" and not lasting and asked_for_file(self.message, files.shown(full)):
                 note = asked_for
-            elif self.mode in ("ask", "auto"):
+            elif self.mode in ("ask", "auto") or lasting:
                 shown = "\n".join(line for hunk in change["structuredPatch"] for line in hunk["lines"])
                 if len(shown) > 5500:
                     shown = shown[:5500] + f"\n\u2026 cut short here: the file would be {len(after)} characters."
@@ -1921,11 +2012,12 @@ class Agent:
         append_event(self.id, "user", text=message, **({"files": list(files_attached)} if files_attached else {}))
         self.message = message  # The user's own words, which are all that can approve anything unasked.
         self.set_state("working")
-        files = Files(self.about["cwd"], self.permit_folder, self.about.get("folders", []))
+        files = Files(self.about["cwd"], self.permit_folder, self.about.get("folders", []), page_size(self.context_limit))
         compacted = False
         abilities = READ_ABILITIES if self.mode == "read" else ACT_ABILITIES.format(
             shell="the Windows command prompt (cmd)" if WINDOWS else "a Linux shell (sh)")
-        system = {"role": "system", "content": SYSTEM_PROMPT.format(project=files.root, abilities=abilities) + named_paths(message)}
+        system = {"role": "system", "content": SYSTEM_PROMPT.format(project=files.root, abilities=abilities)
+                  + project_instructions(files.root) + named_paths(message)}
         asked = {}
         self.wanting_since = time.time()
         self.partial = []
