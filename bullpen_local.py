@@ -18,6 +18,7 @@ session's folder, or a website (see "Local model sessions" in the README).
 """
 import contextlib
 import difflib
+import glob
 import hashlib
 import http.client
 import html
@@ -244,16 +245,57 @@ def free_memory():
     return None
 
 
+GPU_SYSFS = "/sys/class/drm"
+GPU_MIN_TOTAL = 2 * 1024 ** 3  # Less is a built-in GPU's slice of main memory, which is counted there already.
+
+
+def free_gpu_memory():
+    """Free memory on the graphics cards, in bytes: 0 when there are none or it can't be told. AMD cards say so
+    in /sys on Linux; NVIDIA's own tool answers on Linux and Windows."""
+    free = 0
+    if not WINDOWS:
+        for card in glob.glob(os.path.join(GPU_SYSFS, "card*", "device")):
+            with contextlib.suppress(OSError, ValueError):
+                with open(os.path.join(card, "mem_info_vram_total")) as handle:
+                    total = int(handle.read())
+                with open(os.path.join(card, "mem_info_vram_used")) as handle:
+                    used = int(handle.read())
+                if total >= GPU_MIN_TOTAL:
+                    free += max(0, total - used)
+    program = shutil.which("nvidia-smi")
+    if program:
+        with contextlib.suppress(OSError, ValueError, subprocess.SubprocessError):
+            result = subprocess.run([program, "--query-gpu=memory.free", "--format=csv,noheader,nounits"], capture_output=True,
+                                    text=True, timeout=10, stdin=subprocess.DEVNULL, creationflags=0x08000000 if WINDOWS else 0)
+            if result.returncode == 0:
+                free += sum(int(line) for line in result.stdout.split()) * 1024 ** 2
+    return free
+
+
+def model_size(path):
+    """The bytes of a model: of all its parts, when it is split into several files."""
+    part = re.search(r"-00001-of-(\d{5})\.gguf$", path, re.I)
+    if not part:
+        return os.path.getsize(path)
+    stem, count = path[:part.start()], int(part.group(1))
+    return sum(os.path.getsize(f"{stem}-{number:05d}-of-{count:05d}.gguf") for number in range(1, count + 1))
+
+
 def memory_problem(path):
     try:
-        needed = os.path.getsize(path) + MEMORY_MARGIN
+        needed = model_size(path) + MEMORY_MARGIN
     except OSError:
-        return f"The model file is no longer there: {path}"
+        return f"The model file, or one of its parts, is no longer there: {path}"
     available = free_memory()
-    if available is None or available >= needed:
+    if available is None:
         return ""
+    # What doesn't fit on the graphics card stays in main memory, so the two are counted together.
+    graphics = 0 if llama_values()["gpu_layers"] == 0 else free_gpu_memory()
+    if available + graphics >= needed:
+        return ""
+    where = f"{available / 1024 ** 3:.1f} GB of memory" + (f" and {graphics / 1024 ** 3:.1f} GB on the graphics card" if graphics else "")
     return (f"There isn't enough free memory to load this model: it needs about {needed / 1024 ** 3:.1f} GB, and "
-            f"{available / 1024 ** 3:.1f} GB is free. Close some programs, then send your message again.")
+            f"{where} is free. Close some programs, then send your message again.")
 
 
 # ---------------------------------------------------------------- llama.cpp

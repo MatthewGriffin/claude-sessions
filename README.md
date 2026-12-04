@@ -172,7 +172,7 @@ the model, `/compact` and `/clear` wait until it's idle.
   and checks each file against a known checksum: the CUDA build on Windows with an NVIDIA GPU (about 0.7 GB),
   otherwise the Vulkan build (about 40 MB). Only the computer running Bullpen can start that download. To use
   your own, set `llama_server` in `settings.json` to its path.
-- **Memory:** sessions share one loaded model, one at a time. Bullpen checks there's enough free memory before
+- **Memory:** sessions share one loaded model, one at a time. Bullpen checks there's enough free memory (main memory and graphics card together) before
   loading it, and unloads it 5 minutes after the last request finishes (including while a session waits for your
   approval), so a message after that loads it again. `keep_loaded_seconds` in `settings.json` changes how long. The server listens on `127.0.0.1` only, with a new key
   each time.

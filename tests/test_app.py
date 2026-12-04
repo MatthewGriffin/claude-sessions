@@ -5972,3 +5972,48 @@ class LinuxTrayMenuTests(unittest.TestCase):
         for command in (tray.RESTART, tray.QUIT, tray.OPEN, 9):
             tray.command(command)
         self.assertTrue(wait_for(lambda: sorted(done) == ["open", "quit", "restart"], 5), done)
+
+
+class ModelMemoryTests(unittest.TestCase):
+    """A model fits if main memory and the graphics card hold it between them."""
+
+    GB = 1024 ** 3
+
+    def setUp(self):
+        self.local = app.bullpen_local
+        self.folder = tempfile.mkdtemp(dir=CONFIG)
+
+    def model(self, name, size):
+        path = os.path.join(self.folder, name)
+        with open(path, "wb") as handle:
+            handle.truncate(size)  # Sparse: takes no room.
+        return path
+
+    def check(self, path, main, graphics, layers=None):
+        with mock.patch.object(self.local, "free_memory", lambda: main), mock.patch.object(self.local, "free_gpu_memory", lambda: graphics), \
+                mock.patch.object(self.local, "llama_values", lambda: {"gpu_layers": layers}):
+            return self.local.memory_problem(path)
+
+    def test_graphics_memory_counts_unless_no_layers_go_there(self):
+        path = self.model("big.gguf", 40 * self.GB)
+        self.assertEqual(self.check(path, 20 * self.GB, 22 * self.GB), "")
+        self.assertIn("on the graphics card", self.check(path, 10 * self.GB, 22 * self.GB))
+        self.assertIn("isn't enough", self.check(path, 20 * self.GB, 22 * self.GB, layers=0))
+
+    def test_every_part_of_a_split_model_is_counted(self):
+        first = self.model("m-00001-of-00002.gguf", 10 * self.GB)
+        self.assertIn("one of its parts", self.check(first, 99 * self.GB, 0))
+        self.model("m-00002-of-00002.gguf", 15 * self.GB)
+        self.assertEqual(self.local.model_size(first), 25 * self.GB)
+        self.assertIn("isn't enough", self.check(first, 20 * self.GB, 0))
+
+    @unittest.skipIf(WINDOWS, "reads /sys")
+    def test_reading_the_cards(self):
+        for card, total, used in (("card1", 24, 2), ("card2", 1, 0)):  # The second is a built-in GPU's slice.
+            device = os.path.join(self.folder, card, "device")
+            os.makedirs(device)
+            for name, value in (("mem_info_vram_total", total), ("mem_info_vram_used", used)):
+                with open(os.path.join(device, name), "w") as handle:
+                    handle.write(str(value * self.GB))
+        with mock.patch.object(self.local, "GPU_SYSFS", self.folder), mock.patch.object(self.local.shutil, "which", lambda name: None):
+            self.assertEqual(self.local.free_gpu_memory(), 22 * self.GB)
