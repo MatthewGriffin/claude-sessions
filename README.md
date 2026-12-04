@@ -161,9 +161,10 @@ the model, `/compact` and `/clear` wait until it's idle.
 - **Edits** still need the old text to be in the file exactly once, but curly quotes, long dashes, unusual spaces and
   trailing spaces are forgiven. Indentation isn't.
 - **Reading** a long file gives about a tenth of the context at a time.
-- **Memory:** the model can offer to remember a short fact for later local sessions. You're always asked first, in
-  every permission level, and shown the exact words. The notes are plain text in
-  `~/.claude/monitor/local/memory.md`, which you can edit or delete; `/memory` shows them.
+- **Memory:** the model can offer to remember a short fact. You're always asked first, in every permission level,
+  and shown the exact words and where they'll apply: **this project only**, or **every project** (such as how to
+  switch GitHub accounts). The notes are plain text you can edit or delete, in `~/.claude/monitor/local/memory.md`
+  (every project) and `~/.claude/monitor/local/memory/` (one file a project); `/memory` shows both.
 - **Skills:** instructions you write for particular tasks, each in `~/.claude/monitor/local/skills/<name>/SKILL.md`
   (a `description:` line at the top says what it's for). The model is told their names and descriptions, and reads
   one only when a task calls for it. Nothing is downloaded; `/skills` lists them. Up to 20.

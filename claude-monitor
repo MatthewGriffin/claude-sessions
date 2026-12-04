@@ -5454,8 +5454,9 @@ def local_command(monitor, session, name, value):
         listed = "\n".join(f"{skill}: {about}" for skill, (about, _) in skills.items()) or "No skills yet."
         return True, f"{listed}\n\nEach is a folder holding a SKILL.md, in: {bullpen_local.SKILLS_DIR}"
     if name == "memory":
-        kept = bullpen_local.read_memory().strip()
-        return True, (kept or "Nothing is remembered yet.") + f"\n\nEdit or delete it in: {bullpen_local.MEMORY_FILE}"
+        files = [("This project", bullpen_local.project_memory_file(session["cwd"])), ("Every project", bullpen_local.MEMORY_FILE)]
+        return True, "\n\n".join(f"{title} ({path}):\n{bullpen_local.read_memory(path).strip() or 'Nothing yet.'}"
+                                   for title, path in files) + "\n\nEdit or delete these files to change what's remembered."
     if name in ("plan", "allow-all"):
         name, value = "permissions", name
     if name == "help":

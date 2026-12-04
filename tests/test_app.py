@@ -6084,27 +6084,41 @@ class LocalMemoryTests(unittest.TestCase):
     def setUp(self):
         self.local = app.bullpen_local
         folder = tempfile.mkdtemp(dir=CONFIG)
-        for name, value in (("BASE", folder), ("MEMORY_FILE", os.path.join(folder, "memory.md"))):
+        for name, value in (("BASE", folder), ("MEMORY_FILE", os.path.join(folder, "memory.md")),
+                            ("PROJECT_MEMORY_DIR", os.path.join(folder, "memory"))):
             patcher = mock.patch.object(self.local, name, value)
             patcher.start()
             self.addCleanup(patcher.stop)
         self.asked = []
+        self.project, self.other = tempfile.mkdtemp(dir=CONFIG), tempfile.mkdtemp(dir=CONFIG)
 
-    def remember(self, fact, mode="all", answer=True):
-        agent = types.SimpleNamespace(mode=mode, allowed=lambda line, detail: self.asked.append(detail) or answer)
-        return self.local.Agent.remember_fact(agent, json.dumps({"fact": fact}))
+    def remember(self, fact, scope="all", mode="all", answer=True):
+        agent = types.SimpleNamespace(mode=mode, about={"cwd": self.project},
+                                      allowed=lambda line, detail: self.asked.append((line, detail)) or answer)
+        return self.local.Agent.remember_fact(agent, json.dumps({"fact": fact, "scope": scope}))
 
     def test_always_asked_and_only_kept_when_allowed(self):
         self.assertTrue(self.remember("Likes  tabs.\n", answer=False)["failed"])
-        self.assertEqual((self.local.read_memory(), self.asked), ("", ["Likes tabs."]))
+        self.assertEqual((self.local.read_memory(), [d for _, d in self.asked]), ("", ["Likes tabs."]))
         self.assertFalse(self.remember("Likes tabs.")["failed"])  # Asked even when everything is allowed.
         self.remember("Likes tabs.")
         self.assertEqual((self.local.read_memory(), len(self.asked)), ("- Likes tabs.\n", 2))
-        self.assertIn("- Likes tabs.", self.local.memory_notes())
 
-    def test_plan_only_and_oversize_are_refused_without_asking(self):
+    def test_a_projects_fact_stays_with_that_project(self):
+        self.remember("Run make test.", scope="project")
+        self.remember("Use gh auth switch.", scope="all")
+        self.assertIn("this project only", self.asked[0][0])
+        self.assertIn("any folder", self.asked[1][0])
+        here, there = self.local.memory_notes(self.project), self.local.memory_notes(self.other)
+        self.assertIn("Run make test.", here)
+        self.assertNotIn("Run make test.", there)
+        self.assertIn("gh auth switch", here)
+        self.assertIn("gh auth switch", there)
+
+    def test_refused_without_asking(self):
         self.assertTrue(self.remember("x", mode="read")["failed"])
         self.assertTrue(self.remember("y" * 400)["failed"])
+        self.assertTrue(self.remember("z", scope="everywhere")["failed"])
         self.assertEqual(self.asked, [])
 
 
