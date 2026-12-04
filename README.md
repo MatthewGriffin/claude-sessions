@@ -164,6 +164,9 @@ the model, `/compact` and `/clear` wait until it's idle.
 - **Memory:** the model can offer to remember a short fact for later local sessions. You're always asked first, in
   every permission level, and shown the exact words. The notes are plain text in
   `~/.claude/monitor/local/memory.md`, which you can edit or delete; `/memory` shows them.
+- **Skills:** instructions you write for particular tasks, each in `~/.claude/monitor/local/skills/<name>/SKILL.md`
+  (a `description:` line at the top says what it's for). The model is told their names and descriptions, and reads
+  one only when a task calls for it. Nothing is downloaded; `/skills` lists them. Up to 20.
 - Its file tools can't leave the folders you've allowed, including through links that point out of them, or change
   anything in `.git`.
 - **A command you allow is not confined:** it runs as you, and can do anything you can, including using the network.

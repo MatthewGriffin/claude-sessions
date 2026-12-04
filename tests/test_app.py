@@ -6106,3 +6106,19 @@ class LocalMemoryTests(unittest.TestCase):
         self.assertTrue(self.remember("x", mode="read")["failed"])
         self.assertTrue(self.remember("y" * 400)["failed"])
         self.assertEqual(self.asked, [])
+
+
+class LocalSkillTests(unittest.TestCase):
+    def test_listed_briefly_and_read_when_asked_for(self):
+        local = app.bullpen_local
+        folder = tempfile.mkdtemp(dir=CONFIG)
+        with mock.patch.object(local, "SKILLS_DIR", folder):
+            self.assertEqual((local.skill_list(), local.find_skills()), ("", {}))
+            os.makedirs(os.path.join(folder, "release"))
+            with open(os.path.join(folder, "release", "SKILL.md"), "w") as handle:
+                handle.write("---\nname: release\ndescription: How to cut a release\n---\n# Steps\nTag it.\n")
+            self.assertIn("- release: How to cut a release", local.skill_list())
+            self.assertNotIn("Tag it", local.skill_list())
+            self.assertIn("Tag it.", local.use_skill(json.dumps({"skill": "release"}), 6000)["result"])
+            for name in ("../release", "nothing"):
+                self.assertTrue(local.use_skill(json.dumps({"skill": name}), 6000)["failed"])
