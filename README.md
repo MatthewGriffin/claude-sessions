@@ -161,6 +161,9 @@ the model, `/compact` and `/clear` wait until it's idle.
 - **Edits** still need the old text to be in the file exactly once, but curly quotes, long dashes, unusual spaces and
   trailing spaces are forgiven. Indentation isn't.
 - **Reading** a long file gives about a tenth of the context at a time.
+- **Memory:** the model can offer to remember a short fact for later local sessions. You're always asked first, in
+  every permission level, and shown the exact words. The notes are plain text in
+  `~/.claude/monitor/local/memory.md`, which you can edit or delete; `/memory` shows them.
 - Its file tools can't leave the folders you've allowed, including through links that point out of them, or change
   anything in `.git`.
 - **A command you allow is not confined:** it runs as you, and can do anything you can, including using the network.

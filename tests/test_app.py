@@ -6076,3 +6076,33 @@ class ProjectInstructionTests(unittest.TestCase):
             handle.write("secret")
         os.symlink(os.path.join(outside, "secret"), os.path.join(root, "AGENTS.md"))
         self.assertEqual(app.bullpen_local.project_instructions(root), "")
+
+
+class LocalMemoryTests(unittest.TestCase):
+    """Facts kept between local sessions: only ever added once the user has seen and allowed the words."""
+
+    def setUp(self):
+        self.local = app.bullpen_local
+        folder = tempfile.mkdtemp(dir=CONFIG)
+        for name, value in (("BASE", folder), ("MEMORY_FILE", os.path.join(folder, "memory.md"))):
+            patcher = mock.patch.object(self.local, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.asked = []
+
+    def remember(self, fact, mode="all", answer=True):
+        agent = types.SimpleNamespace(mode=mode, allowed=lambda line, detail: self.asked.append(detail) or answer)
+        return self.local.Agent.remember_fact(agent, json.dumps({"fact": fact}))
+
+    def test_always_asked_and_only_kept_when_allowed(self):
+        self.assertTrue(self.remember("Likes  tabs.\n", answer=False)["failed"])
+        self.assertEqual((self.local.read_memory(), self.asked), ("", ["Likes tabs."]))
+        self.assertFalse(self.remember("Likes tabs.")["failed"])  # Asked even when everything is allowed.
+        self.remember("Likes tabs.")
+        self.assertEqual((self.local.read_memory(), len(self.asked)), ("- Likes tabs.\n", 2))
+        self.assertIn("- Likes tabs.", self.local.memory_notes())
+
+    def test_plan_only_and_oversize_are_refused_without_asking(self):
+        self.assertTrue(self.remember("x", mode="read")["failed"])
+        self.assertTrue(self.remember("y" * 400)["failed"])
+        self.assertEqual(self.asked, [])

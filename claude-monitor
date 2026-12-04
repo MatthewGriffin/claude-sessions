@@ -5434,6 +5434,7 @@ def local_commands():
               ("llama", "[setting value]", "llama.cpp settings, kept for every local session", [
                   {"value": key, "description": text} for key, text in [*((k, v[0]) for k, v in bullpen_local.LLAMA_SETTINGS.items()),
                                                     *bullpen_local.REPLY_SETTINGS.items()]]),
+              ("memory", "", "Show what is remembered between sessions, and the file to edit", []),
               ("help", "", "List these commands", [])]
     return [{"name": name, "hint": hint, "description": text, "source": "built-in", **({"options": options} if options else {})}
             for name, hint, text, options in listed]
@@ -5447,6 +5448,9 @@ def local_command(monitor, session, name, value):
     """Carry out one of local_commands(). Returns (succeeded, message)."""
     name = {"mode": "permissions"}.get(name, name)
     state = bullpen_local.agent_state(session["id"]) or {}
+    if name == "memory":
+        kept = bullpen_local.read_memory().strip()
+        return True, (kept or "Nothing is remembered yet.") + f"\n\nEdit or delete it in: {bullpen_local.MEMORY_FILE}"
     if name in ("plan", "allow-all"):
         name, value = "permissions", name
     if name == "help":
