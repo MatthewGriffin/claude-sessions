@@ -6450,6 +6450,20 @@ class WorktreeAndReviewTests(unittest.TestCase):
         self.assertEqual(app.task_worktree(self.project, "Fix the parser!", first)[0], first)
         self.assertTrue(app.task_worktree(self.root, "x", None)[1])
 
+    def test_a_later_review_sees_committed_fixes_and_the_earlier_points(self):
+        base = app.git(self.project, "rev-parse", "HEAD")[1].strip()
+        self.put("a.py", "fixed\n")
+        app.git(self.project, "commit", "-qam", "fix")
+        self.assertTrue(app.review_changes(self.project)[2])
+        self.assertIn("+fixed", app.review_changes(self.project, base)[0])
+        self.assertTrue(app.review_changes(self.project, "f" * 40)[2])
+        earlier = [{"reviewer": "claude", "at": 0, "text": "a.py is wrong", "base": base}]
+        self.assertEqual(app.review_base(earlier), base)
+        text = app.earlier_reviews_text(earlier, 1000)
+        self.assertIn("a.py is wrong", text)
+        self.assertIn("Not fixed", text)
+        self.assertEqual(app.earlier_reviews_text([], 1000), "")
+
     def test_changes_and_new_files_are_reviewed_but_not_hidden_ones(self):
         self.assertTrue(app.review_changes(self.project)[2])
         self.put("a.py", "two\n")

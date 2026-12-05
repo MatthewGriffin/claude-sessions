@@ -1196,7 +1196,7 @@ def llama_options():
     return options
 
 
-def ask_once(messages, wanted=""):
+def ask_once(messages, wanted="", timeout=180):
     """One short reply from a local model, outside any session: the one wanted, else the one already loaded, else one
     on this computer, else another computer's. Raises ModelError."""
     state = read_json(SERVER_FILE, {})
@@ -1241,7 +1241,7 @@ def ask_once(messages, wanted=""):
                 ensure_manager()
                 time.sleep(1)
             host, port, key, path = "127.0.0.1", state["port"], state["key"], "/v1/chat/completions"
-        connection = http.client.HTTPConnection(host, port, timeout=180)
+        connection = http.client.HTTPConnection(host, port, timeout=timeout)
         try:
             connection.request("POST", path, body, {"Content-Type": "application/json", "Authorization": "Bearer " + key})
             response = connection.getresponse()
