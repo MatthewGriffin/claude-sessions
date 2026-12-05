@@ -6312,6 +6312,22 @@ class LocalUndoTests(unittest.TestCase):
         self.assertIn("no file changes", local.undo_last(folder))
 
 
+class LocalSideQuestionTests(unittest.TestCase):
+    def test_answered_without_tools_and_kept_out_of_the_conversation(self):
+        local = app.bullpen_local
+        agent = local.Agent.__new__(local.Agent)
+        agent.__dict__.update(id="b", wanting_since=0, context_limit=8000)
+        agent.beat, asked = lambda: None, []
+        agent.ask = lambda messages, **options: asked.append(options) or ("Because.", [], {})
+        events = [{"type": "user", "text": "fix it"}]
+        with mock.patch.object(local, "read_events", lambda path: events), \
+                mock.patch.object(local, "append_event", lambda i, kind, **f: events.append({"type": kind, **f})):
+            agent.side_question("why?")
+        self.assertEqual(asked, [{"tools": False, "shown_live": False}])
+        self.assertEqual(events[-1]["answer"], "Because.")
+        self.assertEqual(local.conversation(events), [{"role": "user", "content": "fix it"}])
+
+
 class LocalSkillTests(unittest.TestCase):
     def test_listed_briefly_and_read_when_asked_for(self):
         local = app.bullpen_local

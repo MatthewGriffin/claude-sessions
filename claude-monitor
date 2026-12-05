@@ -5305,6 +5305,8 @@ class LocalHistoryReader(HistoryReader):
             if event.get("changedTests"):
                 self.add({"role": "system", "text": history_text(
                     "Check these: the model changed existing tests: " + ", ".join(map(str, event["changedTests"])), HISTORY_TEXT)})
+        elif kind == "btw":
+            self.add({"role": "system", "text": history_text(f"/btw {event.get('question', '')}\n\n{event.get('answer', '')}", HISTORY_TEXT)})
         elif kind == "undo":
             self.add({"role": "system", "text": history_text(event.get("message", ""), HISTORY_TEXT)})
         elif kind == "mode":
@@ -5448,6 +5450,8 @@ def local_commands():
               ("allow-all", "", "Stop asking: change files and run any command", []), ("model", "[name]", "Use another model", models),
               ("rename", "[name]", "Rename this session", []), ("compact", "", "Summarise the conversation to make room", []),
               ("clear", "", "Forget the conversation so far", []),
+              ("btw", "question", "Ask something on the side, kept out of the conversation", []),
+              ("goal", "[text|off]", "Keep one objective in view", []),
               ("undo", "", "Put back the files the last message's edits changed", []),
               ("tests", "[command|off]", "After changes, run this test command and have failures fixed", []),
               ("websearch", "[address|off]", "Search the web through your own SearXNG server", []),
@@ -5522,6 +5526,20 @@ def local_command(monitor, session, name, value):
             return True, "Tests are no longer run."
         return True, (f"After it changes files, {command} is run, and failures go back to it up to {bullpen_local.TEST_ROUNDS - 1} times. "
                       "You're asked to allow it as for any command.")
+    if name == "btw":
+        if not value:
+            return False, "Type the question after /btw."
+        bullpen_local.post(session["id"], "btw", text=value[:4000])
+        monitor.invalidate()
+        return True, "Asked. The answer appears in the chat" + ("." if session["status"] == "idle" else " after its current step.")
+    if name == "goal":
+        now = (bullpen_local.meta(session["id"]) or {}).get("goal", "")
+        if not value:
+            return True, f"Goal: {now}" if now else "No goal is set. To set one: /goal WHAT YOU WANT DONE"
+        goal = "" if value.lower() == "off" else " ".join(value.split())[:600]
+        bullpen_local.post(session["id"], "set", goal=goal)
+        monitor.invalidate()
+        return True, f"Goal: {goal}" if goal else "The goal is cleared."
     if name == "undo":
         if session["status"] != "idle":
             return False, "/undo has to wait until it's idle."
