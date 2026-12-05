@@ -1788,6 +1788,70 @@ def live_ids():
     return found
 
 
+# ---------------------------------------------------------------- undo
+
+# Before the file tools write, what was there is kept, a message at a time. Commands' changes aren't seen.
+MAX_CHECKPOINTS = 20
+
+
+def checkpoint_file(folder):
+    return os.path.join(folder, "undo", "changes.json")
+
+
+def checkpoints(folder):
+    found = (read_json(checkpoint_file(folder), {}) or {}).get("turns")
+    return found if isinstance(found, list) else []
+
+
+def keep_before(folder, turn, full, after):
+    """Note what is at this path now, before "after" (bytes) is written there."""
+    private_folder(os.path.join(folder, "undo"))
+    saved = None
+    if os.path.exists(full):
+        saved = secrets.token_hex(12)
+        shutil.copyfile(full, os.path.join(folder, "undo", saved))
+    turns = checkpoints(folder)
+    if not turns or turns[-1].get("turn") != turn:
+        turns.append({"turn": turn, "files": []})
+    turns[-1]["files"].append({"path": full, "saved": saved, "wrote": hashlib.sha256(after).hexdigest()})
+    for old in turns[:-MAX_CHECKPOINTS]:
+        for entry in old["files"]:
+            if entry["saved"]:
+                remove(os.path.join(folder, "undo", entry["saved"]))
+    write_json(checkpoint_file(folder), {"turns": turns[-MAX_CHECKPOINTS:]})
+
+
+def undo_last(folder, shown=str):
+    """Put back the files the latest message's edits changed. A file changed since is left alone. Returns what was done."""
+    turns = checkpoints(folder)
+    if not turns:
+        return "There are no file changes to undo."
+    done, left = [], []
+    for entry in reversed(turns.pop()["files"]):
+        full = entry["path"]
+        try:
+            with open(full, "rb") as handle:
+                now = hashlib.sha256(handle.read()).hexdigest()
+            if now != entry["wrote"] or os.path.realpath(full) != full:
+                left.append(shown(full))
+                continue
+            if entry["saved"]:
+                shutil.copyfile(os.path.join(folder, "undo", entry["saved"]), full)
+                remove(os.path.join(folder, "undo", entry["saved"]))
+            else:
+                os.remove(full)
+            done.append(shown(full))
+        except OSError:
+            left.append(shown(full))
+    write_json(checkpoint_file(folder), {"turns": turns})
+    parts = []
+    if done:
+        parts.append("Undone: " + ", ".join(dict.fromkeys(done)))
+    if left:
+        parts.append("Left alone, as changed or gone since: " + ", ".join(dict.fromkeys(left)))
+    return ". ".join(parts) + "."
+
+
 # ---------------------------------------------------------------- the agent
 
 SYSTEM_PROMPT = """You are a coding assistant working in the project folder "{project}". A path starting with "/" or \
@@ -1909,8 +1973,10 @@ def conversation(events):
             messages.append({"role": "user", "content": f"{changed}{sent}"})
             changed = ""
         elif kind == "mode":
-            changed = (f"(Note from Bullpen: what you may do has changed to \"{MODES.get(event.get('mode'), '')}\". Your "
+            changed += (f"(Note from Bullpen: what you may do has changed to \"{MODES.get(event.get('mode'), '')}\". Your "
                        "instructions are up to date; ignore anything said earlier about what you can't do.)\n\n")
+        elif kind == "undo":
+            changed += f"(Note from Bullpen: the user used undo. {event.get('message', '')} Read a file again before relying on it.)\n\n"
         elif kind == "clear":
             messages.clear()
             waiting.clear()
@@ -2199,6 +2265,9 @@ class Agent:
             write_json(os.path.join(self.folder, "meta.json"), self.about)
         self.beat()
 
+    def undo(self):
+        append_event(self.id, "undo", message=undo_last(self.folder))
+
     def run_tests(self, files, changed_tests, round_number):
         """Run the /tests command, asking first exactly as for any command. Returns True if the model should go again."""
         done = self.act(files, "run_command", json.dumps({"command": self.about["tests"]}))
@@ -2318,6 +2387,7 @@ class Agent:
                 if plan(**arguments)[1] != before:
                     return {"result": "The file changed while waiting, so nothing was written. Read it again.", "failed": True}
             os.makedirs(os.path.dirname(full), exist_ok=True)
+            keep_before(self.folder, self.turn, full, after.encode("utf-8"))
             with open(full, "wb") as handle:
                 handle.write(after.encode("utf-8"))
             return {"result": ("Created " if before is None else "Changed ") + files.shown(full) + "." + note, "failed": False, "change": change}
@@ -2370,6 +2440,7 @@ class Agent:
 
     def answer(self, message, files_attached=()):
         append_event(self.id, "user", text=message, **({"files": list(files_attached)} if files_attached else {}))
+        self.turn = secrets.token_hex(8)  # What undo puts back at once.
         self.message = message  # The user's own words, which are all that can approve anything unasked.
         self.set_state("working")
         files = Files(self.about["cwd"], self.permit_folder, self.about.get("folders", []), page_size(self.context_limit))
@@ -2486,6 +2557,10 @@ class Agent:
                         self.apply(item)
                     elif item.get("type") in ("clear", "compact"):
                         self.tidy(item["type"])
+                        self.beat()
+                        last = time.time()
+                    elif item.get("type") == "undo":
+                        self.undo()
                         self.beat()
                         last = time.time()
                     elif item.get("type") == "end":

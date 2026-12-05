@@ -1363,6 +1363,7 @@ class Monitor:
             "now": now[:MAX_TEXT], "actions": [a[:MAX_TEXT] for a in reversed(transcript.actions)], "subagents": [],
             "background": [], "job": "", "hosted": False, "tmux": None, "attention": attention, "heldBusy": False, "panel": False,
             "waitingFor": "", "draft": "", "mode": bullpen_local.MODES.get(state.get("mode"), "Auto"),
+            "canUndo": bool(bullpen_local.checkpoints(bullpen_local.session_dir(session["sessionId"]))),
         }
 
     @staticmethod
@@ -5304,6 +5305,8 @@ class LocalHistoryReader(HistoryReader):
             if event.get("changedTests"):
                 self.add({"role": "system", "text": history_text(
                     "Check these: the model changed existing tests: " + ", ".join(map(str, event["changedTests"])), HISTORY_TEXT)})
+        elif kind == "undo":
+            self.add({"role": "system", "text": history_text(event.get("message", ""), HISTORY_TEXT)})
         elif kind == "mode":
             self._add_note("Permissions changed to: " + bullpen_local.MODES.get(event.get("mode"), "unknown"))
         elif kind == "model":
@@ -5445,6 +5448,7 @@ def local_commands():
               ("allow-all", "", "Stop asking: change files and run any command", []), ("model", "[name]", "Use another model", models),
               ("rename", "[name]", "Rename this session", []), ("compact", "", "Summarise the conversation to make room", []),
               ("clear", "", "Forget the conversation so far", []),
+              ("undo", "", "Put back the files the last message's edits changed", []),
               ("tests", "[command|off]", "After changes, run this test command and have failures fixed", []),
               ("websearch", "[address|off]", "Search the web through your own SearXNG server", []),
               ("schedule", "[interval task|off n]", "Run a read-only check on a timer", []),
@@ -5518,6 +5522,14 @@ def local_command(monitor, session, name, value):
             return True, "Tests are no longer run."
         return True, (f"After it changes files, {command} is run, and failures go back to it up to {bullpen_local.TEST_ROUNDS - 1} times. "
                       "You're asked to allow it as for any command.")
+    if name == "undo":
+        if session["status"] != "idle":
+            return False, "/undo has to wait until it's idle."
+        if not bullpen_local.checkpoints(bullpen_local.session_dir(session["id"])):
+            return False, "There are no file changes to undo."
+        bullpen_local.post(session["id"], "undo")
+        monitor.invalidate()
+        return True, "Undoing the last changes."
     if name not in ("model", "compact", "clear"):
         return False, f"/{name} isn't a command here. Type /help for the list."
     if session["status"] != "idle":
@@ -11107,7 +11119,7 @@ function localFoot(s){
  $('replyText').placeholder=question?'Type your answer\u2026':busy?'It\u2019s working. A message sent now reaches it after its current step.':'Reply\u2026 (Enter to send, Shift+Enter for a new line)';
  const asking=s.status==='waiting'&&s.attention&&s.attention.ask?s.attention:null;
  $('replyNote').textContent=asking?'':'This model runs on your computer. '+(s.mode==='Allow everything'?'It changes files and runs commands without asking.':s.mode==='Plan only'?'It reads files and plans, but changes nothing.':s.mode==='Accept edits'?'It changes files in this folder without asking, and asks before running a command.':s.mode==='Ask me first'?'It asks before every change and command.':'It asks before changing a file or running a command, unless your message asked for exactly that.')+' Type / to change settings.';
- const want=asking?'ask'+asking.ask:busy?'busy':'';
+ const want=asking?'ask'+asking.ask:busy?'busy':s.canUndo?'undo':'';
  if(want===keysFor)return;
  keysFor=want;$('keys').replaceChildren();
  if(question){
@@ -11127,6 +11139,12 @@ function localFoot(s){
   });
  }
  if(busy||asking)keyButton('Interrupt','deny',{action:'interrupt'});
+ else if(s.canUndo){
+  const undo=el('button','',$('keys'),'Undo last changes');undo.type='button';
+  undo.addEventListener('click',async()=>{
+   if(await ask('Put back the files the last message\u2019s edits changed? Changes made by commands stay.',{yes:'Undo'}))act('send',{id:histSession,text:'/undo'});
+  });
+ }
 }
 function updateFoot(s){
  renderQueue(s);

@@ -183,6 +183,8 @@ the model, `/compact` and `/clear` wait until it's idle.
   other cards aren't checked). They run only while Bullpen is running. Only you can add one.
 - **Questions:** when what you want is unclear, it can stop and ask, with likely answers as buttons. Type your own in
   the reply box. An answer never approves a change or a command.
+- **Undo:** **Undo last changes** (or `/undo`) puts back the files that the last message's edits changed, and can be
+  repeated for earlier ones (up to 20). A file changed since is left alone. What commands changed isn't undone.
 - Its file tools can't leave the folders you've allowed, including through links that point out of them, or change
   anything in `.git`.
 - **A command you allow is not confined:** it runs as you, and can do anything you can, including using the network.

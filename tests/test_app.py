@@ -6283,6 +6283,35 @@ class LocalSteeringTests(unittest.TestCase):
         self.assertIn("but not b.py", kept)
 
 
+class LocalUndoTests(unittest.TestCase):
+    def test_the_last_messages_edits_are_put_back_and_later_changes_kept(self):
+        local = app.bullpen_local
+        folder = tempfile.mkdtemp(dir=CONFIG)
+        root = os.path.realpath(tempfile.mkdtemp(dir=CONFIG))
+        old, new, mine = (os.path.join(root, name) for name in ("old.txt", "new.txt", "mine.txt"))
+
+        def write(turn, path, data):
+            local.keep_before(folder, turn, path, data)
+            with open(path, "wb") as handle:
+                handle.write(data)
+
+        with open(old, "wb") as handle:
+            handle.write(b"a\r\n")
+        write("1", old, b"b")
+        write("1", old, b"c")
+        write("1", new, b"made")
+        write("2", mine, b"theirs")
+        with open(mine, "wb") as handle:
+            handle.write(b"edited by the user")
+        self.assertIn("Left alone", local.undo_last(folder))
+        self.assertTrue(os.path.exists(mine))
+        self.assertIn("Undone", local.undo_last(folder))
+        with open(old, "rb") as handle:
+            self.assertEqual(handle.read(), b"a\r\n")
+        self.assertFalse(os.path.exists(new))
+        self.assertIn("no file changes", local.undo_last(folder))
+
+
 class LocalSkillTests(unittest.TestCase):
     def test_listed_briefly_and_read_when_asked_for(self):
         local = app.bullpen_local
