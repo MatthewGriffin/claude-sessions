@@ -111,7 +111,8 @@ Copilot and local sessions on this computer (not tools' output), newest first. R
 it: merge the branch, then `git worktree remove` it.
 
 **Second opinion:** **Review** on an open session has Claude, Copilot or a local model look over that folder's
-uncommitted changes. You see which files would be sent first. Claude and Copilot reviews send them off the computer and
+uncommitted changes. You see which files would be sent first. The reviewer also gets the names in the project's top
+folder, how git treats each (tracked, untracked or ignored) and the `.gitignore`, but no other file's contents. Claude and Copilot reviews send them off the computer and
 use your allowance; nothing is changed, and nothing runs unless you press it. You pick the model (and Claude's effort
 level), or which local model. Reviews are listed in the session's **Reviews** tab, where **Send to this session** passes
 one back for it to work on, after you confirm; the review's words never approve a change or a command there. Each

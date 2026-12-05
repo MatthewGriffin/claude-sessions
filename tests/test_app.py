@@ -6464,6 +6464,18 @@ class WorktreeAndReviewTests(unittest.TestCase):
         self.assertIn("Not fixed", text)
         self.assertEqual(app.earlier_reviews_text([], 1000), "")
 
+    def test_the_reviewer_is_told_what_is_in_the_folder_but_not_what_is_in_the_files(self):
+        os.makedirs(os.path.join(self.project, "bin"))
+        self.put(".gitignore", "bin/\n")
+        self.put(os.path.join("bin", "app.dll"), "BINARY")
+        self.put(".env", "SECRET")
+        layout = app.project_layout(self.project)
+        for part in ("bin/  (ignored)", "a.py  (tracked)", ".env  (untracked)", ".gitignore:\nbin/"):
+            self.assertIn(part, layout)
+        for part in ("SECRET", "BINARY", "app.dll"):
+            self.assertNotIn(part, layout)
+        self.assertEqual(app.project_layout(tempfile.mkdtemp(dir=CONFIG)), "")
+
     def test_a_project_with_nothing_committed_yet_is_all_new(self):
         project = tempfile.mkdtemp(dir=CONFIG)
         app.git(project, "init", "-q")
