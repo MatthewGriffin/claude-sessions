@@ -6266,6 +6266,23 @@ class LocalQuestionTests(unittest.TestCase):
         self.assertEqual((seen[0]["kind"], seen[0]["choices"]), ("question", ["red", "blue"]))
 
 
+class LocalSteeringTests(unittest.TestCase):
+    def test_a_message_sent_meanwhile_is_handed_over_and_the_request_is_kept(self):
+        local = app.bullpen_local
+        agent = local.Agent.__new__(local.Agent)
+        agent.__dict__.update(id="s", message="fix a.py")
+        events = [{"type": "user", "text": "fix a.py"}]
+        with mock.patch.object(local, "take_inbox", lambda i, only=None: [{"type": "message", "text": "but not b.py"}]), \
+                mock.patch.object(local, "append_event", lambda i, kind, **f: events.append({"type": kind, **f})):
+            self.assertTrue(agent.steer())
+        self.assertEqual(agent.message, "fix a.py\nbut not b.py")
+        self.assertEqual(local.conversation(events)[-1], {"role": "user", "content": "but not b.py"})
+        events.append({"type": "summary", "text": "notes"})
+        kept = local.conversation(events)[-1]["content"]
+        self.assertIn("fix a.py", kept)
+        self.assertIn("but not b.py", kept)
+
+
 class LocalSkillTests(unittest.TestCase):
     def test_listed_briefly_and_read_when_asked_for(self):
         local = app.bullpen_local

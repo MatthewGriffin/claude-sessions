@@ -5582,7 +5582,7 @@ def send_local_message(session, request, monitor=None):
         note_local_command(session["id"], text, message)
         return succeeded, message
     bullpen_local.post(session["id"], "message", text=text, **({"files": files} if files else {}))
-    return True, "Queued. It'll be sent when this one is done." if busy else "Sent."
+    return True, "Queued. It reaches the model after its current step." if busy else "Sent."
 
 
 def end_local_session(monitor, session):
@@ -11104,7 +11104,7 @@ function localFoot(s){
  const busy=s.status==='busy';
  const question=s.status==='waiting'&&(s.attention||{}).kind==='question';
  $('replySend').textContent=question?'Answer':s.status==='idle'?'Send':'Queue';
- $('replyText').placeholder=question?'Type your answer\u2026':busy?'It\u2019s answering. Send the next message now and it waits its turn.':'Reply\u2026 (Enter to send, Shift+Enter for a new line)';
+ $('replyText').placeholder=question?'Type your answer\u2026':busy?'It\u2019s working. A message sent now reaches it after its current step.':'Reply\u2026 (Enter to send, Shift+Enter for a new line)';
  const asking=s.status==='waiting'&&s.attention&&s.attention.ask?s.attention:null;
  $('replyNote').textContent=asking?'':'This model runs on your computer. '+(s.mode==='Allow everything'?'It changes files and runs commands without asking.':s.mode==='Plan only'?'It reads files and plans, but changes nothing.':s.mode==='Accept edits'?'It changes files in this folder without asking, and asks before running a command.':s.mode==='Ask me first'?'It asks before every change and command.':'It asks before changing a file or running a command, unless your message asked for exactly that.')+' Type / to change settings.';
  const want=asking?'ask'+asking.ask:busy?'busy':'';

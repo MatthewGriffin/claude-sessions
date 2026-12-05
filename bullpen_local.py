@@ -1902,9 +1902,11 @@ def conversation(events):
         kind = event.get("type")
         if kind == "user":
             close()
-            latest = with_files(event.get("text", ""), event.get("files"))
+            sent = with_files(event.get("text", ""), event.get("files"))
+            # Added while it worked: the request it was working on still stands, for a later summary.
+            latest = f"{latest}\n\nThen the user added: {sent}" if event.get("steer") else sent
             # Said with the next message, or the model goes on repeating what it could do before.
-            messages.append({"role": "user", "content": f"{changed}{latest}"})
+            messages.append({"role": "user", "content": f"{changed}{sent}"})
             changed = ""
         elif kind == "mode":
             changed = (f"(Note from Bullpen: what you may do has changed to \"{MODES.get(event.get('mode'), '')}\". Your "
@@ -2351,6 +2353,19 @@ class Agent:
         os.chmod(path, 0o600)
         return {"result": "Remembered.", "failed": False}
 
+    def steer(self):
+        """Hand over messages sent while it was working, between one round of tools and the next. Returns whether any were."""
+        taken = False
+        for item in take_inbox(self.id, only=("message",)):
+            text, files = str(item.get("text", "")), item.get("files") or ()
+            if not text.strip() and not files:
+                continue
+            append_event(self.id, "user", text=text, steer=True, **({"files": list(files)} if files else {}))
+            # Added to what was said before, so that a "don't" in either still means asking.
+            self.message = f"{self.message}\n{text}"
+            taken = True
+        return taken
+
     # ---- a turn
 
     def answer(self, message, files_attached=()):
@@ -2431,6 +2446,9 @@ class Agent:
                         result, failed = run_tool(files, call["name"], call["arguments"])
                         done = {"result": result, "failed": failed}
                     append_event(self.id, "tool", id=call["id"], name=call["name"], **done)
+                if self.steer():
+                    asked.clear()
+                    rounds = max(rounds, round_number + MAX_ROUNDS // 2)
             raise ModelError(f"It used tools {round_number} times without answering, so it was stopped. Try a narrower question.")
         except Stopped:
             partial = "".join(self.partial).strip()

@@ -190,7 +190,8 @@ the model, `/compact` and `/clear` wait until it's idle.
 - Files it changes are listed in the **Files** tab. Windows opened by its commands show in the live view.
 - **Plain text files** can be attached (up to 20,000 characters a message). Pictures, PDFs and Office documents
   can't. Attached text never approves anything.
-- A message sent while it's busy **waits its turn**, and can be removed until then.
+- A message sent while it's busy **steers it**: it's handed over after the current step's tools finish, or starts
+  the next turn if there are none. It can be removed until then.
 
 - **The model** is a `.gguf` file you already have. Bullpen lists those in LM Studio's download folders, in
   `~/.claude/monitor/local/models`, and in any folders listed as `model_folders` in
