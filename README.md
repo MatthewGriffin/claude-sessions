@@ -81,8 +81,10 @@ log format and screen are internal, so fields may go blank after an update.
 
 **Use one computer's model from another** (say, a desktop's model from a work laptop). In **New session**, with
 **Local model** chosen, open **Models over your network**. On the computer with the model, press **Share this computer's
-models** and note the address and key. On the other, enter them and press **Use its models**; they appear in the model
-list. Only the model runs on the sharing computer: the session, its files and its commands stay where you started it.
+models**. On the other, press **Find computers sharing models** and **Connect**. A request then appears at the top of
+the sharing computer's window with a 6-digit code: check it matches and press **Allow**. No key to copy. If it isn't
+found (another network or a VPN), pair by its address instead.
+Only the model runs on the sharing computer: the session, its files and its commands stay where you started it.
 What is sent, including file contents the model reads, **isn't encrypted**, so use it only on a network you trust. Off
 until you turn it on; the sharing computer must have Bullpen running, and allow port 8790 through its firewall.
 

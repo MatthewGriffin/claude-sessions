@@ -466,6 +466,118 @@ def save_share(action):
     os.chmod(SETTINGS_FILE, 0o600)
 
 
+# Pairing, so that no key is typed: the other computer asks, both show the same code, and the user allows it here.
+# The code comes from a secret only the asker holds, and only whoever sends that secret is given the key.
+PAIR_SECONDS = 180
+PAIR_MOST = 3
+pairings = {}  # Id -> {"secret", "name", "address", "at", "state"}.
+pair_lock = threading.Lock()
+
+
+def pair_code(secret):
+    return f"{int(hashlib.sha256(secret.encode()).hexdigest(), 16) % 1000000:06d}"
+
+
+def pending_pairings(now=None):
+    """The computers waiting to be allowed, as the user is shown them."""
+    now = time.time() if now is None else now
+    with pair_lock:
+        for key in [k for k, v in pairings.items() if now - v["at"] > PAIR_SECONDS]:
+            del pairings[key]
+        return [{"id": key, "name": v["name"], "address": v["address"], "code": pair_code(v["secret"])}
+                for key, v in pairings.items() if v["state"] == "waiting"]
+
+
+def answer_pairing(pair_id, allow):
+    with pair_lock:
+        found = pairings.get(pair_id)
+        if not found or found["state"] != "waiting":
+            return False
+        found["state"] = "allowed" if allow else "refused"
+    return True
+
+
+def find_sharers(wait=1.5):
+    """Computers on this network sharing their models, as [{"name", "address"}]."""
+    found = {}
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+        probe.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        probe.settimeout(0.2)
+        with contextlib.suppress(OSError):
+            probe.sendto(b"bullpen?", ("255.255.255.255", SHARE_PORT))
+        deadline = time.time() + wait
+        while time.time() < deadline:
+            try:
+                data, sender = probe.recvfrom(1024)
+                about = json.loads(data)
+                found[sender[0]] = {"name": str(about["bullpen"])[:60], "address": f"{sender[0]}:{int(about['port'])}"}
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+    return list(found.values())
+
+
+def answer_finders(listener):
+    while True:
+        try:
+            data, sender = listener.recvfrom(64)
+            if data == b"bullpen?" and share_settings()["on"] and ipaddress.ip_address(sender[0]).is_private:
+                listener.sendto(json.dumps({"bullpen": socket.gethostname(), "port": SHARE_PORT}).encode(), sender)
+        except ValueError:
+            continue
+        except OSError:
+            return  # Closed: sharing has stopped.
+
+
+def share_request(address, method, path, body=None):
+    """(status, reply) from a sharing computer. Not urllib, which might go through a proxy."""
+    match = re.fullmatch(r"(?:http://)?([A-Za-z0-9.-]+)(?::(\d{1,5}))?/?", str(address).strip())
+    if not match:
+        raise ValueError("that isn't an address")
+    connection = http.client.HTTPConnection(match[1], int(match[2] or SHARE_PORT), timeout=10)
+    try:
+        connection.request(method, path, json.dumps(body).encode() if body is not None else None, {"Content-Type": "application/json"})
+        response = connection.getresponse()
+        return response.status, json.loads(response.read(65536))
+    finally:
+        connection.close()
+
+
+asking_to_pair = {}  # This computer's own request: {"address", "id", "secret"}.
+
+
+def start_pairing(address):
+    """Ask a sharing computer to allow this one. Returns (succeeded, {"code"} or why not)."""
+    secret = secrets.token_urlsafe(24)
+    try:
+        status, reply = share_request(address, "POST", "/pair", {"secret": secret, "name": socket.gethostname()})
+        if status != 200:
+            return False, str(reply.get("error") or f"It answered {status}.")
+        asking_to_pair.update(address=address, id=str(reply["id"]), secret=secret)
+    except (OSError, http.client.HTTPException, ValueError, KeyError, AttributeError) as exc:
+        return False, f"{address} couldn't be reached: {exc}"
+    return True, {"code": pair_code(secret)}
+
+
+def check_pairing():
+    """Whether the other computer has answered: (succeeded, {"state", "message"}). Connects once allowed."""
+    if not asking_to_pair:
+        return False, "Nothing is waiting to be allowed."
+    address = asking_to_pair["address"]
+    try:
+        status, reply = share_request(address, "POST", "/pair-status",
+                                      {"id": asking_to_pair["id"], "secret": asking_to_pair["secret"]})
+    except (OSError, http.client.HTTPException, ValueError) as exc:
+        return False, f"{address} couldn't be reached: {exc}"
+    state = reply.get("state") if status == 200 else "gone"
+    if state == "waiting":
+        return True, {"state": "waiting"}
+    asking_to_pair.clear()
+    if state != "allowed":
+        return False, "It was refused." if state == "refused" else "The request ran out. Try again."
+    done, message = set_remote(address, reply.get("key", ""))
+    return (True, {"state": "connected", "message": message}) if done else (False, message)
+
+
 class ShareHandler(http.server.BaseHTTPRequestHandler):
     """The two things another computer may do: list the models, and ask one for a reply. Nothing else is offered."""
 
@@ -500,7 +612,46 @@ class ShareHandler(http.server.BaseHTTPRequestHandler):
             self.answer(200, {"models": [{"name": m["name"], "size": m["size"], "vision": bool(vision_file(m["path"]))} for m in find_models()],
                               "context": settings()["context"]})
 
+    def pair(self):
+        """The only things open without the key: asking to be allowed, and hearing the answer."""
+        try:
+            length = int(self.headers.get("Content-Length", 0))
+            if not (share_settings()["on"] and ipaddress.ip_address(self.client_address[0]).is_private and 0 < length <= 1024):
+                raise ValueError
+            sent = json.loads(self.rfile.read(length))
+            secret = str(sent["secret"])
+            if not re.fullmatch(r"[A-Za-z0-9_-]{20,100}", secret):
+                raise ValueError
+        except (ValueError, KeyError, TypeError):
+            self.answer(401, {"error": "Not allowed."})
+            return
+        pending_pairings()  # Drops the ones that have run out.
+        if self.path == "/pair":
+            with pair_lock:
+                if len(pairings) >= PAIR_MOST:
+                    self.answer(429, {"error": "Too many computers are waiting. Try again in a few minutes."})
+                    return
+                pair_id = secrets.token_hex(8)
+                pairings[pair_id] = {"secret": secret, "address": self.client_address[0], "at": time.time(), "state": "waiting",
+                                     "name": re.sub(r"[^\w .-]", "", str(sent.get("name") or ""))[:60] or "A computer"}
+            self.answer(200, {"id": pair_id})
+            return
+        with pair_lock:
+            found = pairings.get(str(sent.get("id")))
+            if not found or not hmac.compare_digest(found["secret"].encode(), secret.encode()):
+                found = None
+            elif found["state"] != "waiting":
+                del pairings[str(sent["id"])]  # Answered once.
+        if not found:
+            self.answer(200, {"state": "gone"})
+            return
+        key = {"key": share_settings()["key"]} if found["state"] == "allowed" else {}
+        self.answer(200, {"state": found["state"], **key})
+
     def do_POST(self):
+        if self.path in ("/pair", "/pair-status"):
+            self.pair()
+            return
         if not self.allowed():
             return
         where = urllib.parse.urlsplit(self.path)
@@ -581,10 +732,24 @@ def apply_share():
             server.daemon_threads = True
             share_server["server"] = server
             threading.Thread(target=server.serve_forever, daemon=True).start()
+            try:
+                listener = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                listener.bind(("0.0.0.0", SHARE_PORT))
+                share_server["listener"] = listener
+                threading.Thread(target=answer_finders, args=(listener,), daemon=True).start()
+            except OSError:
+                pass  # Others can still be given the address.
         elif not on and share_server["server"]:
             share_server["server"].shutdown()
             share_server["server"].server_close()
             share_server["server"] = None
+            listener = share_server.pop("listener", None)
+            if listener:
+                with contextlib.suppress(OSError):
+                    listener.shutdown(socket.SHUT_RDWR)  # Wakes the thread waiting on it.
+                listener.close()
+            with pair_lock:
+                pairings.clear()
         return ""
 
 

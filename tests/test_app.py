@@ -6506,6 +6506,26 @@ class SharedModelTests(unittest.TestCase):
         self.local.set_remote("off", "")
         self.assertFalse(self.local.usable_model("remote:tiny"))
 
+    def test_pairing_gives_the_key_only_once_allowed_and_only_to_the_asker(self):
+        address = f"127.0.0.1:{self.port}"
+        self.local.pairings.clear()
+        self.assertFalse(self.local.start_pairing(address)[0])  # Not shared.
+        self.local.save_share("on")
+        done, reply = self.local.start_pairing(address)
+        self.assertTrue(done, reply)
+        waiting = self.local.pending_pairings()
+        self.assertEqual([p["code"] for p in waiting], [reply["code"]])
+        self.assertEqual(self.local.check_pairing(), (True, {"state": "waiting"}))
+        status, other = self.local.share_request(address, "POST", "/pair-status", {"id": waiting[0]["id"], "secret": "x" * 24})
+        self.assertEqual((status, other), (200, {"state": "gone"}))
+        self.assertTrue(self.local.answer_pairing(waiting[0]["id"], True))
+        done, reply = self.local.check_pairing()
+        self.assertEqual((done, reply["state"]), (True, "connected"))
+        self.assertEqual([m["path"] for m in self.local.remote_models()], ["remote:tiny"])
+        self.local.start_pairing(address)
+        self.local.answer_pairing(self.local.pending_pairings()[0]["id"], False)
+        self.assertEqual(self.local.check_pairing(), (False, "It was refused."))
+
     def test_a_reply_is_asked_for_from_here_and_relayed_back(self):
         got = {}
 

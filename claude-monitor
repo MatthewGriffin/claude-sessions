@@ -1244,7 +1244,7 @@ class Monitor:
                     "version": RUNNING_VERSION, "updateReady": script_version() != RUNNING_VERSION,
                     "appVersion": APP_VERSION, "release": releases.offer(), "releaseProblem": releases.problem if version_tuple(APP_VERSION) else "",
                     "error": self.error, "sessions": sessions, "devices": self.linked_devices(sessions), "usage": usage,
-                    "previous": self.previous, "remember": self.remember,
+                    "previous": self.previous, "remember": self.remember, "pairing": bullpen_local.pending_pairings(),
                 }
                 self.cached_at = time.time()
             return self.cached
@@ -9857,6 +9857,28 @@ def use_remote_models(monitor, request):
     return bullpen_local.set_remote(request.get("address", ""), request.get("key", ""))
 
 
+def find_shared_models(monitor, request):
+    return True, bullpen_local.find_sharers()
+
+
+def pair_start(monitor, request):
+    return bullpen_local.start_pairing(request.get("address", ""))
+
+
+def pair_check(monitor, request):
+    return bullpen_local.check_pairing()
+
+
+def pair_answer(monitor, request):
+    if not bullpen_local.answer_pairing(str(request.get("id", "")), request.get("allow") is True):
+        return False, "That request has gone."
+    return True, "Allowed." if request.get("allow") is True else "Refused."
+
+
+POST_ROUTES["/api/sessions/find-models"] = find_shared_models
+POST_ROUTES["/api/sessions/pair-start"] = pair_start
+POST_ROUTES["/api/sessions/pair-check"] = pair_check
+POST_ROUTES["/api/sessions/pair-answer"] = pair_answer
 POST_ROUTES["/api/sessions/share-models"] = share_models
 POST_ROUTES["/api/sessions/remote-models"] = use_remote_models
 
@@ -10556,6 +10578,7 @@ button.deny{color:var(--bad)}
 #prevClear{width:auto;padding:3px 6px}
 #prevErr{color:var(--bad);overflow-wrap:anywhere;padding-top:6px}#prevErr:empty{display:none}
 #prevList{display:grid;gap:6px;padding-top:8px}
+#pairBox{margin:8px 12px;display:grid;gap:6px}#pairBox[hidden]{display:none}.pairrow{display:flex;flex-wrap:wrap;gap:6px 10px;align-items:center;background:#4a3a18;color:#ffd98a;padding:8px 12px;border-radius:4px}.pairrow b{font-size:18px;letter-spacing:2px}
 #explainBox{background:var(--card);border:1px solid var(--line);border-radius:4px;padding:8px 10px}#explainBox[hidden]{display:none}#explainHead{display:flex;gap:8px;align-items:center;justify-content:space-between}#explainHead select{width:auto}#explainText{white-space:pre-wrap;overflow-wrap:anywhere;max-height:28vh;overflow:auto;margin-top:6px}#explainText:empty{display:none}
 #reviewsBox{overflow:auto;padding:8px;display:grid;gap:10px;align-content:start}#reviewsBox[hidden]{display:none}.reviewrow{background:var(--card);border:1px solid var(--line);border-radius:4px;padding:8px 10px;min-width:0}.reviewrow pre{white-space:pre-wrap;overflow-wrap:anywhere}
 #reviewDlg{width:min(720px,92vw)}#reviewDlg pre{white-space:pre-wrap;overflow:auto;max-height:30vh}#reviewDlg pre:empty{display:none}
@@ -10597,7 +10620,7 @@ textarea{min-height:110px;resize:vertical}
 .note{color:var(--dim);font-size:12px;margin:0}
 </style></head><body>
 <header><h1>Bullpen</h1><span id="summary">connecting…</span><span id="error"></span><button id="updateApp" class="primary update" hidden><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M8 1.5v8.5M4.5 6.5 8 10l3.5-3.5M2.5 12.5v2h11v-2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg><span></span></button><button id="restartApp" class="primary" title="Loads the new version of this app. Your sessions keep running." hidden>Restart to update</button><button id="devices">Devices</button><button id="phoneBtn" title="Use this app from your phone, on the same Wi-Fi" aria-label="Phone access"><svg viewBox="0 0 16 16" width="14" height="16" aria-hidden="true"><rect x="4" y="1.5" width="8" height="13" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M7 12h2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg></button><button id="new" class="primary">New session</button></header>
-<main id="grid"></main><div id="empty" hidden>No sessions running.</div>
+<div id="pairBox" role="alert" hidden></div><main id="grid"></main><div id="empty" hidden>No sessions running.</div>
 <section id="previous" aria-labelledby="prevTitle"><div id="prevHead"><h2 id="prevTitle">Previous sessions</h2><button id="prevAll" type="button" hidden>Resume all</button><select id="prevClear" aria-label="Clear old previous sessions" title="Removes older sessions from this list. Their conversations are not deleted." hidden></select><form id="pastForm" role="search"><input id="pastText" type="search" minlength="3" maxlength="200" aria-label="Search past conversations" placeholder="Search past conversations"></form><label title="Keeps a list of sessions that have ended, for example after a restart, so you can bring them back. Turning this off clears the list."><input id="prevRemember" type="checkbox">Remember sessions</label></div><div id="prevErr" role="alert"></div><div id="pastResults"></div><div id="prevList"></div><div id="prevPager" hidden></div></section>
 <dialog id="reviewDlg" aria-labelledby="reviewTitle"><h2 id="reviewTitle">Second opinion</h2><label>Reviewer<select id="reviewBy"><option value="claude">Claude</option><option value="copilot">GitHub Copilot</option><option value="local">Local model</option></select></label><label>Model<select id="reviewModel"></select></label><label id="reviewEffortRow">Effort<select id="reviewEffort"><option value="">Default</option><option value="low">Low</option><option value="medium">Medium</option><option value="high">High</option><option value="xhigh">Extra high</option><option value="max">Max</option></select></label><p id="reviewAbout"></p><pre id="reviewFiles"></pre><pre id="reviewText" role="alert"></pre><div class="askbtns"><button type="button" id="reviewClose">Close</button><button type="button" id="reviewGo" class="primary">Review</button></div></dialog><dialog id="askDlg" aria-labelledby="askText"><form method="dialog" id="askForm"><p id="askText"></p><div class="askbtns"><button value="no" id="askNo">Cancel</button><button value="yes" id="askYes" class="primary">OK</button></div></form></dialog><dialog id="hist" aria-labelledby="histName"><div class="dhead"><button id="histClose" aria-label="Back to sessions">←<span class="wide"> Sessions</span></button><span id="histProv" class="prov"></span><h2 id="histName"></h2><span id="histModel" title="The model this session is using"></span><span id="histCtx"></span><button id="histMore" type="button" aria-expanded="false" aria-label="More actions" title="More actions">⋯</button><button id="histUpdateApp" class="primary update" hidden><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M8 1.5v8.5M4.5 6.5 8 10l3.5-3.5M2.5 12.5v2h11v-2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg><span></span></button><button id="histRestartApp" class="primary" title="Loads the new version of this app. Your sessions keep running." hidden>Restart to update</button><form id="renameForm" hidden><input id="renameText" aria-label="Session name" maxlength="80" autocomplete="off" placeholder="Leave empty for its original name"><button type="submit" class="primary">Save</button><button type="button" id="renameCancel">Cancel</button></form><button id="histRename">Rename</button><span id="histUsage" class="usage"></span><button id="histRefresh" title="Save progress to the project's notes, clear the chat, then read the notes and carry on">Fresh start</button><button id="histReview" title="Have another model look over this folder's uncommitted changes">Review</button><button id="histFiles" aria-expanded="false">Files changed</button><button id="histTerm">Open in terminal</button><button id="histAdopt" hidden title="Ends the copy in its own terminal and carries on with the same session here">Move into app</button><button id="histEnd">End session</button><button id="histAllow" hidden title="Same as typing /allow-all: stop asking for permission in this session">Allow all</button><button id="histAuto" hidden title="Same as typing /autopilot: let it keep going without you">Autopilot</button></div><div id="previewHandle" class="resizer" role="separator" aria-orientation="vertical" aria-label="Resize the preview. Double-click to reset." tabindex="0" title="Drag to resize. Double-click to reset." hidden></div><div id="histPage"><div id="histDevices" aria-label="Live preview" hidden><section id="printCtl" aria-label="Printer controls" hidden></section></div><div id="histChat"><div id="histHint"></div><div id="histBody"></div>
 <div id="histFoot"><div id="failBox" role="alert" hidden><span id="failText"></span><button id="failNow" type="button">Retry now</button><button id="failReset" type="button" class="primary"></button><button id="failCancel" type="button">Cancel retry</button><button id="failDismiss" type="button">Dismiss</button></div><pre id="screen" hidden></pre><div id="explainBox" hidden><div id="explainHead"><b>What it would do</b><select id="explainBy" aria-label="Who explains permission prompts"><option value="same">Same provider, cheapest</option><option value="auto">Any available</option><option value="claude">Claude Haiku</option><option value="copilot">GitHub Copilot</option><option value="local">Local model only</option><option value="off">Off</option></select></div><div id="explainText" role="status"></div></div><div id="keys"></div><div id="replyErr" role="alert"></div><div id="replySlow" role="status"></div><div id="replyNote"></div><div id="replyDraft" hidden><span id="replyDraftText"></span> <button id="replyDraftClear" type="button">Empty its input box</button></div><div id="queue" hidden></div>
@@ -10620,7 +10643,7 @@ textarea{min-height:110px;resize:vertical}
 <dialog id="newDlg" aria-labelledby="newTitle"><form id="newForm"><h2 id="newTitle">New session</h2>
 <label>Program<select id="newProg"><option value="claude">Claude Code</option><option value="copilot">GitHub Copilot CLI</option><option value="local">Local model</option></select></label>
 <div id="newLocalBox" hidden><label>Model<select id="newLocalModel"></select></label>
-<details id="netModels"><summary>Models over your network</summary><p class="note">Share this computer's models, or use another's. Only the model runs on the other computer: files and commands stay where the session is. What's sent isn't encrypted, so only do this on a network you trust.</p><p id="shareText" class="note"></p><button type="button" id="shareToggle">Share this computer's models</button> <button type="button" id="shareRenew" hidden>New key</button><label>Another computer's address<input id="remoteAddress" autocomplete="off" placeholder="192.168.1.10:8790"></label><label>Its key<input id="remoteKey" type="password" autocomplete="off"></label><button type="button" id="remoteUse">Use its models</button> <button type="button" id="remoteOff" hidden>Stop using them</button><p id="remoteText" class="note" role="status"></p></details><label>Or the path of a .gguf model file<input id="newLocalPath" autocomplete="off" placeholder="Only if it isn't listed above"></label>
+<details id="netModels"><summary>Models over your network</summary><p class="note">Share this computer's models, or use another's. Only the model runs on the other computer: files and commands stay where the session is. What's sent isn't encrypted, so only do this on a network you trust.</p><p id="shareText" class="note"></p><button type="button" id="findModels">Find computers sharing models</button><div id="foundModels"></div><p id="pairText" class="note" role="status"></p><button type="button" id="shareToggle">Share this computer's models</button> <button type="button" id="shareRenew" hidden>New key</button><details><summary>Enter an address or key by hand</summary><button type="button" id="pairByAddress">Pair with the address below</button><label>Another computer's address<input id="remoteAddress" autocomplete="off" placeholder="192.168.1.10:8790"></label><label>Its key<input id="remoteKey" type="password" autocomplete="off"></label><button type="button" id="remoteUse">Use its models</button></details><button type="button" id="remoteOff" hidden>Stop using them</button><p id="remoteText" class="note" role="status"></p></details><label>Or the path of a .gguf model file<input id="newLocalPath" autocomplete="off" placeholder="Only if it isn't listed above"></label>
 
 <div id="newEngine" hidden><p id="newEngineText" class="note"></p><button type="button" id="newEngineGet">Download llama.cpp</button></div><div id="newModelGet" hidden><p id="newModelText" class="note"></p><button type="button" id="newModelDownload"></button></div><details id="newLlama"><summary>llama.cpp settings (every local model)</summary><div id="newLlamaFields"></div><button type="button" id="newLlamaSave">Save settings</button> <span id="newLlamaSaid" class="note"></span></details></div>
 <label>Folder<input id="newCwd" list="cwds" required placeholder="/path/to/project" autocomplete="off"><datalist id="cwds"></datalist></label>
@@ -11680,6 +11703,7 @@ async function refresh(){
   noticeVersion(d);
   noticeRelease(d);
   renderUsage(d.usage);
+  renderPairing(d.pairing||[]);
   renderPrevious(d.previous||[],d.remember!==false);
   // /clear gives a session a new id. Stay on its page rather than leaving it stranded.
   if(histSession&&!cards.has(histSession)){
@@ -11704,6 +11728,24 @@ async function refresh(){
  }catch(e){err.textContent=e.signedOut?'This window isn\u2019t signed in to Bullpen. Close it and open the app again.':'lost connection to claude-monitor; retrying…'}
 }
 let urlChecked=false;
+// Another computer asking to use this one's models: nothing is given to it unless Allow is pressed.
+let pairKey='';
+function renderPairing(list){
+ const key=JSON.stringify(list);
+ if(key===pairKey)return;
+ pairKey=key;
+ const box=$('pairBox');box.hidden=!list.length||onPhoneLink;
+ box.replaceChildren(...list.map(p=>{
+  const row=el('div','pairrow');
+  el('span','',row,p.name+' ('+p.address+') wants to use this computer\u2019s models. Allow it only if it shows the code ');
+  el('b','',row,p.code);
+  for(const [label,allow,cls] of [['Allow',true,'primary'],['Refuse',false,'deny']]){
+   const button=el('button',cls,row,label);button.type='button';
+   button.addEventListener('click',async()=>{button.disabled=true;await post('pair-answer',{id:p.id,allow});refresh()});
+  }
+  return row;
+ }));
+}
 async function poll(){await refresh();if(!urlChecked&&cards.size){urlChecked=true;openFromUrl()}setTimeout(poll,2000)}
 let histPid=null,histSession=null,histRev=null,keysFor=null,histFollow=true,histLimit=400,histScrollTo=null,histCwd='',lastChanges=null,toolFull=new Map();
 async function post(path,body){
@@ -13090,7 +13132,7 @@ async function loadLocal(){
 }
 function showNetwork(d){
  const s=d.share,r=d.remote;
- $('shareText').textContent=s.on?'Shared. On the other computer enter address '+(s.address||'(no network found)')+' and key '+s.key:'Not shared.';
+ $('shareText').textContent=s.on?'Shared. On the other computer press Find computers. If it isn\u2019t found, pair by address: '+(s.address||'(no network found)')+'. Its request appears at the top of this window.':'Not shared.';
  $('shareToggle').textContent=s.on?'Stop sharing':'Share this computer\u2019s models';
  $('shareToggle').dataset.action=s.on?'off':'on';
  $('shareRenew').hidden=!s.on;
@@ -13103,6 +13145,32 @@ async function netPost(path,body){
  $('remoteText').textContent=d.error||(typeof d.message==='string'?d.message:'');
  loadLocal();
 }
+let pairTimer=0;
+async function pairWith(address,name){
+ clearTimeout(pairTimer);
+ const d=await post('pair-start',{address});
+ if(d.error){$('pairText').textContent=d.error;return}
+ $('pairText').textContent='Waiting. On '+name+', check it shows the code '+d.message.code+' and press Allow.';
+ const check=async()=>{
+  const r=await post('pair-check',{});
+  if(r.error){$('pairText').textContent=r.error;return}
+  if(r.message.state==='waiting'){pairTimer=setTimeout(check,2000);return}
+  $('pairText').textContent=r.message.message;loadLocal();
+ };
+ pairTimer=setTimeout(check,2000);
+}
+$('findModels').addEventListener('click',async()=>{
+ $('foundModels').replaceChildren();$('pairText').textContent='Looking\u2026';
+ const d=await post('find-models',{});
+ const list=d.message||[];
+ $('pairText').textContent=d.error||(list.length?'':'None found. Check sharing is on there, or pair by address below.');
+ $('foundModels').replaceChildren(...list.map(c=>{
+  const button=el('button','',null,'Connect to '+c.name+' ('+c.address+')');button.type='button';
+  button.addEventListener('click',()=>pairWith(c.address,c.name));
+  return button;
+ }));
+});
+$('pairByAddress').addEventListener('click',()=>pairWith($('remoteAddress').value,$('remoteAddress').value));
 $('shareToggle').addEventListener('click',()=>netPost('/api/sessions/share-models',{action:$('shareToggle').dataset.action}));
 $('shareRenew').addEventListener('click',()=>netPost('/api/sessions/share-models',{action:'renew'}));
 $('remoteUse').addEventListener('click',()=>netPost('/api/sessions/remote-models',{address:$('remoteAddress').value,key:$('remoteKey').value}));
@@ -13933,7 +14001,7 @@ def run_web(monitor, port, open_browser, app_browser_command=None, browser_pid=N
                 self.send_json(200, {"code": code})
                 return
             action = POST_ROUTES.get(self.path)
-            if self.on_phone and action in (set_phone, share_models, use_remote_models, install_engine, install_ffmpeg, install_model, open_changed_file, save_llama_settings):
+            if self.on_phone and action in (set_phone, share_models, use_remote_models, pair_start, pair_check, pair_answer, find_shared_models, install_engine, install_ffmpeg, install_model, open_changed_file, save_llama_settings):
                 self.respond(403, "text/plain", b"forbidden")  # Only this computer turns phone access on or installs programs.
                 return
             if not action:
