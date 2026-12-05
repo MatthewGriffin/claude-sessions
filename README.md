@@ -108,7 +108,8 @@ Copilot and local sessions on this computer (not tools' output), newest first. R
 
 **A task in its own worktree:** tick **In its own git worktree** in New session, and the session works on a new branch
 `bullpen/<name>` in a folder beside the project, so two sessions don't overwrite each other. Bullpen never removes
-it: merge the branch, then `git worktree remove` it.
+it: merge the branch, then `git worktree remove` it. Once it's removed, a local session carries on in the project's
+own folder; for a Claude or Copilot session, which can't change folder, Bullpen offers to start one there and ends the old.
 
 **Second opinion:** **Review** on an open session has Claude, Copilot or a local model look over that folder's
 uncommitted changes. You see which files would be sent first. The reviewer also gets the names in the project's top

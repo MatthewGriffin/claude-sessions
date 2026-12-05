@@ -6837,6 +6837,30 @@ class ReviewProgressTests(unittest.TestCase):
         self.assertNotIn("p", app.review_progress)
 
 
+class RemovedWorktreeTests(unittest.TestCase):
+    def test_a_session_moves_back_to_the_project_its_worktree_came_from(self):
+        local = app.bullpen_local
+        root = os.path.realpath(tempfile.mkdtemp(dir=CONFIG))
+        project = os.path.join(root, "game")
+        os.makedirs(os.path.join(project, ".git"))
+        gone = os.path.join(root, "game-wt-worktree-test")
+        self.assertEqual(local.worktree_home(gone), project)
+        self.assertEqual(local.worktree_home(os.path.join(gone, "missing")), project)
+        self.assertEqual(local.worktree_home(project), "")
+        self.assertEqual(local.worktree_home(os.path.join(root, "other-wt-x")), "")
+        agent = local.Agent.__new__(local.Agent)
+        agent.__dict__.update(id="m", folder=tempfile.mkdtemp(dir=CONFIG), about={"cwd": gone})
+        events = []
+        with mock.patch.object(local, "append_event", lambda i, kind, **f: events.append({"type": kind, **f})):
+            self.assertTrue(agent.move_home())
+            self.assertFalse(agent.move_home())
+        self.assertEqual(agent.about["cwd"], project)
+        note = local.conversation([*events, {"type": "user", "text": "go"}])[-1]["content"]
+        self.assertIn(project, note)
+        os.makedirs(gone)
+        self.assertEqual(local.worktree_home(gone), "")
+
+
 class LocalSkillTests(unittest.TestCase):
     def test_listed_briefly_and_read_when_asked_for(self):
         local = app.bullpen_local

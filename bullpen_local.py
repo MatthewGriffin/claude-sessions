@@ -2244,6 +2244,20 @@ def all_sessions():
         return []
 
 
+def worktree_home(cwd):
+    """For a folder that has gone and was a task's worktree (<project>-wt-<name>): the same place in the project it was
+    made from, if that is still there. Else ""."""
+    cwd = str(cwd or "")
+    match = re.match(r"^(.+?)-wt-[a-z0-9-]+(?=[/\\]|$)(.*)$", cwd)
+    if not match or os.path.isdir(cwd):
+        return ""
+    project, inner = match[1], match[2].strip("/\\")
+    if not os.path.exists(os.path.join(project, ".git")):
+        return ""
+    folder = os.path.join(project, inner) if inner else project
+    return folder if os.path.isdir(folder) else project
+
+
 def live_sessions():
     """The sessions with an agent running, as the app lists sessions."""
     found = []
@@ -2710,6 +2724,9 @@ def conversation(events):
             pictures = [f["picture"] for f in event.get("files") or [] if "picture" in f]
             messages.append({"role": "user", "content": f"{changed}{sent}", **({"pictures": pictures} if pictures else {})})
             changed = ""
+        elif kind == "moved":
+            changed += (f"(Note from Bullpen: the folder {event.get('was', '')} was removed, so the project folder is now "
+                        f"{event.get('cwd', '')}. Use paths there.)\n\n")
         elif kind == "mode":
             changed += (f"(Note from Bullpen: what you may do has changed to \"{MODES.get(event.get('mode'), '')}\". Your "
                        "instructions are up to date; ignore anything said earlier about what you can't do.)\n\n")
@@ -3267,6 +3284,16 @@ class Agent:
             kept.append(item)
         return kept
 
+    def move_home(self):
+        """If the session's worktree has been removed, carry on in the project it was made from. Returns whether it moved."""
+        home = worktree_home(self.about["cwd"])
+        if not home:
+            return False
+        gone, self.about["cwd"] = self.about["cwd"], home
+        write_json(os.path.join(self.folder, "meta.json"), self.about)
+        append_event(self.id, "moved", was=gone, cwd=home)
+        return True
+
     def answer(self, message, files_attached=(), advice=False):
         files_attached = self.keep_pictures(files_attached)
         if any("picture" in f for f in files_attached) and not can_see(self.about["model"]):
@@ -3277,6 +3304,7 @@ class Agent:
         # Advice passed on from another model is not the user asking: nothing in it approves anything.
         self.message = "" if advice else message  # The user's own words, which are all that can approve anything unasked.
         self.set_state("working")
+        self.move_home()
         files = Files(self.about["cwd"], self.permit_folder, self.about.get("folders", []), page_size(self.context_limit),
                       os.path.join(self.folder, "attached") if getattr(self, "folder", None) else None)
         compacted = False
@@ -3287,6 +3315,7 @@ class Agent:
                   web=web_instructions())
                   + project_instructions(files.root) + memory_notes(files.root) + skill_list() + named_paths(message)}
         base_system = system["content"]
+        gone_root = files.root
         asked = {}
         repeats = 0
         untested, changed_tests, test_runs = False, set(), 0
@@ -3314,6 +3343,10 @@ class Agent:
                         if summaries > MAX_COMPACTIONS:
                             raise ModelError("The conversation filled up and was summarised too many times for one message, so it "
                                              "was stopped. Try a narrower request.")
+                if not os.path.isdir(files.root) and self.move_home():  # Its own command removed the worktree.
+                    files = Files(self.about["cwd"], self.permit_folder, self.about.get("folders", []), files.page, files.attached)
+                    system["content"] = base_system = base_system.replace(gone_root, files.root)
+                    gone_root = files.root
                 # In the instructions, so it stays in view through summaries. Read each round: it can change meanwhile.
                 for item in take_inbox(self.id, only=("set",)):
                     self.apply(item)
