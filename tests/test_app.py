@@ -6633,6 +6633,16 @@ class PeerMessageTests(unittest.TestCase):
         self.assertFalse(reader._agent_messages("just words"))
 
 
+class ChatDiffTests(unittest.TestCase):
+    def test_an_edits_lines_are_shown_and_a_long_one_is_cut(self):
+        self.assertIsNone(app.edit_diff("plain output"))
+        result = {"filePath": "/p/a.py", "type": "update",
+                  "structuredPatch": [{"oldStart": 1, "newStart": 1, "lines": ["-old", "+new"] * 150}]}
+        diff = app.edit_diff(result)
+        self.assertEqual((diff["added"], diff["removed"], diff["omittedLines"]), (150, 150, 100))
+        self.assertEqual(diff["hunks"][0]["lines"][:2], ["-old", "+new"])
+
+
 class LocalSkillTests(unittest.TestCase):
     def test_listed_briefly_and_read_when_asked_for(self):
         local = app.bullpen_local

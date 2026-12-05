@@ -3780,6 +3780,27 @@ def note_file_change(files, result):
             kept += min(room, len(lines))
 
 
+MAX_CHAT_DIFF_LINES = 200  # Of one edit, shown in the chat. Files changed has more.
+
+
+def edit_diff(result):
+    """One edit's lines for the chat, as the Files changed tab holds them, or None if the result isn't an edit."""
+    files = {}
+    note_file_change(files, result)
+    if not files:
+        return None
+    change = next(iter(files.values()))
+    room, hunks = MAX_CHAT_DIFF_LINES, []
+    for hunk in change["hunks"]:
+        lines = [history_text(line, 500) for line in hunk["lines"][:room]]
+        if lines:
+            hunks.append({"newStart": hunk["newStart"], "lines": lines})
+        room -= len(lines)
+    shown = sum(len(hunk["lines"]) for hunk in hunks)
+    total = sum(len(hunk["lines"]) for hunk in change["hunks"]) + change["omittedLines"]
+    return {"added": change["added"], "removed": change["removed"], "hunks": hunks, "omittedLines": total - shown}
+
+
 def git_uncommitted(cwd):
     """Everything git sees as uncommitted in the repository holding `cwd`, or None if there's no answer."""
     # This repeats while a session page is open, beside sessions that may be running git themselves.
@@ -4171,6 +4192,9 @@ class HistoryReader:
         if "question" in message:
             message["answers"] = given_answers(message["question"], entry.get("toolUseResult"), text, message["error"])
         note_file_change(self.turn["files"], entry.get("toolUseResult"))
+        diff = edit_diff(entry.get("toolUseResult"))
+        if diff:
+            message["diff"] = diff
 
     def _command_run(self, text, entry):
         if self.is_subagent:
@@ -5304,6 +5328,9 @@ class LocalHistoryReader(HistoryReader):
                 self.changed_turn = self.turn
             tool["message"].update(pending=False, result=preview(result), error=bool(event.get("failed")),
                                    done=round(self.entry_at, 1), more=tool["message"]["more"] or len(result) > HISTORY_TOOL_TEXT)
+            diff = edit_diff(event.get("change"))
+            if diff:
+                tool["message"]["diff"] = diff
         elif kind == "tests":
             command = clean(str(event.get("command", "")))
             if not event.get("ran"):
@@ -10412,6 +10439,7 @@ html:has(#hist[open]){overflow:hidden}
 .add{color:var(--busy)}.del{color:var(--bad)}.newfile{color:var(--warn);font-size:12px;margin-left:8px}
 .gitfile{display:flex;justify-content:space-between;gap:10px;font-size:13px;overflow-wrap:anywhere}
 .gitstatus{color:var(--dim);font-size:12px;white-space:nowrap}
+.tool .diff{max-height:50vh;overflow:auto}
 .diff{margin:0;padding:6px 0;background:#14161f;font-size:12px;border-top:1px solid var(--line)}
 .diff div{white-space:pre-wrap;overflow-wrap:anywhere;padding:0 10px;min-height:1.45em}
 .diff .l-add{background:#1d3129;color:#a8e6c4}.diff .l-del{background:#3d2022;color:#f5b5b3}.diff .l-hunk{color:#7f93c9;background:#1c2233}
@@ -11934,7 +11962,17 @@ function toolDetailsRow(m,open,agent){
  // A session that ended mid-call never records a result, so this also needs it to be busy.
  const live=cards.get(histSession)&&cards.get(histSession).session;
  if(m.pending&&(agent?agent.state==='working':live&&live.status!=='idle'))el('span','trunning',summary,'running');
- el('pre','tinput',d,m.input);
+ if(m.diff){
+  // An edit as the lines it removed and added, not the arguments it was asked for with.
+  const count=el('span','count',summary);el('span','add',count,' +'+m.diff.added);count.append(' ');el('span','del',count,'-'+m.diff.removed);
+  const box=el('div','diff',d);
+  for(const h of m.diff.hunks){
+   el('div','l-hunk',box,'@@ line '+h.newStart+' @@');
+   for(const line of h.lines)el('div',line[0]==='+'?'l-add':line[0]==='-'?'l-del':'',box,line);
+  }
+  if(m.diff.omittedLines)el('div','l-hunk',box,m.diff.omittedLines+' more lines not shown (see Files changed)');
+ }
+ el('pre','tinput',d,m.input).hidden=!!m.diff;
  el('pre','tresult',d,m.result);
  const full=toolFull.get(m.id);
  if(full)applyToolDetails(d,full);
