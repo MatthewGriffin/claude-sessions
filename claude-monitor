@@ -973,6 +973,16 @@ SESSION_FILE_STATUS = {"idle": "idle", "busy": "busy", "shell": "busy", "waiting
 helper_pids = set()  # Claude Code processes this app runs for itself, such as context checks: not sessions.
 
 
+# The folder each of Bullpen's own runs of Claude or Copilot starts in: a review, or an explanation of a prompt.
+HELPER_FOLDER = "bullpen-helper-"
+
+
+def is_helper_run(session):
+    """Whether a listed session is one of those runs. Its process id isn't enough: another copy of the app may have
+    started it, and `claude agents` lists it by its folder all the same."""
+    return os.path.basename(str(session.get("cwd") or "").rstrip("/\\")).startswith(HELPER_FOLDER)
+
+
 def read_session_files():
     """{pid: contents} of Claude Code's own file for each running session, or None if they can't be read."""
     try:
@@ -1044,7 +1054,7 @@ class Monitor:
             for session in listed:
                 entry = (files or {}).get(session.get("pid")) or {}
                 session["fileStatus"] = entry.get("status") if entry.get("sessionId") == session.get("sessionId") else None
-            self.sessions = listed
+            self.sessions = [s for s in listed if not is_helper_run(s)]
             names = read_names()
             for session in self.sessions:
                 session["name"] = clean(names.get(session["sessionId"], "")) or session.get("name")
@@ -6677,7 +6687,7 @@ def review_changes(cwd):
 def run_reviewer(session_id, review, command, text):
     """Ask Claude or Copilot, with no tools, from an empty folder so that no project's settings apply."""
     try:
-        with tempfile.TemporaryDirectory() as folder:
+        with tempfile.TemporaryDirectory(prefix=HELPER_FOLDER) as folder:
             process = subprocess.Popen(command, cwd=folder, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                        text=True, encoding="utf-8", errors="replace", creationflags=0x08000000 if WINDOWS else 0)
             helper_pids.add(process.pid)
@@ -6825,7 +6835,7 @@ def explain_with(name, text, model=""):
 
 
 def run_explainer(command, sent):
-    with tempfile.TemporaryDirectory() as folder:
+    with tempfile.TemporaryDirectory(prefix=HELPER_FOLDER) as folder:
         process = subprocess.Popen(command, cwd=folder, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                    text=True, encoding="utf-8", errors="replace", creationflags=0x08000000 if WINDOWS else 0)
         helper_pids.add(process.pid)

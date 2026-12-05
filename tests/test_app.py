@@ -6674,6 +6674,14 @@ class ChatDiffTests(unittest.TestCase):
         self.assertEqual(diff["hunks"][0]["lines"][:2], ["-old", "+new"])
 
 
+class HelperRunTests(unittest.TestCase):
+    def test_bullpens_own_runs_are_not_listed_as_sessions(self):
+        self.assertTrue(app.is_helper_run({"cwd": "/tmp/bullpen-helper-ab12"}))
+        self.assertTrue(app.is_helper_run({"cwd": "C:/Temp/bullpen-helper-ab12/"}))
+        for cwd in ("/home/me/project", "/tmp/tmpabc", "", None):
+            self.assertFalse(app.is_helper_run({"cwd": cwd}), cwd)
+
+
 class LocalSkillTests(unittest.TestCase):
     def test_listed_briefly_and_read_when_asked_for(self):
         local = app.bullpen_local
