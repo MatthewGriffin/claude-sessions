@@ -119,8 +119,8 @@ review folds away. A later review is given the earlier ones, says which of their
 from the same commit as the first, so fixes you've committed since are still seen.
 **Send its reply to the reviewer** puts the session's answer (which you can edit first) back to the same reviewer, which
 says for each disputed point whether it drops it or still sees a problem. Each step happens only when you press it, and
-neither is offered while the session is working or waiting for you. Each review shows only its next step: send it,
-then send the reply back, and then nothing more.
+neither is offered while the session is working or waiting for you. Only the latest review offers a step, and only its
+next one: send it, then send the reply back.
 
 **Usage** is shown in the session you have open, not in the bar at the top: a Claude session shows the
 account's 5-hour and 7-day limits, and a Copilot session shows what it has used itself (AI credits, requests,

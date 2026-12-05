@@ -6729,7 +6729,11 @@ class ReviewReplyTests(unittest.TestCase):
             self.assertFalse(app.reply_to_reviewer(None, {"id": "s", "review": "1", "text": " "})[0])
             self.assertFalse(app.reply_to_reviewer(None, {"id": "s", "review": "2", "text": "no"})[0])
             self.assertTrue(app.reply_to_reviewer(idle, {"id": "s", "review": "1", "text": "It is closed on line 9"})[0])
-            self.assertIn("already", app.reply_to_reviewer(idle, {"id": "s", "review": "1", "text": "again"})[1])
+            app.save_review("s", {"id": "2", "reviewer": "claude", "model": "opus", "effort": "", "state": "done", "text": "ok", "at": 3})
+            self.assertIn("newer", app.reply_to_reviewer(idle, {"id": "s", "review": "1", "text": "again"})[1])
+            self.assertIn("newer", app.send_review(types.SimpleNamespace(cached={"sessions": [{"id": "s"}]}), {"id": "s", "review": "1"})[1])
+            app.save_review("s", {"id": "2", "reviewer": "claude", "state": "failed", "text": "", "at": 3})
+            self.assertTrue(app.reply_to_reviewer(idle, {"id": "s", "review": "1", "text": "once more"})[0])
         request, (review, reply) = started[0]
         self.assertEqual((request["reviewer"], request["model"], request["effort"]), ("claude", "opus", "high"))
         text = app.reply_to_review_text(review, reply, 1000)
