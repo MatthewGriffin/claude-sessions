@@ -4664,10 +4664,18 @@ class CopilotStartOptionTests(unittest.TestCase):
         _, command = self.start(model="gpt-5.6-luna")
         self.assertEqual(command[command.index("--model") + 1], "gpt-5.6-luna")
 
-    def test_auto_and_nothing_leave_the_choice_to_copilot(self):
-        for model in ("", "auto"):
-            _, command = self.start(model=model)
-            self.assertNotIn("--model", command)
+    def test_nothing_leaves_the_saved_default_and_auto_is_asked_for(self):
+        _, command = self.start(model="")
+        self.assertNotIn("--model", command)
+        _, command = self.start(model="auto")
+        self.assertEqual(command[command.index("--model") + 1], "auto")
+
+    def test_effort_is_passed_on_and_checked(self):
+        _, command = self.start(effort="high")
+        self.assertIn("--effort=high", command)
+        for request in ({"effort": "huge"}, {"model": "auto:fastest"}):
+            result, command = self.start(**request)
+            self.assertEqual((result[0], command), (False, None), request)
 
     def test_a_local_models_id_is_allowed_and_nothing_a_command_line_could_misread(self):
         _, command = self.start(model="hf.co/mmnga/Qwen3-4B-Thinking-2507-gguf:Q4_K_M")

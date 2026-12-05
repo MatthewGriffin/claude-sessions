@@ -79,6 +79,10 @@ its model, context and mode, the conversation, the files it changed, its subagen
 running in the background. `copilot` must be on your PATH to start or resume sessions from the app. Copilot's
 log format and screen are internal, so fields may go blank after an update.
 
+**Copilot's model** is picked in New session: your saved default, Auto (or its efficiency, balance or intelligence
+tier), any model GitHub lists for the CLI, or an id you type; and an effort level. For **Copilot Fusion**, type `/model`
+in the session and pick it there, as GitHub documents no way to ask for it when starting.
+
 **Search past conversations** with the box by **Previous sessions**: it looks through what was said in Claude,
 Copilot and local sessions on this computer (not tools' output), newest first. Results in that list can be resumed.
 
