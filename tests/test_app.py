@@ -6464,6 +6464,18 @@ class WorktreeAndReviewTests(unittest.TestCase):
         self.assertIn("Not fixed", text)
         self.assertEqual(app.earlier_reviews_text([], 1000), "")
 
+    def test_a_project_with_nothing_committed_yet_is_all_new(self):
+        project = tempfile.mkdtemp(dir=CONFIG)
+        app.git(project, "init", "-q")
+        for name, text in (("staged.py", "first\n"), ("loose.py", "other\n")):
+            with open(os.path.join(project, name), "w") as handle:
+                handle.write(text)
+        app.git(project, "add", "staged.py")
+        diff, files, problem = app.review_changes(project)
+        self.assertEqual((sorted(files), problem), (["loose.py", "staged.py"], ""))
+        self.assertNotIn("fatal", diff)
+        self.assertIn("first", diff)
+
     def test_changes_and_new_files_are_reviewed_but_not_hidden_ones(self):
         self.assertTrue(app.review_changes(self.project)[2])
         self.put("a.py", "two\n")
