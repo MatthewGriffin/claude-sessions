@@ -6174,6 +6174,32 @@ class LocalTestRunTests(unittest.TestCase):
         self.assertEqual(runs[0]["changedTests"], ["tests/test_a.py"])
         self.assertIn("boom", replies[2][-1]["content"])
 
+    def test_writing_what_is_already_there_is_not_progress(self):
+        local = app.bullpen_local
+        root = os.path.realpath(tempfile.mkdtemp(dir=CONFIG))
+        with open(os.path.join(root, "a.txt"), "wb") as handle:
+            handle.write(b"same")
+        agent = local.Agent.__new__(local.Agent)
+        agent.__dict__.update(id="w", folder=tempfile.mkdtemp(dir=CONFIG), mode="all", context=0, context_limit=32000,
+                              thought=[], partial=[], about={"cwd": root, "model": "m.gguf"})
+        events, asked = [], []
+
+        def ask(messages, tools=True):
+            asked.append(tools)
+            if not tools:
+                return "Stuck.", [], {}
+            arguments = json.dumps({"path": "a.txt", "content": "same"})
+            return "Writing.", [{"id": str(len(asked)), "name": "write_file", "arguments": arguments}], {}
+
+        agent.ask, agent.set_state, agent.beat, agent.check_stop = ask, lambda state: None, lambda: None, lambda: None
+        with mock.patch.object(local, "append_event", lambda i, kind, **f: events.append({"type": kind, **f})), \
+                mock.patch.object(local, "read_events", lambda path: events):
+            agent.answer("improve a.txt")
+        results = [e["result"] for e in events if e["type"] == "tool"]
+        self.assertTrue(results[0].startswith("Nothing changed"), results)
+        self.assertEqual(asked[-1], False)
+        self.assertLessEqual(len(asked), 5)
+
     def test_a_model_that_keeps_repeating_itself_loses_its_tools(self):
         local = app.bullpen_local
         agent = local.Agent.__new__(local.Agent)

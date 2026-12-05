@@ -2649,6 +2649,10 @@ class Agent:
                 return {"result": result + note, "failed": failed, "ran": True}
             plan = files.plan_write if name == "write_file" else files.plan_edit
             full, before, after = plan(**arguments)
+            if before == after:
+                # Said as a failure: "Changed" would tell the model it is getting somewhere, and it writes it again.
+                return {"result": f"Nothing changed: {files.shown(full)} already holds exactly that. Don't send it again. Either "
+                                  "make a different change, or say that the work is done.", "failed": True, "unchanged": True}
             change = change_record(full, before, after)
             note = ""
             # A project's instructions shape every later session, so changing them is always shown first, in every mode.
@@ -2796,6 +2800,7 @@ class Agent:
                     elif call["name"] in ("write_file", "edit_file", "run_command"):
                         done = self.act(files, call["name"], call["arguments"])
                         done.pop("ran", None)
+                        repeats += bool(done.pop("unchanged", False))
                         if "change" in done:
                             untested = True
                             path = files.shown(done["change"]["filePath"]).replace("\\", "/")
