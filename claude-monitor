@@ -5532,6 +5532,7 @@ def local_commands():
               ("web", "[on|off]", "Let local sessions open web pages and search, or not", []),
               ("websearch", "[address|off]", "Search the web through your own SearXNG server", []),
               ("schedule", "[interval task|off n]", "Run a read-only check on a timer", []),
+              ("reset", "", "Put llama.cpp, reply and tool-limit settings back to defaults", []),
               ("rounds", "[number]", "How many times it can use tools for one message", []),
               ("llama", "[setting value]", "llama.cpp settings, kept for every local session", [
                   {"value": key, "description": text} for key, text in [*((k, v[0]) for k, v in bullpen_local.LLAMA_SETTINGS.items()),
@@ -5592,6 +5593,10 @@ def local_command(monitor, session, name, value):
             return True, "Web access is on for local sessions: they can open pages, and search if /websearch has a server."
         return True, ("Web access is off for every local session: no pages and no searches. A command you allow can still use "
                       "the network.")
+    if name == "reset":
+        was = bullpen_local.reset_settings()
+        return True, (f"Back to the defaults, for every local session. They were: {was}." if was
+                      else "Everything is already at its default.")
     if name == "rounds":
         if not value:
             return True, f"Each message can use tools {bullpen_local.tool_rounds()} times. To change: /rounds 200"

@@ -1061,6 +1061,19 @@ def llama_values():
     return values
 
 
+# What /reset puts back: how models are loaded and answer. Not where they are, nor what may be reached or shared.
+TUNING_SETTINGS = (*LLAMA_SETTINGS, *REPLY_SETTINGS, "tool_rounds")
+
+
+def reset_settings():
+    """Put the tuning settings back to their defaults. Returns what they were, as text, or "" if none was set."""
+    saved = read_json(SETTINGS_FILE, {}) or {}
+    was = [f"{key} {saved.pop(key)}" for key in TUNING_SETTINGS if key in saved]
+    if was:
+        write_json(SETTINGS_FILE, saved)
+    return ", ".join(was)
+
+
 def reply_options():
     """What each request to the model carries from the settings."""
     values = llama_values()
@@ -1456,7 +1469,13 @@ class Manager:
         if self.process and self.process.poll() is not None:
             code = self.process.returncode
             what = "stopped" if self.ready else "couldn't load the model"
-            self.fail(self.model, f"llama.cpp {what} (exit code {code}). {self.log_tail()}".strip())
+            why = f"llama.cpp {what} (exit code {code}). {self.log_tail()}".strip()
+            # A crash may be the settings' doing, so they go back to the defaults. Being asked to stop is not one.
+            was = reset_settings() if code not in (0, -signal.SIGINT, -signal.SIGTERM) else ""
+            if was:
+                why += (f"\nThe settings have been reset to their defaults in case they caused this. They were: {was}. "
+                        "Send your message again; set any of them again with /llama or /rounds.")
+            self.fail(self.model, why)
         elif self.process and not self.ready:
             if healthy(self.port, self.key):
                 self.ready = True

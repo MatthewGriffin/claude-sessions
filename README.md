@@ -229,6 +229,9 @@ the model, `/compact` and `/clear` wait until it's idle.
   run is a new **Plan only** session, and anything needing your approval waits for you. A run is skipped if a local
   session is working or waiting, or the graphics card is busy (read on Linux for AMD cards, and from `nvidia-smi`;
   other cards aren't checked). They run only while Bullpen is running. Only you can add one.
+- **Settings are kept:** what you set with `/llama` and `/rounds` is saved and applies to every local session, now
+  and later. `/reset` puts them back to their defaults, and so does llama.cpp crashing (the message says what they
+  were). Model folders, web, search and sharing settings are left as they are.
 - **Tool limit:** a message can use tools up to 100 times, then it stops; send "continue" to carry on. `/rounds 200`
   changes it (10 to 1000, or `auto`).
 - **Loops:** a model that goes on repeating a request after being refused three times loses its tools for that reply,

@@ -6200,6 +6200,27 @@ class LocalTestRunTests(unittest.TestCase):
         self.assertEqual(asked[-1], False)
         self.assertLessEqual(len(asked), 5)
 
+    def test_settings_are_kept_until_reset_and_a_crash_resets_them(self):
+        local = app.bullpen_local
+        folder = tempfile.mkdtemp(dir=CONFIG)
+        path = os.path.join(folder, "s.json")
+        with mock.patch.object(local, "BASE", folder), mock.patch.object(local, "SETTINGS_FILE", path):
+            local.write_json(path, {"search_url": "http://pi:8888", "web": False, "model_folders": ["/m"]})
+            self.assertTrue(local.save_llama({"reply_tokens": "9000", "context": "64000"})[0])
+            self.assertEqual(local.llama_values()["reply_tokens"], 9000)
+            self.assertIn("reply_tokens 9000", local.reset_settings())
+            self.assertEqual(local.read_json(path), {"search_url": "http://pi:8888", "web": False, "model_folders": ["/m"]})
+            self.assertEqual(local.reset_settings(), "")
+            for code, reset in ((-15, False), (134, True)):
+                local.save_llama({"threads": "8"})
+                manager = local.Manager()
+                manager.process, manager.model = types.SimpleNamespace(poll=lambda: code, returncode=code), "m"
+                manager.stop, manager.save = lambda: setattr(manager, "process", None), lambda: None
+                with mock.patch.object(local, "leases", lambda: {}):
+                    manager.step()
+                self.assertEqual(local.llama_values()["threads"] is None, reset, code)
+                self.assertEqual("reset to their defaults" in manager.errors["m"][1], reset)
+
     def test_the_tool_limit_can_be_changed(self):
         local = app.bullpen_local
         folder = tempfile.mkdtemp(dir=CONFIG)
