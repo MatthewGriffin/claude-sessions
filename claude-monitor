@@ -6665,6 +6665,8 @@ def reply_to_reviewer(monitor, request):
         return False, "That review is no longer here."
     if not reply:
         return False, "Write the reply to send."
+    if still_working(monitor, session_id):
+        return False, STILL_WORKING
     if len(reply.encode()) > MAX_REPLY_BYTES:
         return False, "That reply is too long."
     # The same reviewer. A local one is kept by its name.
@@ -6860,6 +6862,16 @@ def start_review(monitor, request, answering=None):
     return True, "Reviewing."
 
 
+STILL_WORKING = "The session is still working or waiting for you. Wait until it's idle."
+
+
+def still_working(monitor, session_id):
+    """Whether a session is in the middle of something, asked afresh. A review sent then would land mid-task, and a
+    reply sent back would be half an answer about half-made changes."""
+    session = monitor.current(session_id)
+    return bool(session) and session.get("status") != "idle"
+
+
 def send_review(monitor, request):
     """Give a finished review to the session it is of, when the user asks. It approves nothing there."""
     session_id = str(request.get("id", ""))
@@ -6867,6 +6879,8 @@ def send_review(monitor, request):
     review = next((r for r in session_reviews(session_id) if r["id"] == request.get("review") and r["state"] == "done"), None)
     if not session or not review:
         return False, "That review or its session is no longer here."
+    if still_working(monitor, session_id):
+        return False, STILL_WORKING
     text = ("Here is a second-opinion review of the uncommitted changes, from another model, which I'm passing to you. Check "
             "each point before acting on it, fix the ones that are real, and say which you disagree with.\n\n" + review["text"])
     text = text.encode()[:MAX_REPLY_BYTES - 100].decode("utf-8", "ignore")
@@ -11140,17 +11154,17 @@ async function loadReviews(){
   if(r.reply){const said=el('details','',row);el('summary','',said,'The reply it was sent');el('pre','',said,r.reply)}
   if(r.text||r.state==='running')el('pre','said',row,r.text||'').hidden=!r.text;
   if(r.state==='done'){
-   const send=el('button','',row,'Send to this session\u2026');send.type='button';
+   const send=el('button','needsidle',row,'Send to this session\u2026');send.type='button';
    send.addEventListener('click',async()=>{
     if(!await ask('Send this review to the session, for it to work on? Its usual permission prompts still apply.',{yes:'Send it'}))return;
     const out=await fetch('/api/sessions/review-send',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id,review:r.id})});
     const d=await out.json().catch(()=>({error:'Unexpected response.'}));
-    send.textContent=out.ok?'Sent':d.error||'Not sent';send.disabled=out.ok;
+    send.textContent=out.ok?'Sent':d.error||'Not sent';send.disabled=out.ok;if(out.ok)send.dataset.done='1';
    });
    // The other way: what the session answered goes back to this reviewer, once you've seen it.
-   const back=el('button','',row,'Send its reply to the reviewer\u2026');back.type='button';
+   const back=el('button','needsidle',row,'Send its reply to the reviewer\u2026');back.type='button';
    back.addEventListener('click',async()=>{
-    back.disabled=true;
+    back.disabled=true;back.dataset.done='1';  // Until its box is closed.
     let last='';
     try{
      const h=await (await fetch('/api/history?id='+encodeURIComponent(id)+'&limit=60',{cache:'no-store'})).json();
@@ -11159,9 +11173,9 @@ async function loadReviews(){
     const form=el('div','reviewreply',row);
     el('div','note',form,'The session\u2019s latest message. Edit it or add your own view; only this goes back, with the current changes.');
     const box=el('textarea','',form);box.value=last;box.rows=8;
-    const go=el('button','primary',form,'Send to the reviewer');go.type='button';
+    const go=el('button','primary needsidle',form,'Send to the reviewer');go.type='button';
     const cancel=el('button','',form,'Cancel');cancel.type='button';
-    cancel.addEventListener('click',()=>{form.remove();back.disabled=false});
+    cancel.addEventListener('click',()=>{form.remove();delete back.dataset.done;back.disabled=false;lockReviewButtons()});
     go.addEventListener('click',async()=>{
      go.disabled=true;
      const out=await fetch('/api/sessions/review-reply',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id,review:r.id,text:box.value})});
@@ -11174,7 +11188,16 @@ async function loadReviews(){
   return row;
  }));
  for(const r of list)if(r.state==='running')showProgress(r);
+ lockReviewButtons();
  layoutPreview();
+}
+// Neither way is open while the session is working or waiting: it would land mid-task, or answer half-made changes.
+function lockReviewButtons(){
+ const c=cards.get(histSession),busy=!c||c.session.status!=='idle';
+ for(const b of $('reviewsBox').querySelectorAll('button.needsidle')){
+  b.disabled=busy||!!b.dataset.done;
+  b.title=busy?'Wait until the session is idle':'';
+ }
 }
 // A running review: what it's doing, for how long, and what it has written, updated where it stands.
 function showProgress(r){
@@ -12059,6 +12082,7 @@ function localFoot(s){
 }
 function updateFoot(s){
  loadReviews();
+ lockReviewButtons();
  showExplanation(s);
  renderQueue(s);
  renderFailure(s);

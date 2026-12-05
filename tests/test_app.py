@@ -6495,7 +6495,12 @@ class ReviewRecordTests(unittest.TestCase):
             app.save_review("s", {"id": "1", "reviewer": "claude", "state": "done", "text": "fix a.py", "at": 1})
             app.save_review("s", {"id": "2", "reviewer": "claude", "state": "running", "text": "", "at": 2})
             self.assertEqual([r["state"] for r in app.session_reviews("s")], ["done", "failed"])
-            monitor = types.SimpleNamespace(cached={"sessions": [{"id": "s", "provider": "local"}]})
+            session = {"id": "s", "provider": "local", "status": "busy"}
+            monitor = types.SimpleNamespace(cached={"sessions": [session]}, current=lambda session_id: session)
+            self.assertIn("still working", app.send_review(monitor, {"id": "s", "review": "1"})[1])
+            self.assertIn("still working", app.reply_to_reviewer(monitor, {"id": "s", "review": "1", "text": "no"})[1])
+            self.assertEqual(sent, [])
+            session["status"] = "idle"
             self.assertFalse(app.send_review(monitor, {"id": "s", "review": "2"})[0])
             self.assertTrue(app.send_review(monitor, {"id": "s", "review": "1"})[0])
         self.assertTrue(sent[0][1]["advice"])
@@ -6716,9 +6721,10 @@ class ReviewReplyTests(unittest.TestCase):
                 mock.patch.object(app, "start_review", lambda monitor, request, answering=None: started.append((request, answering)) or (True, "ok")):
             app.save_review("s", {"id": "1", "reviewer": "claude", "model": "opus", "effort": "high", "state": "done",
                                   "text": "a.py leaks a handle", "at": 1})
+            idle = types.SimpleNamespace(current=lambda session_id: {"id": "s", "status": "idle"})
             self.assertFalse(app.reply_to_reviewer(None, {"id": "s", "review": "1", "text": " "})[0])
             self.assertFalse(app.reply_to_reviewer(None, {"id": "s", "review": "2", "text": "no"})[0])
-            self.assertTrue(app.reply_to_reviewer(None, {"id": "s", "review": "1", "text": "It is closed on line 9"})[0])
+            self.assertTrue(app.reply_to_reviewer(idle, {"id": "s", "review": "1", "text": "It is closed on line 9"})[0])
         request, (review, reply) = started[0]
         self.assertEqual((request["reviewer"], request["model"], request["effort"]), ("claude", "opus", "high"))
         text = app.reply_to_review_text(review, reply, 1000)
