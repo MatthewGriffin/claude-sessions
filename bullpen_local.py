@@ -1138,7 +1138,7 @@ def project_memory_file(root):
 def read_memory(path=None):
     try:
         with open(path or MEMORY_FILE, "rb") as handle:
-            return handle.read(MAX_MEMORY * 8).decode("utf-8", "replace")
+            return handle.read(MAX_MEMORY * 8).decode("utf-8", "replace").replace("\r\n", "\n")  # Edited in Notepad, say.
     except OSError:
         return ""
 
@@ -2115,7 +2115,7 @@ class Agent:
             return {"result": "The user didn't want that remembered.", "failed": True}
         before = read_memory(path)  # Again: it may have been edited while the question waited.
         private_folder(os.path.dirname(path))
-        with open(path, "a", encoding="utf-8") as handle:
+        with open(path, "a", encoding="utf-8", newline="\n") as handle:
             handle.write(("\n" if before and not before.endswith("\n") else "") + f"- {fact}\n")
         os.chmod(path, 0o600)
         return {"result": "Remembered.", "failed": False}

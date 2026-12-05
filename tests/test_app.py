@@ -3117,7 +3117,7 @@ class LocalBundleTests(unittest.TestCase):
         shutil.copy(SOURCE, copy)
         subprocess.run([sys.executable, os.path.join(ROOT, ".github", "bundle_local.py"), copy, os.path.join(ROOT, "bullpen_local.py")],
                        check=True, capture_output=True)
-        code = ("import importlib.machinery as m, sys; a = m.SourceFileLoader('x', sys.argv[1]).load_module(); "
+        code = ("import importlib.machinery as m, sys; import importlib.util as u; l = m.SourceFileLoader('x', sys.argv[1]); a = u.module_from_spec(u.spec_from_loader('x', l)); sys.modules['x'] = a; l.exec_module(a); "
                 "print(a.bullpen_local.TOOLS[0]['function']['name'], len(a.own_files()))")
         done = subprocess.run([sys.executable, "-W", "ignore", "-c", code, copy], cwd=folder, capture_output=True, text=True)
         self.assertEqual(done.stdout.split(), ["list_files", "1"], done.stderr)
@@ -5982,11 +5982,17 @@ class ModelMemoryTests(unittest.TestCase):
     def setUp(self):
         self.local = app.bullpen_local
         self.folder = tempfile.mkdtemp(dir=CONFIG)
+        self.sizes, real = {}, os.path.getsize
+        # Sizes are made up: a file this long isn't sparse on Windows, and fills the build machine's disk.
+        patcher = mock.patch.object(os.path, "getsize", lambda path: self.sizes[path] if path in self.sizes else real(path))
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def model(self, name, size):
         path = os.path.join(self.folder, name)
-        with open(path, "wb") as handle:
-            handle.truncate(size)  # Sparse: takes no room.
+        with open(path, "wb"):
+            pass
+        self.sizes[path] = size
         return path
 
     def check(self, path, main, graphics, layers=None):
