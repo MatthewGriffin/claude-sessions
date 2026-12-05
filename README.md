@@ -87,8 +87,9 @@ What is sent, including file contents the model reads, **isn't encrypted**, so u
 until you turn it on; the sharing computer must have Bullpen running, and allow port 8790 through its firewall.
 
 **Permission prompts are explained.** Under a prompt Bullpen shows, **What it would do** says what the action is
-trying to do, what each part does, and anything to be careful of. By default it's written by a **second copy of the
-same model** as the session that's asking, started fresh, so it hasn't seen that session's reasoning; if that can't
+trying to do, what each part does, and anything to be careful of. By default it's written by a **second, fresh
+instance from the same provider**: that provider's cheapest model for Claude (Haiku) or Copilot, or the same model for
+a local session. It hasn't seen the asking session's reasoning; if it can't
 be had, by a local model, never by another subscription. A local session's explanation needs the model's one slot, so
 its next reply may have to read the conversation again. Or choose there: **Any available** (Claude
 Haiku, then GitHub Copilot, then a local model, whichever is available first), one of those first with the others as
