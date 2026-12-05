@@ -117,6 +117,8 @@ level), or which local model. Reviews are listed in the session's **Reviews** ta
 one back for it to work on, after you confirm; the review's words never approve a change or a command there. Each
 review folds away. A later review is given the earlier ones, says which of their points are now fixed, and compares
 from the same commit as the first, so fixes you've committed since are still seen.
+**Send its reply to the reviewer** puts the session's answer (which you can edit first) back to the same reviewer, which
+says for each disputed point whether it drops it or still sees a problem. Each step happens only when you press it.
 
 **Usage** is shown in the session you have open, not in the bar at the top: a Claude session shows the
 account's 5-hour and 7-day limits, and a Copilot session shows what it has used itself (AI credits, requests,

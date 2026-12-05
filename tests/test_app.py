@@ -6696,6 +6696,24 @@ class HelperRunTests(unittest.TestCase):
             self.assertFalse(app.is_helper_run({"cwd": cwd}), cwd)
 
 
+class ReviewReplyTests(unittest.TestCase):
+    def test_a_reply_goes_to_the_same_reviewer_with_what_it_said(self):
+        folder = tempfile.mkdtemp(dir=CONFIG)
+        started = []
+        with mock.patch.object(app, "MONITOR_DIR", folder), \
+                mock.patch.object(app, "start_review", lambda monitor, request, answering=None: started.append((request, answering)) or (True, "ok")):
+            app.save_review("s", {"id": "1", "reviewer": "claude", "model": "opus", "effort": "high", "state": "done",
+                                  "text": "a.py leaks a handle", "at": 1})
+            self.assertFalse(app.reply_to_reviewer(None, {"id": "s", "review": "1", "text": " "})[0])
+            self.assertFalse(app.reply_to_reviewer(None, {"id": "s", "review": "2", "text": "no"})[0])
+            self.assertTrue(app.reply_to_reviewer(None, {"id": "s", "review": "1", "text": "It is closed on line 9"})[0])
+        request, (review, reply) = started[0]
+        self.assertEqual((request["reviewer"], request["model"], request["effort"]), ("claude", "opus", "high"))
+        text = app.reply_to_review_text(review, reply, 1000)
+        for part in ("a.py leaks a handle", "It is closed on line 9", "Still a problem"):
+            self.assertIn(part, text)
+
+
 class LocalSkillTests(unittest.TestCase):
     def test_listed_briefly_and_read_when_asked_for(self):
         local = app.bullpen_local
