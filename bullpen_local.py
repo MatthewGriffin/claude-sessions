@@ -57,6 +57,7 @@ SESSION_ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 CONTEXT_TOKENS = 16384  # What a model is loaded with, unless the settings say otherwise.
 REPLY_TOKENS = 2048  # The most one reply can be.
+MAX_COMPACTIONS = 6  # For one message. Each forgets what was asked for twice, so they need a limit of their own.
 MAX_REPEATS = 3  # Refused repeats after which a model loses its tools, as one that ignores the refusal goes on asking.
 MAX_ROUNDS = 100  # Replies that can use tools in answer to one message, unless /rounds says otherwise.
 ROUNDS_RANGE = (10, 1000)
@@ -2543,7 +2544,30 @@ def with_files(text, files):
 
 SUMMARY_PROMPT = """You are keeping notes on a coding session whose conversation has grown too long to go on with. \
 Write what is needed to carry on: what the user asked for, what has been done (name the files changed and commands run, \
-with their results), what was found out, and what is left to do. Be brief and exact. Write the notes only."""
+with their results), what was found out, and what is left to do. Be brief and exact. Write the notes only, in plain \
+words. You are not carrying on the work now: you have no tools, so do not call or write out any."""
+SUMMARY_AGAIN = ("That was not notes. Do not continue the work and do not write a tool call. Write plain sentences under these "
+                 "headings: Asked for, Done, Found out, Left to do.")
+TEXT_CALL = re.compile(r"<tool_call>.*?(?:</tool_call>|$)|<function=.*?(?:</function>|$)", re.S)
+
+
+def notes_from(text):
+    """The notes in a summary reply, or "" if it isn't notes: some models answer by carrying on, writing a tool call out
+    as text, which in place of the conversation would leave them knowing nothing of their task."""
+    if not TEXT_CALL.search(text):
+        return text.strip()
+    rest = TEXT_CALL.sub("", text).strip()
+    return rest if len(rest) >= 400 else ""  # A line such as "Let me read the file" is not notes either.
+
+
+def plain_notes(messages):
+    """Notes made without the model, when it won't write any: what the user said, and the latest of what was done."""
+    said = [str(m.get("content", ""))[:600] for m in messages if m["role"] == "user"]
+    did = [f"{c['function']['name']} {c['function']['arguments'][:150]}" for m in messages for c in m.get("tool_calls") or []]
+    replies = [str(m["content"])[:600] for m in messages if m["role"] == "assistant" and m.get("content")]
+    return ("(The model didn't write notes, so these were put together by Bullpen.)\n\nThe user's messages:\n- "
+            + "\n- ".join(said[:1] + said[1:][-5:]) + "\n\nWhat you last said:\n" + "\n".join(replies[-3:])
+            + "\n\nYour latest actions:\n- " + "\n- ".join(did[-12:]))
 
 
 def transcript_text(messages, room):
@@ -2607,6 +2631,35 @@ def read_so_far(events):
             + "\n".join(lines[:20]))
 
 
+def done_so_far(events):
+    """The files changed and commands run, from the record itself, for a summary to keep whatever the notes say:
+    without it a model can believe it has changed nothing and leave its work half done."""
+    calls, changed, ran = {}, {}, []
+    for event in events:
+        kind = event.get("type")
+        if kind == "clear":
+            calls, changed, ran = {}, {}, []
+        elif kind == "assistant":
+            for call in event.get("calls") or []:
+                if call.get("name") == "run_command":
+                    arguments, wrong = read_arguments("run_command", call.get("arguments"))
+                    if not wrong:
+                        calls[call.get("id")] = " ".join(str(arguments.get("command", "")).split())[:150]
+        elif kind == "tool" and event.get("change"):
+            path = str(event["change"].get("filePath", ""))
+            changed[path] = changed.pop(path, 0) + 1  # Latest last.
+        elif kind == "tool" and event.get("id") in calls:
+            ran.append(f"{calls[event['id']]} ({'failed' if event.get('failed') else 'succeeded'})")
+        elif kind == "undo":
+            ran.append(f"The user used undo: {str(event.get('message', ''))[:200]}")
+    lines = [f"- Changed {path} ({count} edit{'s' if count > 1 else ''})" for path, count in list(changed.items())[-20:]]
+    lines += [f"- Ran: {command}" for command in ran[-10:]]
+    if not lines:
+        return ""
+    return ("\n\nDone in this session, from Bullpen's own record (go by this over the notes; check that a changed file is "
+            "complete and consistent before saying you're finished):\n" + "\n".join(lines))
+
+
 def pictures_seen(events):
     """Whether the conversation holds pictures the model has already replied about."""
     messages = conversation(events)
@@ -2624,6 +2677,7 @@ def conversation(events):
         waiting.clear()
 
     latest = ""
+    first, answering, said = "", "", ""  # The first request, and what was said just before the latest one.
     for event in events:
         kind = event.get("type")
         if kind == "user":
@@ -2631,6 +2685,8 @@ def conversation(events):
             sent = with_files(event.get("text", ""), event.get("files"))
             # Added while it worked: the request it was working on still stands, for a later summary.
             latest = f"{latest}\n\nThen the user added: {sent}" if event.get("steer") else sent
+            if not event.get("steer"):
+                first, answering = first or sent, said
             # Said with the next message, or the model goes on repeating what it could do before.
             pictures = [f["picture"] for f in event.get("files") or [] if "picture" in f]
             messages.append({"role": "user", "content": f"{changed}{sent}", **({"pictures": pictures} if pictures else {})})
@@ -2648,14 +2704,20 @@ def conversation(events):
         elif kind == "clear":
             messages.clear()
             waiting.clear()
+            first = answering = said = latest = ""
         elif kind == "summary":  # Everything before it is replaced by it.
             messages.clear()
             waiting.clear()
             messages.append({"role": "user", "content": "Notes on this session so far, in place of the earlier conversation:\n"
-                             f"{event.get('text', '')}\n\nThe latest request, which you are working on:\n{latest[:4000]}"})
+                             f"{event.get('text', '')}"
+                             + (f"\n\nThe user's first request in this session:\n{first[:1500]}" if first and first != latest else "")
+                             # "3" or "yes" means nothing without what it answers.
+                             + (f"\n\nWhat you had said, which the latest request answers:\n{answering[-2500:]}" if answering else "")
+                             + f"\n\nThe latest request, which you are working on:\n{latest[:4000]}"})
         elif kind == "assistant":
             close()
             calls = event.get("calls") or []
+            said = event.get("text") or said
             if not calls and not event.get("text"):
                 continue
             messages.append({"role": "assistant", "content": event.get("text", ""), **({"tool_calls": [
@@ -2795,11 +2857,16 @@ class Agent:
         events = read_events(events_path(self.id))
         messages = conversation(events)
         room = max(4000, (self.context_limit - REPLY_TOKENS - 1000) * 2)  # Characters, on the safe side of tokens.
-        text = self.ask([{"role": "system", "content": SUMMARY_PROMPT},
-                         {"role": "user", "content": transcript_text(messages, room)}], tools=None, shown_live=False)[0]
-        if not text:
+        asked = [{"role": "system", "content": SUMMARY_PROMPT}, {"role": "user", "content": transcript_text(messages, room)}]
+        reply = self.ask(asked, tools=None, shown_live=False)[0]
+        if not reply:
             raise Full
-        append_event(self.id, "summary", text=text[:8000] + read_so_far(events))
+        text = notes_from(reply)
+        if not text:
+            text = notes_from(self.ask([*asked, {"role": "assistant", "content": reply[:500]},
+                                        {"role": "user", "content": SUMMARY_AGAIN}], tools=None, shown_live=False)[0])
+        text = text or plain_notes(messages)
+        append_event(self.id, "summary", text=text[:8000] + done_so_far(events) + read_so_far(events))
         self.context = 0
 
     def ask(self, messages, tools=True, shown_live=True):
@@ -3194,6 +3261,7 @@ class Agent:
         files = Files(self.about["cwd"], self.permit_folder, self.about.get("folders", []), page_size(self.context_limit),
                       os.path.join(self.folder, "attached") if getattr(self, "folder", None) else None)
         compacted = False
+        summaries = 0
         abilities = READ_ABILITIES if self.mode == "read" else ACT_ABILITIES.format(
             shell="the Windows command prompt (cmd)" if WINDOWS else "a Linux shell (sh)")
         system = {"role": "system", "content": SYSTEM_PROMPT.format(project=files.root, abilities=abilities,
@@ -3220,6 +3288,13 @@ class Agent:
                         self.context = 0
                     else:
                         self.compact()
+                        summaries += 1
+                        # What it asked for before the summary is gone from its view, so asking again is reasonable.
+                        asked.clear()
+                        repeats = 0
+                        if summaries > MAX_COMPACTIONS:
+                            raise ModelError("The conversation filled up and was summarised too many times for one message, so it "
+                                             "was stopped. Try a narrower request.")
                 # In the instructions, so it stays in view through summaries. Read each round: it can change meanwhile.
                 for item in take_inbox(self.id, only=("set",)):
                     self.apply(item)
@@ -3241,6 +3316,8 @@ class Agent:
                         raise
                     compacted = True
                     self.compact()
+                    asked.clear()
+                    repeats = 0
                     continue
                 self.partial = []
                 self.context = int(usage.get("prompt_tokens", 0)) + int(usage.get("completion_tokens", 0)) or self.context

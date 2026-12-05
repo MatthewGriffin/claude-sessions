@@ -6714,6 +6714,68 @@ class ReviewReplyTests(unittest.TestCase):
             self.assertIn(part, text)
 
 
+class SummaryTests(unittest.TestCase):
+    CALL = "Let me read it.\n\n<tool_call>\n<function=read_file>\n<parameter=path>\nProgram.cs\n</parameter>\n</function>\n</tool_call>"
+
+    def compact(self, replies):
+        local = app.bullpen_local
+        agent = local.Agent.__new__(local.Agent)
+        agent.__dict__.update(id="c", context=9, context_limit=32000)
+        events = [{"type": "user", "text": "make the story better"},
+                  {"type": "assistant", "text": "1. twist 2. ending 3. choices", "calls": []}, {"type": "user", "text": "3"}]
+        answers = iter(replies)
+        agent.ask = lambda messages, **options: (next(answers), [], {})
+        with mock.patch.object(local, "read_events", lambda path: events), \
+                mock.patch.object(local, "append_event", lambda i, kind, **f: events.append({"type": kind, **f})):
+            agent.compact()
+        return events[-1]["text"], local.conversation(events)[-1]["content"]
+
+    def test_a_tool_call_written_as_text_is_not_taken_as_notes(self):
+        notes, _ = self.compact([self.CALL, "Asked for: better story."])
+        self.assertEqual(notes, "Asked for: better story.")
+        notes, _ = self.compact([self.CALL, self.CALL])
+        self.assertNotIn("<tool_call", notes)
+        self.assertIn("make the story better", notes)
+
+    def test_what_was_changed_and_run_is_listed_from_the_record(self):
+        events = [{"type": "user", "text": "fix it"},
+                  {"type": "assistant", "text": "", "calls": [{"id": "1", "name": "run_command", "arguments": '{"command": "make"}'}]},
+                  {"type": "tool", "id": "1", "failed": True},
+                  {"type": "tool", "id": "2", "change": {"filePath": "/p/Program.cs"}},
+                  {"type": "tool", "id": "3", "change": {"filePath": "/p/Program.cs"}},
+                  {"type": "user", "text": "continue"}]
+        done = app.bullpen_local.done_so_far(events)
+        self.assertIn("Changed /p/Program.cs (2 edits)", done)
+        self.assertIn("Ran: make (failed)", done)
+        self.assertEqual(app.bullpen_local.done_so_far([*events, {"type": "clear"}]), "")
+
+    def test_after_a_summary_the_same_thing_can_be_asked_for_again(self):
+        local = app.bullpen_local
+        agent = local.Agent.__new__(local.Agent)
+        agent.__dict__.update(id="r", folder=tempfile.mkdtemp(dir=CONFIG), mode="all", context=0, context_limit=1000, thought=[],
+                              partial=[], about={"cwd": CONFIG, "model": "m.gguf"})
+        events, replies = [], []
+
+        def ask(messages, tools=True):
+            replies.append(tools)
+            if len(replies) > 5:
+                return "Done.", [], {}
+            full = {"prompt_tokens": 900} if len(replies) == 2 else {"prompt_tokens": 10}
+            return "", [{"id": str(len(replies)), "name": "list_files", "arguments": "{}"}], full
+
+        agent.ask, agent.set_state, agent.beat, agent.check_stop = ask, lambda state: None, lambda: None, lambda: None
+        agent.compact = lambda: setattr(agent, "context", 0)
+        with mock.patch.object(local, "append_event", lambda i, kind, **f: events.append({"type": kind, **f})), \
+                mock.patch.object(local, "read_events", lambda path: events):
+            agent.answer("look")
+        self.assertEqual([e["failed"] for e in events if e["type"] == "tool"], [False, False, False, False, True])
+
+    def test_what_the_latest_request_answers_is_kept_word_for_word(self):
+        _, kept = self.compact(["notes"])
+        for part in ("make the story better", "3. choices", "which you are working on:\n3"):
+            self.assertIn(part, kept)
+
+
 class LocalSkillTests(unittest.TestCase):
     def test_listed_briefly_and_read_when_asked_for(self):
         local = app.bullpen_local
