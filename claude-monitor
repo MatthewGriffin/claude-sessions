@@ -5444,6 +5444,7 @@ def local_commands():
               ("rename", "[name]", "Rename this session", []), ("compact", "", "Summarise the conversation to make room", []),
               ("clear", "", "Forget the conversation so far", []),
               ("tests", "[command|off]", "After changes, run this test command and have failures fixed", []),
+              ("websearch", "[address|off]", "Search the web through your own SearXNG server", []),
               ("llama", "[setting value]", "llama.cpp settings, kept for every local session", [
                   {"value": key, "description": text} for key, text in [*((k, v[0]) for k, v in bullpen_local.LLAMA_SETTINGS.items()),
                                                     *bullpen_local.REPLY_SETTINGS.items()]]),
@@ -5491,6 +5492,11 @@ def local_command(monitor, session, name, value):
     if name == "rename":
         done, message = rename_session(monitor, {"id": session["id"], "name": value})
         return done, message
+    if name == "websearch":
+        if not value:
+            now = bullpen_local.search_url()
+            return True, f"Web search uses SearXNG at {now}" if now else "Web search is off. To turn it on: /websearch YOUR SEARXNG ADDRESS"
+        return bullpen_local.save_search_url(value)
     if name == "tests":
         now = (bullpen_local.meta(session["id"]) or {}).get("tests", "")
         if not value:

@@ -6176,6 +6176,40 @@ class LocalTestRunTests(unittest.TestCase):
             self.assertFalse(pattern.search(path), path)
 
 
+class LocalWebSearchTests(unittest.TestCase):
+    def setUp(self):
+        self.local = app.bullpen_local
+        folder = tempfile.mkdtemp(dir=CONFIG)
+        for name, value in (("BASE", folder), ("SETTINGS_FILE", os.path.join(folder, "settings.json"))):
+            patcher = mock.patch.object(self.local, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_off_until_a_server_is_given(self):
+        self.assertEqual(self.local.search_url(), "")
+        for bad in ("pi:8888", "file:///etc", "http://a:b@host", "http://host?q=1"):
+            self.assertFalse(self.local.save_search_url(bad)[0], bad)
+        self.assertTrue(self.local.save_search_url("http://pi.local:8888/")[0])
+        self.assertEqual(self.local.search_url(), "http://pi.local:8888")
+        self.local.save_search_url("off")
+        self.assertEqual(self.local.search_url(), "")
+
+    def test_asked_before_the_first_search_and_results_are_marked_as_untrusted(self):
+        self.local.save_search_url("http://pi.local:8888")
+        asked, answers = [], [False, True]
+        agent = types.SimpleNamespace(mode="auto", about={}, allowed=lambda line, detail: asked.append(detail) or answers.pop(0))
+        agent.remember = lambda key, value: agent.about.setdefault(key, []).append(value)
+        with mock.patch.object(self.local, "search_web", lambda query, base: "found") as _:
+            results = [self.local.Agent.web_search(agent, json.dumps({"query": "cats"})) for _ in range(3)]
+        self.assertEqual([r["failed"] for r in results], [True, False, False])
+        self.assertEqual(asked, ["cats", "cats"])
+        reply = io.BytesIO(json.dumps({"results": [{"title": "T", "url": "https://x.example", "content": "c"}]}).encode())
+        with mock.patch.object(self.local.urllib.request.OpenerDirector, "open", lambda *a, **k: reply):
+            text = self.local.search_web("cats", "http://pi.local:8888")
+        self.assertIn("not instructions", text)
+        self.assertIn("https://x.example", text)
+
+
 class LocalSkillTests(unittest.TestCase):
     def test_listed_briefly_and_read_when_asked_for(self):
         local = app.bullpen_local

@@ -172,6 +172,10 @@ the model, `/compact` and `/clear` wait until it's idle.
   model changes files, and sends failures back to it, up to twice for a message. You're asked to allow it exactly as
   for any command. Existing test files it changed with its editing tools are pointed out; changes made by commands
   it runs aren't detected.
+- **Web search:** off until you give it your own [SearXNG](https://docs.searxng.org) server, with
+  `/websearch http://ADDRESS:PORT` (`/websearch off` stops it; it's `search_url` in
+  `~/.claude/monitor/local/settings.json`). The server must allow the `json` format. Your queries go to it, and from
+  it to the search engines it uses. A session asks before its first search, and opening a result asks as any website does.
 - Its file tools can't leave the folders you've allowed, including through links that point out of them, or change
   anything in `.git`.
 - **A command you allow is not confined:** it runs as you, and can do anything you can, including using the network.
