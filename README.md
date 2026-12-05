@@ -168,6 +168,10 @@ the model, `/compact` and `/clear` wait until it's idle.
 - **Skills:** instructions you write for particular tasks, each in `~/.claude/monitor/local/skills/<name>/SKILL.md`
   (a `description:` line at the top says what it's for). The model is told their names and descriptions, and reads
   one only when a task calls for it. Nothing is downloaded; `/skills` lists them. Up to 20.
+- **Tests:** `/tests YOUR TEST COMMAND` (off until you set it; `/tests off` stops it) runs that command after the
+  model changes files, and sends failures back to it, up to twice for a message. You're asked to allow it exactly as
+  for any command. Existing test files it changed with its editing tools are pointed out; changes made by commands
+  it runs aren't detected.
 - Its file tools can't leave the folders you've allowed, including through links that point out of them, or change
   anything in `.git`.
 - **A command you allow is not confined:** it runs as you, and can do anything you can, including using the network.

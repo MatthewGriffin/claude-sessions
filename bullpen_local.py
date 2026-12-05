@@ -69,6 +69,8 @@ SKILLS_DIR = os.path.join(BASE, "skills")  # The user's own: <name>/SKILL.md. No
 MAX_SKILLS, MAX_SKILL_LINE, MAX_SKILL = 20, 160, MAX_PAGE
 MAX_INSTRUCTIONS = 4000  # Characters of them given to the model, as context is limited.
 COMMAND_SECONDS = 600
+TEST_ROUNDS = 3  # How often failing tests go back to the model for one message, with /tests on.
+TEST_FILE = re.compile(r"(?:^|/)(?:tests?|specs?|__tests__)/|(?:^|/)(?:test_[^/]*|conftest\.py)$|(?:_test|_spec|\.test|\.spec)\.\w+$", re.I)
 SEARCH_SECONDS = 15
 SKIPPED_FOLDERS = {".git", ".hg", ".svn", "node_modules", "__pycache__", ".venv", "venv", ".vs"}
 
@@ -1753,6 +1755,11 @@ def conversation(events):
             messages.append({"role": "assistant", "content": event.get("text", ""), **({"tool_calls": [
                 {"id": c["id"], "type": "function", "function": {"name": c["name"], "arguments": c["arguments"]}} for c in calls]} if calls else {})})
             waiting.update({c["id"]: c["name"] for c in calls})
+        elif kind == "tests" and event.get("again"):
+            close()
+            messages.append({"role": "user", "content": "(Note from Bullpen: the project's tests failed after your changes. Fix the code. "
+                             "Don't change a test to make it pass unless the test itself is wrong, and say so if you do.)\n\n"
+                             f"{event.get('result', '')}"})
         elif kind == "tool" and event.get("id") in waiting:
             del waiting[event["id"]]
             messages.append({"role": "tool", "tool_call_id": event["id"], "content": event.get("result", "")})
@@ -1998,7 +2005,18 @@ class Agent:
             write_json(os.path.join(self.folder, "meta.json"), self.about)
             self.context = 0
             append_event(self.id, "model", model=model_label(item["model"]))
+        if isinstance(item.get("tests"), str):
+            self.about["tests"] = item["tests"]
+            write_json(os.path.join(self.folder, "meta.json"), self.about)
         self.beat()
+
+    def run_tests(self, files, changed_tests, round_number):
+        """Run the /tests command, asking first exactly as for any command. Returns True if the model should go again."""
+        done = self.act(files, "run_command", json.dumps({"command": self.about["tests"]}))
+        again = done["failed"] and done.get("ran", False) and round_number < TEST_ROUNDS
+        append_event(self.id, "tests", command=self.about["tests"], result=done["result"], failed=done["failed"],
+                     round=round_number, again=again, ran=done.get("ran", False), changedTests=sorted(changed_tests))
+        return again
 
     def tidy(self, kind):
         """/clear and /compact."""
@@ -2066,7 +2084,7 @@ class Agent:
                     elif not self.allowed("Run a command", command):
                         return refused
                 result, failed = run_command(command, files.root, self.check_stop)
-                return {"result": result + note, "failed": failed}
+                return {"result": result + note, "failed": failed, "ran": True}
             plan = files.plan_write if name == "write_file" else files.plan_edit
             full, before, after = plan(**arguments)
             change = change_record(full, before, after)
@@ -2133,13 +2151,17 @@ class Agent:
         system = {"role": "system", "content": SYSTEM_PROMPT.format(project=files.root, abilities=abilities)
                   + project_instructions(files.root) + memory_notes(files.root) + skill_list() + named_paths(message)}
         asked = {}
+        untested, changed_tests, test_runs = False, set(), 0
+        rounds = MAX_ROUNDS
         self.wanting_since = time.time()
         self.partial = []
         self.beat()
         try:
             if not os.path.isdir(files.root):
                 raise ModelError(f"The project folder is no longer there: {self.about['cwd']}")
-            for round_number in range(MAX_ROUNDS):
+            round_number = 0
+            while round_number < rounds:
+                round_number += 1
                 if self.context and self.context >= self.context_limit * 0.75:
                     self.compact()
                 try:
@@ -2158,7 +2180,13 @@ class Agent:
                 append_event(self.id, "assistant", text=text, calls=calls, model=model_label(self.about["model"]),
                              context=self.context, contextLimit=self.context_limit,
                              **({"thinking": "".join(self.thought).strip()[-20000:]} if "".join(self.thought).strip() else {}))
-                if not calls:  # A reply in plain words is the answer.
+                if not calls:  # A reply in plain words is the answer, unless the tests have something to say.
+                    if untested and self.about.get("tests") and self.mode != "read":
+                        untested, test_runs = False, test_runs + 1
+                        if self.run_tests(files, changed_tests, test_runs):
+                            asked.clear()
+                            rounds += MAX_ROUNDS // 2  # Room to fix what failed.
+                            continue
                     return
                 for call in calls:
                     self.check_stop()
@@ -2169,7 +2197,12 @@ class Agent:
                                 "failed": True}
                     elif call["name"] in ("write_file", "edit_file", "run_command"):
                         done = self.act(files, call["name"], call["arguments"])
+                        done.pop("ran", None)
                         if "change" in done:
+                            untested = True
+                            path = files.shown(done["change"]["filePath"]).replace("\\", "/")
+                            if done["change"]["type"] == "update" and TEST_FILE.search(path):
+                                changed_tests.add(path)
                             asked.clear()  # Reading or testing the same thing again now makes sense.
                     elif call["name"] == "fetch_url":
                         done = self.browse(call["arguments"])
@@ -2181,7 +2214,7 @@ class Agent:
                         result, failed = run_tool(files, call["name"], call["arguments"])
                         done = {"result": result, "failed": failed}
                     append_event(self.id, "tool", id=call["id"], name=call["name"], **done)
-            raise ModelError(f"It used tools {MAX_ROUNDS} times without answering, so it was stopped. Try a narrower question.")
+            raise ModelError(f"It used tools {round_number} times without answering, so it was stopped. Try a narrower question.")
         except Stopped:
             partial = "".join(self.partial).strip()
             if partial:

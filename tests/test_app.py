@@ -6128,6 +6128,54 @@ class LocalMemoryTests(unittest.TestCase):
         self.assertEqual(self.asked, [])
 
 
+class LocalTestRunTests(unittest.TestCase):
+    """/tests: after changes the command is run, and failures go back to the model a limited number of times."""
+
+    def turn(self, results, mode="all"):
+        local = app.bullpen_local
+        root = os.path.realpath(tempfile.mkdtemp(dir=CONFIG))
+        os.makedirs(os.path.join(root, "tests"))
+        with open(os.path.join(root, "tests", "test_a.py"), "w") as handle:
+            handle.write("old")
+        agent = local.Agent.__new__(local.Agent)
+        agent.__dict__.update(id="t", folder=root, mode=mode, context=0, context_limit=32000, thought=[], partial=[],
+                              about={"cwd": root, "model": "m.gguf", "tests": "run-them"})
+        events, replies, changes = [], [], []
+
+        def ask(messages):
+            replies.append(messages)
+            if len(replies) % 2:
+                changes.append(1)
+                arguments = {"path": "tests/test_a.py", "content": f"new {len(changes)}"}
+                return "", [{"id": str(len(replies)), "name": "write_file", "arguments": json.dumps(arguments)}], {}
+            return "Done.", [], {}
+
+        agent.ask, agent.set_state, agent.beat, agent.check_stop = ask, lambda state: None, lambda: None, lambda: None
+        outcomes = iter(results)
+        with mock.patch.object(local, "append_event", lambda i, kind, **f: events.append({"type": kind, **f})), \
+                mock.patch.object(local, "read_events", lambda path: events), \
+                mock.patch.object(local, "run_command", lambda *a: next(outcomes)):
+            agent.answer("change it")
+        return [e for e in events if e["type"] == "tests"], replies
+
+    def test_failures_go_back_until_they_pass_and_changed_tests_are_flagged(self):
+        runs, replies = self.turn([("Exit code 1.\nboom", True), ("Exit code 0.", False)])
+        self.assertEqual([(r["failed"], r["again"]) for r in runs], [(True, True), (False, False)])
+        self.assertEqual(runs[0]["changedTests"], ["tests/test_a.py"])
+        self.assertIn("boom", replies[2][-1]["content"])
+
+    def test_it_gives_up_after_the_limit(self):
+        runs, _ = self.turn([("Exit code 1.", True)] * 5)
+        self.assertEqual([r["again"] for r in runs], [True, True, False])
+
+    def test_which_paths_are_tests(self):
+        pattern = app.bullpen_local.TEST_FILE
+        for path in ("tests/a.py", "test_app.py", "src/x.test.ts", "pkg/y_test.go", "conftest.py"):
+            self.assertTrue(pattern.search(path), path)
+        for path in ("src/latest.py", "contest.py", "app.py"):
+            self.assertFalse(pattern.search(path), path)
+
+
 class LocalSkillTests(unittest.TestCase):
     def test_listed_briefly_and_read_when_asked_for(self):
         local = app.bullpen_local

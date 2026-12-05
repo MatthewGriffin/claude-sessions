@@ -5290,6 +5290,18 @@ class LocalHistoryReader(HistoryReader):
                 self.changed_turn = self.turn
             tool["message"].update(pending=False, result=preview(result), error=bool(event.get("failed")),
                                    done=round(self.entry_at, 1), more=tool["message"]["more"] or len(result) > HISTORY_TOOL_TEXT)
+        elif kind == "tests":
+            command = clean(str(event.get("command", "")))
+            if not event.get("ran"):
+                self._add_note(f"Tests weren't run: {command}")
+            elif not event.get("failed"):
+                self._add_note(f"Tests passed: {command}")
+            else:
+                then = "sent back to the model" if event.get("again") else "stopped trying"
+                self.add({"role": "system", "text": history_text(f"Tests failed ({command}), {then}.\n{event.get('result', '')}", HISTORY_TEXT)})
+            if event.get("changedTests"):
+                self.add({"role": "system", "text": history_text(
+                    "Check these: the model changed existing tests: " + ", ".join(map(str, event["changedTests"])), HISTORY_TEXT)})
         elif kind == "mode":
             self._add_note("Permissions changed to: " + bullpen_local.MODES.get(event.get("mode"), "unknown"))
         elif kind == "model":
@@ -5431,6 +5443,7 @@ def local_commands():
               ("allow-all", "", "Stop asking: change files and run any command", []), ("model", "[name]", "Use another model", models),
               ("rename", "[name]", "Rename this session", []), ("compact", "", "Summarise the conversation to make room", []),
               ("clear", "", "Forget the conversation so far", []),
+              ("tests", "[command|off]", "After changes, run this test command and have failures fixed", []),
               ("llama", "[setting value]", "llama.cpp settings, kept for every local session", [
                   {"value": key, "description": text} for key, text in [*((k, v[0]) for k, v in bullpen_local.LLAMA_SETTINGS.items()),
                                                     *bullpen_local.REPLY_SETTINGS.items()]]),
@@ -5478,6 +5491,21 @@ def local_command(monitor, session, name, value):
     if name == "rename":
         done, message = rename_session(monitor, {"id": session["id"], "name": value})
         return done, message
+    if name == "tests":
+        now = (bullpen_local.meta(session["id"]) or {}).get("tests", "")
+        if not value:
+            return True, f"After changes it runs: {now}" if now else "Tests aren't run. To start: /tests YOUR TEST COMMAND"
+        if session["status"] != "idle":
+            return False, "/tests has to wait until it's idle."
+        command = "" if value.lower() == "off" else value
+        if len(command) > 4000:
+            return False, "That command is too long."
+        bullpen_local.post(session["id"], "set", tests=command)
+        monitor.invalidate()
+        if not command:
+            return True, "Tests are no longer run."
+        return True, (f"After it changes files, {command} is run, and failures go back to it up to {bullpen_local.TEST_ROUNDS - 1} times. "
+                      "You're asked to allow it as for any command.")
     if name not in ("model", "compact", "clear"):
         return False, f"/{name} isn't a command here. Type /help for the list."
     if session["status"] != "idle":
