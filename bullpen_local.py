@@ -855,6 +855,69 @@ def llama_options():
     return options
 
 
+def ask_once(messages):
+    """One short reply from a local model, outside any session: the one already loaded if there is one, else another
+    computer's if that is what's set up. Raises ModelError."""
+    state = read_json(SERVER_FILE, {})
+    models = find_models()
+    loaded = state.get("model") if fresh(state) and state.get("ready") else None
+    body = json.dumps({"messages": messages, **reply_options(), "stream": False}).encode()
+    lease = os.path.join(LEASES, "once-" + secrets.token_hex(8) + ".json")
+    finished = threading.Event()
+    try:
+        if not loaded and not models:
+            remote = remote_settings()
+            if not remote or not remote["models"]:
+                raise ModelError("There's no local model to ask.")
+            host, port, key = remote["host"], remote["port"], remote["key"]
+            path = "/v1/chat/completions?" + urllib.parse.urlencode({"model": remote["models"][0]["name"]})
+        else:
+            if not server_command():
+                raise ModelError("llama.cpp isn't installed.")
+            model, since = loaded or models[0]["path"], time.time()
+            private_folder(LEASES)
+
+            def want():
+                write_json(lease, {"beat": time.time(), "model": model, "busy": True, "since": since})
+
+            def keep_wanting():
+                while not finished.wait(HEARTBEAT_SECONDS):
+                    want()
+
+            want()
+            threading.Thread(target=keep_wanting, daemon=True).start()
+            while True:
+                state = read_json(SERVER_FILE, {})
+                if fresh(state):
+                    error = (state.get("errors") or {}).get(model)
+                    if error and error.get("at", 0) >= since:
+                        raise ModelError(error.get("message") or "The model couldn't be loaded.")
+                    if state.get("ready") and state.get("model") == model and healthy(state["port"], state["key"]):
+                        break
+                if time.time() - since > 180:
+                    raise ModelError("The local model didn't become ready in time.")
+                ensure_manager()
+                time.sleep(1)
+            host, port, key, path = "127.0.0.1", state["port"], state["key"], "/v1/chat/completions"
+        connection = http.client.HTTPConnection(host, port, timeout=180)
+        try:
+            connection.request("POST", path, body, {"Content-Type": "application/json", "Authorization": "Bearer " + key})
+            response = connection.getresponse()
+            if response.status != 200:
+                raise ModelError(f"The model's server answered {response.status}.")
+            text = str(json.loads(response.read(1024 * 1024))["choices"][0]["message"].get("content") or "").strip()
+        finally:
+            connection.close()
+        if not text:
+            raise ModelError("The local model gave no answer.")
+        return text
+    except (OSError, http.client.HTTPException, ValueError, KeyError, IndexError, TypeError) as exc:
+        raise ModelError(f"The local model couldn't be asked: {exc}") from None
+    finally:
+        finished.set()
+        remove(lease)
+
+
 def share_state():
     share = share_settings()
     address = ""

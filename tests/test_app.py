@@ -6533,6 +6533,29 @@ class SharedModelTests(unittest.TestCase):
         self.assertTrue(wait_for(lambda: not os.listdir(self.local.LEASES), 5))
 
 
+class ExplanationTests(unittest.TestCase):
+    def test_the_next_one_is_asked_when_one_cannot_be_had_but_local_stays_local(self):
+        self.assertEqual(app.explain_order("auto"), ["claude", "copilot", "local"])
+        self.assertEqual(app.explain_order("copilot"), ["copilot", "claude", "local"])
+        self.assertEqual(app.explain_order("local"), ["local"])
+        self.assertEqual(app.explain_order("off"), [])
+
+        def explain(name, text):
+            if name != "local":
+                raise OSError("no subscription")
+            return "Aim: list files"
+
+        with mock.patch.object(app, "explain_with", explain):
+            app.run_explanation("k", "ls", app.explain_order("auto"))
+            self.assertEqual((app.explanations["k"]["state"], app.explanations["k"]["by"]), ("done", "your local model"))
+            app.run_explanation("k", "ls", ["claude"])
+            self.assertIn("no subscription", app.explanations["k"]["text"])
+
+    def test_only_what_the_session_is_asking_now(self):
+        monitor = types.SimpleNamespace(cached={"sessions": [{"id": "s", "attention": {"kind": "done"}}]})
+        self.assertFalse(app.explain_prompt(monitor, {"id": "s", "detail": "rm -rf /"})[0])
+
+
 class LocalSkillTests(unittest.TestCase):
     def test_listed_briefly_and_read_when_asked_for(self):
         local = app.bullpen_local

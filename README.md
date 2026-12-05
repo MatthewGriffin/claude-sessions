@@ -86,6 +86,13 @@ list. Only the model runs on the sharing computer: the session, its files and it
 What is sent, including file contents the model reads, **isn't encrypted**, so use it only on a network you trust. Off
 until you turn it on; the sharing computer must have Bullpen running, and allow port 8790 through its firewall.
 
+**Permission prompts are explained.** Under a prompt Bullpen shows, **What it would do** says what the action is
+trying to do, what each part does, and anything to be careful of. Choose who writes it there: **Automatic** (Claude
+Haiku, then GitHub Copilot, then a local model, whichever is available first), one of those first with the others as
+fallbacks, **Local model only** (the command never leaves your computer or your own network), or **Off**. Claude and
+Copilot use your allowance and are sent the command or change being asked about, including a local session's. It's a
+guide, not a check: it can be wrong, and **Allow** and **Deny** never wait for it.
+
 **Copilot's model** is picked in New session: your saved default, Auto (or its efficiency, balance or intelligence
 tier), any model GitHub lists for the CLI, or an id you type; and an effort level. For **Copilot Fusion**, type `/model`
 in the session and pick it there, as GitHub documents no way to ask for it when starting.
