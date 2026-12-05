@@ -6225,6 +6225,13 @@ class LocalWebSearchTests(unittest.TestCase):
         self.local.save_web(True)
         self.assertTrue(self.local.web_allowed())
 
+    def test_told_to_search_rather_than_guess_an_address_only_when_it_can(self):
+        self.assertNotIn("web_search", self.local.web_instructions())
+        self.local.save_search_url("http://pi.local:8888")
+        self.assertIn("Never guess", self.local.web_instructions())
+        self.local.save_web(False)
+        self.assertEqual(self.local.web_instructions(), self.local.WEB_OFF)
+
     def test_off_until_a_server_is_given(self):
         self.assertEqual(self.local.search_url(), "")
         for bad in ("pi:8888", "file:///etc", "http://a:b@host", "http://host?q=1"):

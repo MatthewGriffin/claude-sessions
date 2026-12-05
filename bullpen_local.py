@@ -602,6 +602,17 @@ def save_web(on):
 WEB_OFF = "Web access is turned off (the user can turn it on with /web on). Don't try to reach the web another way."
 
 
+def web_instructions():
+    """What the model is told about the web, from the settings."""
+    if not web_allowed():
+        return WEB_OFF
+    opening = "You can open web pages with fetch_url; the user may be asked first, so just try."
+    if not search_url():
+        return opening
+    return (opening + " Never guess or make up a web address: unless the user or a page gave it to you, find it with "
+            "web_search first, then open a result.")
+
+
 def search_url():
     """The user's own SearXNG server, which turns web search on. "" when there isn't one."""
     value = (read_json(SETTINGS_FILE, {}) or {}).get("search_url")
@@ -2502,7 +2513,7 @@ class Agent:
         abilities = READ_ABILITIES if self.mode == "read" else ACT_ABILITIES.format(
             shell="the Windows command prompt (cmd)" if WINDOWS else "a Linux shell (sh)")
         system = {"role": "system", "content": SYSTEM_PROMPT.format(project=files.root, abilities=abilities,
-                  web="You can open web pages with fetch_url; the user may be asked first, so just try." if web_allowed() else WEB_OFF)
+                  web=web_instructions())
                   + project_instructions(files.root) + memory_notes(files.root) + skill_list() + named_paths(message)}
         base_system = system["content"]
         asked = {}
