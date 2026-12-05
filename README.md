@@ -181,6 +181,8 @@ the model, `/compact` and `/clear` wait until it's idle.
   run is a new **Plan only** session, and anything needing your approval waits for you. A run is skipped if a local
   session is working or waiting, or the graphics card is busy (read on Linux for AMD cards, and from `nvidia-smi`;
   other cards aren't checked). They run only while Bullpen is running. Only you can add one.
+- **Questions:** when what you want is unclear, it can stop and ask, with likely answers as buttons. Type your own in
+  the reply box. An answer never approves a change or a command.
 - Its file tools can't leave the folders you've allowed, including through links that point out of them, or change
   anything in `.git`.
 - **A command you allow is not confined:** it runs as you, and can do anything you can, including using the network.

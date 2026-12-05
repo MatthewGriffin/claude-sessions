@@ -1345,7 +1345,9 @@ class Monitor:
         busy = session.get("status") == "busy"
         now = (pending[-1] if doing == "working" and pending else "" if doing in ("working", "idle", "waiting") else doing.capitalize()) if busy else ""
         asking = state.get("asking") if session.get("status") == "waiting" else None
-        attention = {"kind": "permission", "message": clean(asking["line"])[:MAX_TEXT], "at": asking["at"],
+        question = bool(asking) and asking.get("kind") == "question"
+        attention = {"kind": "question" if question else "permission", "message": clean(asking["line"])[:MAX_TEXT], "at": asking["at"],
+                     "choices": [clean(c) for c in asking.get("choices") or []],
                      "ago": int(time.time() - asking["at"]), "ask": asking["id"],
                      "detail": history_text(asking["detail"], 6000)} if asking else None
         if not attention and not busy and transcript.done_at:
@@ -5563,6 +5565,12 @@ def send_local_message(session, request, monitor=None):
         return False, "That message is too long."
     if len(bullpen_local.queued(session["id"])) >= MAX_QUEUED:
         return False, f"There are already {MAX_QUEUED} messages waiting."
+    wanted = session.get("attention") or {}
+    if session["status"] == "waiting" and wanted.get("kind") == "question" and not text.startswith("/"):
+        if files:
+            return False, "An answer can't carry files."
+        bullpen_local.post(session["id"], "answer", ask=wanted["ask"], text=text)
+        return True, "Answered."
     busy = session["status"] != "idle"
     if not busy:
         replaced, problem = replace_outdated_agent(session["id"])
@@ -11094,14 +11102,21 @@ function localFoot(s){
  for(const id of ['histTerm','histAdopt','histAllow','histAuto','histRefresh','screen'])$(id).hidden=true;
  $('histEnd').hidden=false;$('replyForm').hidden=false;answerFor=null;
  const busy=s.status==='busy';
- $('replySend').textContent=s.status==='idle'?'Send':'Queue';
- $('replyText').placeholder=busy?'It\u2019s answering. Send the next message now and it waits its turn.':'Reply\u2026 (Enter to send, Shift+Enter for a new line)';
+ const question=s.status==='waiting'&&(s.attention||{}).kind==='question';
+ $('replySend').textContent=question?'Answer':s.status==='idle'?'Send':'Queue';
+ $('replyText').placeholder=question?'Type your answer\u2026':busy?'It\u2019s answering. Send the next message now and it waits its turn.':'Reply\u2026 (Enter to send, Shift+Enter for a new line)';
  const asking=s.status==='waiting'&&s.attention&&s.attention.ask?s.attention:null;
  $('replyNote').textContent=asking?'':'This model runs on your computer. '+(s.mode==='Allow everything'?'It changes files and runs commands without asking.':s.mode==='Plan only'?'It reads files and plans, but changes nothing.':s.mode==='Accept edits'?'It changes files in this folder without asking, and asks before running a command.':s.mode==='Ask me first'?'It asks before every change and command.':'It asks before changing a file or running a command, unless your message asked for exactly that.')+' Type / to change settings.';
  const want=asking?'ask'+asking.ask:busy?'busy':'';
  if(want===keysFor)return;
  keysFor=want;$('keys').replaceChildren();
- if(asking){
+ if(question){
+  el('div','askline',$('keys'),asking.message);
+  for(const choice of asking.choices||[]){
+   const button=el('button','',$('keys'),choice);button.type='button';
+   button.addEventListener('click',()=>act('send',{id:histSession,text:choice}));
+  }
+ }else if(asking){
   el('div','askline',$('keys'),asking.message+'?');
   el('pre','askdetail',$('keys'),asking.detail);
   keyButton('Allow','primary',{action:'allow',ask:asking.ask});

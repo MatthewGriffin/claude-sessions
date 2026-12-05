@@ -6246,6 +6246,26 @@ class LocalScheduleTests(unittest.TestCase):
         self.assertEqual(self.local.schedules()[0]["next"], 5900)
 
 
+class LocalQuestionTests(unittest.TestCase):
+    def test_it_waits_for_the_answer_to_this_question(self):
+        local = app.bullpen_local
+        agent = local.Agent.__new__(local.Agent)
+        agent.__dict__.update(id="q", wanting_since=1, asking=None, state="working")
+        seen = []
+        agent.check_stop = lambda: None
+        agent.beat = lambda: seen.append(dict(agent.asking) if agent.asking else None)
+        calls = []
+
+        def take(session, only=None):
+            calls.append(only)
+            return [] if len(calls) == 1 else [{"ask": "old", "text": "no"}, {"ask": agent.asking["id"], "text": "blue"}]
+
+        with mock.patch.object(local, "take_inbox", take):
+            done = agent.ask_user(json.dumps({"question": "Which colour?", "choices": "red | blue"}))
+        self.assertEqual(done, {"result": "The user answered: blue", "failed": False})
+        self.assertEqual((seen[0]["kind"], seen[0]["choices"]), ("question", ["red", "blue"]))
+
+
 class LocalSkillTests(unittest.TestCase):
     def test_listed_briefly_and_read_when_asked_for(self):
         local = app.bullpen_local
