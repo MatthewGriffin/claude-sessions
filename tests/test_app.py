@@ -6200,6 +6200,17 @@ class LocalTestRunTests(unittest.TestCase):
         self.assertEqual(asked[-1], False)
         self.assertLessEqual(len(asked), 5)
 
+    def test_the_tool_limit_can_be_changed(self):
+        local = app.bullpen_local
+        folder = tempfile.mkdtemp(dir=CONFIG)
+        with mock.patch.object(local, "BASE", folder), mock.patch.object(local, "SETTINGS_FILE", os.path.join(folder, "s.json")):
+            self.assertEqual(local.tool_rounds(), 100)
+            self.assertTrue(local.save_tool_rounds("200")[0])
+            self.assertEqual(local.tool_rounds(), 200)
+            self.assertFalse(local.save_tool_rounds("5")[0])
+            local.save_tool_rounds("auto")
+            self.assertEqual(local.tool_rounds(), 100)
+
     def test_a_model_that_keeps_repeating_itself_loses_its_tools(self):
         local = app.bullpen_local
         agent = local.Agent.__new__(local.Agent)

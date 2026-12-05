@@ -219,6 +219,8 @@ the model, `/compact` and `/clear` wait until it's idle.
   run is a new **Plan only** session, and anything needing your approval waits for you. A run is skipped if a local
   session is working or waiting, or the graphics card is busy (read on Linux for AMD cards, and from `nvidia-smi`;
   other cards aren't checked). They run only while Bullpen is running. Only you can add one.
+- **Tool limit:** a message can use tools up to 100 times, then it stops; send "continue" to carry on. `/rounds 200`
+  changes it (10 to 1000, or `auto`).
 - **Loops:** a model that goes on repeating a request after being refused three times loses its tools for that reply,
   and has to answer with what it has.
 - **Questions:** when what you want is unclear, it can stop and ask, with likely answers as buttons. Type your own in

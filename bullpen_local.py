@@ -58,7 +58,8 @@ SESSION_ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 CONTEXT_TOKENS = 16384  # What a model is loaded with, unless the settings say otherwise.
 REPLY_TOKENS = 2048  # The most one reply can be.
 MAX_REPEATS = 3  # Refused repeats after which a model loses its tools, as one that ignores the refusal goes on asking.
-MAX_ROUNDS = 25  # Replies that can use tools in answer to one message, so a model going in circles stops.
+MAX_ROUNDS = 100  # Replies that can use tools in answer to one message, unless /rounds says otherwise.
+ROUNDS_RANGE = (10, 1000)
 MAX_RESULT = 6000  # Characters of a tool's result, about 1,700 tokens.
 MAX_LISTED = 200
 MAX_MATCHES = 50
@@ -962,6 +963,27 @@ def web_instructions():
         return opening
     return (opening + " Never guess or make up a web address: unless the user or a page gave it to you, find it with "
             "web_search first, then open a result.")
+
+
+def tool_rounds():
+    value = (read_json(SETTINGS_FILE, {}) or {}).get("tool_rounds")
+    return value if isinstance(value, int) and ROUNDS_RANGE[0] <= value <= ROUNDS_RANGE[1] else MAX_ROUNDS
+
+
+def save_tool_rounds(value):
+    """Set how many times tools can be used for one message; "auto" goes back to the default. Returns (succeeded, message)."""
+    value = value.strip().lower()
+    saved = read_json(SETTINGS_FILE, {}) or {}
+    low, high = ROUNDS_RANGE
+    if value == "auto":
+        saved.pop("tool_rounds", None)
+    elif value.isdigit() and low <= int(value) <= high:
+        saved["tool_rounds"] = int(value)
+    else:
+        return False, f"Use /rounds with a number from {low} to {high}, or auto."
+    private_folder(BASE)
+    write_json(SETTINGS_FILE, saved)
+    return True, f"Each message can now use tools {tool_rounds()} times, in every local session, from the next message."
 
 
 def search_url():
@@ -3016,7 +3038,7 @@ class Agent:
         asked = {}
         repeats = 0
         untested, changed_tests, test_runs = False, set(), 0
-        rounds = MAX_ROUNDS
+        most = rounds = tool_rounds()
         self.wanting_since = time.time()
         self.partial = []
         self.beat()
@@ -3068,7 +3090,7 @@ class Agent:
                         untested, test_runs = False, test_runs + 1
                         if self.run_tests(files, changed_tests, test_runs):
                             asked.clear()
-                            rounds += MAX_ROUNDS // 2  # Room to fix what failed.
+                            rounds += most // 2  # Room to fix what failed.
                             continue
                     return
                 for call in calls:
@@ -3107,8 +3129,9 @@ class Agent:
                 if self.steer():
                     asked.clear()
                     repeats = 0
-                    rounds = max(rounds, round_number + MAX_ROUNDS // 2)
-            raise ModelError(f"It used tools {round_number} times without answering, so it was stopped. Try a narrower question.")
+                    rounds = max(rounds, round_number + most // 2)
+            raise ModelError(f"It used tools {round_number} times without answering, so it was stopped. Send \"continue\" to "
+                             "let it carry on, or /rounds to allow more.")
         except Stopped:
             partial = "".join(self.partial).strip()
             if partial:
