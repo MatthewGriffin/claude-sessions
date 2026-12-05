@@ -20,7 +20,10 @@ import contextlib
 import difflib
 import glob
 import hashlib
+import ipaddress
 import http.client
+import http.server
+import hmac
 import html
 import json
 import os
@@ -202,6 +205,8 @@ def model_folders():
 
 def usable_model(path):
     """Whether a file is a model that can be chatted with, going by its name and its first bytes."""
+    if str(path).startswith(REMOTE):
+        return len(path) > len(REMOTE) and bool(remote_settings())
     name = os.path.basename(path).lower()
     if not name.endswith(".gguf") or "mmproj" in name or "embed" in name:  # A picture encoder or an embedding model can't chat.
         return False
@@ -235,7 +240,199 @@ def find_models():
 
 
 def model_label(path):
-    return os.path.basename(str(path)).removesuffix(".gguf")
+    return os.path.basename(str(path).removeprefix(REMOTE)).removesuffix(".gguf")
+
+
+# ---------------------------------------------------------------- a model on another computer
+
+# One computer can share its models with another on the same network: only the model runs there. The sessions, their
+# files and their commands stay on the computer that asks. It is plain HTTP with a key, so for a network that is trusted.
+REMOTE = "remote:"  # In front of a model's name where a local one has its path.
+SHARE_PORT = 8790
+SHARE_BODY_BYTES = 8 * 1024 * 1024
+
+
+def remote_settings():
+    """The computer whose models are used, as {"host", "port", "key", "models", "context"}, or {}."""
+    found = (read_json(SETTINGS_FILE, {}) or {}).get("remote")
+    return found if isinstance(found, dict) and {"host", "port", "key", "models"} <= set(found) else {}
+
+
+def remote_models():
+    remote = remote_settings()
+    return [{"path": REMOTE + m["name"], "name": f"{m['name']} (on {remote['host']})", "size": m.get("size", 0)}
+            for m in remote.get("models", [])]
+
+
+def set_remote(address, key):
+    """Use another computer's shared models, checking that it answers. "off" stops. Returns (succeeded, message)."""
+    address, key = str(address).strip(), str(key).strip()
+    saved = read_json(SETTINGS_FILE, {}) or {}
+    if address.lower() == "off":
+        saved.pop("remote", None)
+        write_json(SETTINGS_FILE, saved)
+        return True, "No longer using another computer's models."
+    match = re.fullmatch(r"(?:http://)?([A-Za-z0-9.-]+)(?::(\d{1,5}))?/?", address)
+    if not match or not re.fullmatch(r"[A-Za-z0-9_-]{8,200}", key):
+        return False, "Enter the other computer's address and key, as it shows them."
+    host, port = match[1], int(match[2] or SHARE_PORT)
+    connection = http.client.HTTPConnection(host, port, timeout=10)  # Not urllib, which might go through a proxy.
+    try:
+        connection.request("GET", "/models", headers={"Authorization": "Bearer " + key})
+        response = connection.getresponse()
+        if response.status != 200:
+            return False, "It refused the key." if response.status == 401 else f"It answered {response.status}."
+        found = json.loads(response.read(1024 * 1024))
+        models = [{"name": str(m["name"])[:200], "size": int(m["size"])} for m in found["models"]]
+        context = int(found["context"])
+    except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError) as exc:
+        return False, f"{host}:{port} couldn't be reached: {exc}"
+    finally:
+        connection.close()
+    saved["remote"] = {"host": host, "port": port, "key": key, "models": models, "context": context}
+    private_folder(BASE)
+    write_json(SETTINGS_FILE, saved)
+    os.chmod(SETTINGS_FILE, 0o600)
+    return True, f"Connected: {len(models)} model(s) from {host} are in the list."
+
+
+def share_settings():
+    saved = (read_json(SETTINGS_FILE, {}) or {}).get("share")
+    saved = saved if isinstance(saved, dict) else {}
+    return {"on": saved.get("on") is True and bool(saved.get("key")), "key": str(saved.get("key") or "")}
+
+
+def save_share(action):
+    """"on", "off", or "renew" for a new key, which shuts out whoever has the old one."""
+    saved = read_json(SETTINGS_FILE, {}) or {}
+    share = share_settings()
+    key = secrets.token_urlsafe(24) if action == "renew" or not share["key"] else share["key"]
+    saved["share"] = {"on": action == "on" or (action == "renew" and share["on"]), "key": key}
+    private_folder(BASE)
+    write_json(SETTINGS_FILE, saved)
+    os.chmod(SETTINGS_FILE, 0o600)
+
+
+class ShareHandler(http.server.BaseHTTPRequestHandler):
+    """The two things another computer may do: list the models, and ask one for a reply. Nothing else is offered."""
+
+    timeout = 60
+
+    def log_message(self, *args):
+        pass
+
+    def answer(self, status, value):
+        data = json.dumps(value).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def allowed(self):
+        share = share_settings()
+        sent = self.headers.get("Authorization", "").encode("utf-8", "replace")
+        address = ipaddress.ip_address(self.client_address[0])
+        if not share["on"] or not (address.is_private or address.is_loopback) \
+                or not hmac.compare_digest(sent, ("Bearer " + share["key"]).encode()):
+            self.answer(401, {"error": "Not allowed."})
+            return False
+        return True
+
+    def do_GET(self):
+        if self.allowed():
+            if self.path != "/models":
+                self.answer(404, {"error": "Not found."})
+                return
+            self.answer(200, {"models": [{"name": m["name"], "size": m["size"]} for m in find_models()],
+                              "context": settings()["context"]})
+
+    def do_POST(self):
+        if not self.allowed():
+            return
+        where = urllib.parse.urlsplit(self.path)
+        name = urllib.parse.parse_qs(where.query).get("model", [""])[0]
+        model = next((m["path"] for m in find_models() if m["name"] == name), "")
+        try:
+            length = int(self.headers.get("Content-Length", 0))
+        except ValueError:
+            length = 0
+        if where.path != "/v1/chat/completions" or not model or not 0 < length <= SHARE_BODY_BYTES:
+            self.answer(404, {"error": "No such model here."})
+            return
+        body = self.rfile.read(length)
+        lease = os.path.join(LEASES, "shared-" + secrets.token_hex(8) + ".json")
+        since, finished = time.time(), threading.Event()
+
+        def want():
+            write_json(lease, {"beat": time.time(), "model": model, "busy": True, "since": since})
+
+        def keep_wanting():
+            while not finished.wait(HEARTBEAT_SECONDS):
+                want()
+
+        connection = None
+        try:
+            private_folder(LEASES)
+            want()
+            threading.Thread(target=keep_wanting, daemon=True).start()
+            checked = 0
+            while True:
+                state = read_json(SERVER_FILE, {})
+                if fresh(state):
+                    error = (state.get("errors") or {}).get(model)
+                    if error and error.get("at", 0) >= since:
+                        self.answer(503, {"error": error.get("message")})
+                        return
+                    if state.get("ready") and state.get("model") == model and healthy(state["port"], state["key"]):
+                        break
+                if time.time() - since > LOAD_SECONDS:
+                    self.answer(503, {"error": "The model didn't become ready in time."})
+                    return
+                if time.time() - checked > 3:
+                    checked = time.time()
+                    ensure_manager()
+                time.sleep(POLL_SECONDS)
+            connection = http.client.HTTPConnection("127.0.0.1", state["port"], timeout=900)
+            connection.request("POST", "/v1/chat/completions", body,
+                               {"Content-Type": "application/json", "Authorization": "Bearer " + state["key"]})
+            response = connection.getresponse()
+            self.send_response(response.status)
+            self.send_header("Content-Type", response.headers.get("Content-Type", "application/json"))
+            self.send_header("X-Context", str(state.get("context") or 0))
+            self.end_headers()  # No length: the reply ends when the connection does.
+            for piece in iter(response.readline, b""):
+                self.wfile.write(piece)
+                self.wfile.flush()
+        except (OSError, http.client.HTTPException):
+            pass  # The other computer stopped listening, or the model's server went.
+        finally:
+            finished.set()
+            if connection:
+                connection.close()
+            remove(lease)
+
+
+share_server = {"server": None, "lock": threading.Lock()}
+
+
+def apply_share():
+    """Start or stop listening to match the settings. Returns an error message, or ""."""
+    with share_server["lock"]:
+        on = share_settings()["on"]
+        if on and not share_server["server"]:
+            try:
+                server = http.server.ThreadingHTTPServer(("0.0.0.0", SHARE_PORT), ShareHandler)
+            except OSError as exc:
+                return f"Port {SHARE_PORT} couldn't be opened: {exc}"
+            server.daemon_threads = True
+            share_server["server"] = server
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+        elif not on and share_server["server"]:
+            share_server["server"].shutdown()
+            share_server["server"].server_close()
+            share_server["server"] = None
+        return ""
 
 
 def free_memory():
@@ -640,6 +837,8 @@ def save_search_url(value):
 def context_window(model):
     """The context size a session's model has now: what the loaded server was started with, or, when it isn't
     loaded, what the settings will load it with next."""
+    if str(model).startswith(REMOTE):
+        return remote_settings().get("context") or settings()["context"]
     state = read_json(SERVER_FILE, {})
     if fresh(state) and state.get("ready") and state.get("model") == model and state.get("context"):
         return state["context"]
@@ -656,10 +855,20 @@ def llama_options():
     return options
 
 
+def share_state():
+    share = share_settings()
+    address = ""
+    with contextlib.suppress(OSError), socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+        probe.connect(("192.0.2.1", 9))  # Sends nothing: it only picks the address traffic would leave from.
+        address = probe.getsockname()[0]
+    return {"on": share["on"], "key": share["key"] if share["on"] else "", "address": f"{address}:{SHARE_PORT}" if address else ""}
+
+
 def overview():
     """What the New session form needs to know."""
     kind = engine_kind()
-    return {"models": find_models(), "installed": bool(server_command()), "install": installer.state(),
+    return {"models": find_models() + remote_models(), "share": share_state(),
+            "remote": {key: value for key, value in remote_settings().items() if key in ("host", "port")}, "installed": bool(server_command()), "install": installer.state(),
             "download": sum(size for _, _, size in ENGINES[kind]) if kind else 0, "context": settings()["context"],
             "modelInstall": model_installer.state(), "modelName": MODEL_NAME.removesuffix(".gguf"), "modelSize": MODEL_FILE[2],
             "freeMemory": free_memory(),
@@ -2070,7 +2279,7 @@ class Agent:
             "beat": time.time(), "pid": os.getpid(), "started": self.started, "state": self.state,
             "context": self.context, "contextLimit": self.context_limit, "mode": self.mode, "asking": self.asking, "build": BUILD})
         lease = os.path.join(LEASES, self.id + ".json")
-        if self.wanting_since:
+        if self.wanting_since and not self.about["model"].startswith(REMOTE):  # Another computer loads that one.
             write_json(lease, {"beat": time.time(), "model": self.about["model"], "busy": True, "since": self.wanting_since})
         else:
             remove(lease)
@@ -2119,6 +2328,13 @@ class Agent:
 
     def server(self):
         """The running server with this session's model, asking the manager for it and waiting."""
+        if self.about["model"].startswith(REMOTE):
+            remote = remote_settings()
+            if not remote:
+                raise ModelError("This session uses another computer's model, and that is no longer set up.")
+            self.context_limit = remote.get("context") or self.context_limit
+            return {"host": remote["host"], "port": remote["port"], "key": remote["key"],
+                    "path": "/v1/chat/completions?" + urllib.parse.urlencode({"model": self.about["model"][len(REMOTE):]})}
         since = self.wanting_since
         deadline = time.time() + LOAD_SECONDS
         checked = 0
@@ -2167,10 +2383,10 @@ class Agent:
         thought = self.thought = []  # What it reasoned before replying, if it does.
         text, calls, usage, finish, shown = [], {}, {}, "", 0
         self.partial = text
-        connection = http.client.HTTPConnection("127.0.0.1", server["port"], timeout=900)
+        connection = http.client.HTTPConnection(server.get("host", "127.0.0.1"), server["port"], timeout=900)
         try:
             self.check_stop()
-            connection.request("POST", "/v1/chat/completions", body,
+            connection.request("POST", server.get("path", "/v1/chat/completions"), body,
                                {"Content-Type": "application/json", "Authorization": "Bearer " + server["key"]})
             self.sock = connection.sock  # Kept here: the connection lets go of it once a reply that ends it starts.
             response = connection.getresponse()

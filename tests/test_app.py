@@ -6439,6 +6439,74 @@ class ReviewRecordTests(unittest.TestCase):
         self.assertIn("fix a.py", sent[0][1]["text"])
 
 
+class SharedModelTests(unittest.TestCase):
+    def setUp(self):
+        self.local = app.bullpen_local
+        folder = tempfile.mkdtemp(dir=CONFIG)
+        for name, value in (("BASE", folder), ("SETTINGS_FILE", os.path.join(folder, "settings.json")),
+                            ("find_models", lambda: [{"path": "/m/tiny.gguf", "name": "tiny", "size": 5}])):
+            patcher = mock.patch.object(self.local, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        server = self.local.http.server.ThreadingHTTPServer(("127.0.0.1", 0), self.local.ShareHandler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        self.port = server.server_address[1]
+
+    def test_off_until_shared_and_only_with_the_key(self):
+        address = f"127.0.0.1:{self.port}"
+        self.assertFalse(self.local.share_settings()["on"])
+        self.local.save_share("on")
+        key = self.local.share_settings()["key"]
+        self.assertIn("refused", self.local.set_remote(address, "wrong-key-here")[1])
+        self.assertTrue(self.local.set_remote(address, key)[0])
+        self.assertEqual([m["path"] for m in self.local.remote_models()], ["remote:tiny"])
+        self.assertTrue(self.local.usable_model("remote:tiny"))
+        self.assertEqual(self.local.model_label("remote:tiny"), "tiny")
+        self.local.save_share("off")
+        self.assertFalse(self.local.set_remote(address, key)[0])
+        self.local.set_remote("off", "")
+        self.assertFalse(self.local.usable_model("remote:tiny"))
+
+    def test_a_reply_is_asked_for_from_here_and_relayed_back(self):
+        got = {}
+
+        class Fake(self.local.http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                got["auth"] = self.headers["Authorization"]
+                got["body"] = self.rfile.read(int(self.headers["Content-Length"]))
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                self.wfile.write(b'data: {"choices":[{"delta":{"content":"hello"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n')
+
+        fake = self.local.http.server.ThreadingHTTPServer(("127.0.0.1", 0), Fake)
+        threading.Thread(target=fake.serve_forever, daemon=True).start()
+        self.addCleanup(fake.server_close)
+        self.addCleanup(fake.shutdown)
+        folder = os.path.dirname(self.local.SETTINGS_FILE)
+        state = {"ready": True, "model": "/m/tiny.gguf", "port": fake.server_address[1], "key": "inner", "context": 4096}
+        for name, value in (("SERVER_FILE", os.path.join(folder, "server.json")), ("LEASES", os.path.join(folder, "leases")),
+                            ("healthy", lambda port, key: True), ("ensure_manager", lambda: None)):
+            patcher = mock.patch.object(self.local, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.local.write_json(self.local.SERVER_FILE, {**state, "beat": time.time()})
+        self.local.save_share("on")
+        self.assertTrue(self.local.set_remote(f"127.0.0.1:{self.port}", self.local.share_settings()["key"])[0])
+        agent = self.local.Agent.__new__(self.local.Agent)
+        agent.__dict__.update(id="x", folder=folder, mode="read", context_limit=100, about={"model": "remote:tiny"})
+        agent.set_state, agent.check_stop = lambda state: None, lambda: None
+        text, calls, _ = agent.ask([{"role": "user", "content": "hi"}], tools=False, shown_live=False)
+        self.assertEqual((text, calls, got["auth"]), ("hello", [], "Bearer inner"))
+        self.assertIn(b'"hi"', got["body"])
+        self.assertTrue(wait_for(lambda: not os.listdir(self.local.LEASES), 5))
+
+
 class LocalSkillTests(unittest.TestCase):
     def test_listed_briefly_and_read_when_asked_for(self):
         local = app.bullpen_local

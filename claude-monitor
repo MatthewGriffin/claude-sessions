@@ -5362,9 +5362,10 @@ def start_local_session(monitor, request):
         return False, "That message is too long."
     if not model:
         return False, "Choose a model file."
-    if not os.path.isabs(model) or not bullpen_local.usable_model(model):
+    remote = model.startswith(bullpen_local.REMOTE)
+    if not (remote or os.path.isabs(model)) or not bullpen_local.usable_model(model):
         return False, f"That isn't a model file Bullpen can use (a .gguf chat model): {model}"
-    if not bullpen_local.server_command():
+    if not remote and not bullpen_local.server_command():
         return False, "llama.cpp, which runs the model, isn't installed yet. Click Download llama.cpp first."
     mode = str(request.get("localMode") or "auto")
     if mode not in bullpen_local.MODES:
@@ -5563,8 +5564,8 @@ def local_command(monitor, session, name, value):
     if session["status"] != "idle":
         return False, f"/{name} has to wait until it's idle."
     if name == "model":
-        models = bullpen_local.find_models()
-        path = value if os.path.isabs(value) else next((m["path"] for m in models if m["name"].lower() == value.lower()), "")
+        models = bullpen_local.find_models() + bullpen_local.remote_models()
+        path = value if os.path.isabs(value) or value.startswith(bullpen_local.REMOTE) else next((m["path"] for m in models if m["name"].lower() == value.lower()), "")
         if not path or not bullpen_local.usable_model(path):
             return False, "Models: " + (", ".join(m["name"] for m in models) or "none found") + ". Use /model NAME."
         bullpen_local.post(session["id"], "set", model=path)
@@ -9655,6 +9656,24 @@ def set_phone(monitor, request):
 POST_ROUTES["/api/sessions/phone"] = set_phone
 
 
+def share_models(monitor, request):
+    """Share this computer's local models with another on the network, or stop."""
+    action = request.get("action")
+    if action not in ("on", "off", "renew"):
+        return False, "Unknown action."
+    bullpen_local.save_share(action)
+    error = bullpen_local.apply_share()
+    return (False, error) if error else (True, bullpen_local.share_state())
+
+
+def use_remote_models(monitor, request):
+    return bullpen_local.set_remote(request.get("address", ""), request.get("key", ""))
+
+
+POST_ROUTES["/api/sessions/share-models"] = share_models
+POST_ROUTES["/api/sessions/remote-models"] = use_remote_models
+
+
 # Kinds of file that opening would run rather than show. These go to a text editor instead.
 RUNNABLE_FILES = frozenset(".appimage .bat .cmd .com .cpl .desktop .exe .hta .jar .js .jse .lnk .msc .msi .pl .ps1 .py .pyw .rb .reg .scr "
                            ".sh .url .vbe .vbs .wsf .wsh".split())
@@ -10411,7 +10430,7 @@ textarea{min-height:110px;resize:vertical}
 <dialog id="newDlg" aria-labelledby="newTitle"><form id="newForm"><h2 id="newTitle">New session</h2>
 <label>Program<select id="newProg"><option value="claude">Claude Code</option><option value="copilot">GitHub Copilot CLI</option><option value="local">Local model</option></select></label>
 <div id="newLocalBox" hidden><label>Model<select id="newLocalModel"></select></label>
-<label>Or the path of a .gguf model file<input id="newLocalPath" autocomplete="off" placeholder="Only if it isn't listed above"></label>
+<details id="netModels"><summary>Models over your network</summary><p class="note">Share this computer's models, or use another's. Only the model runs on the other computer: files and commands stay where the session is. What's sent isn't encrypted, so only do this on a network you trust.</p><p id="shareText" class="note"></p><button type="button" id="shareToggle">Share this computer's models</button> <button type="button" id="shareRenew" hidden>New key</button><label>Another computer's address<input id="remoteAddress" autocomplete="off" placeholder="192.168.1.10:8790"></label><label>Its key<input id="remoteKey" type="password" autocomplete="off"></label><button type="button" id="remoteUse">Use its models</button> <button type="button" id="remoteOff" hidden>Stop using them</button><p id="remoteText" class="note" role="status"></p></details><label>Or the path of a .gguf model file<input id="newLocalPath" autocomplete="off" placeholder="Only if it isn't listed above"></label>
 
 <div id="newEngine" hidden><p id="newEngineText" class="note"></p><button type="button" id="newEngineGet">Download llama.cpp</button></div><div id="newModelGet" hidden><p id="newModelText" class="note"></p><button type="button" id="newModelDownload"></button></div><details id="newLlama"><summary>llama.cpp settings (every local model)</summary><div id="newLlamaFields"></div><button type="button" id="newLlamaSave">Save settings</button> <span id="newLlamaSaid" class="note"></span></details></div>
 <label>Folder<input id="newCwd" list="cwds" required placeholder="/path/to/project" autocomplete="off"><datalist id="cwds"></datalist></label>
@@ -12820,9 +12839,11 @@ async function loadLocal(){
  list.replaceChildren(...(d.models.length?d.models:[{path:'',name:'No model files found',size:0}]).map(m=>{
   const o=el('option','',null,m.size?m.name+' ('+gigabytes(m.size)+')':m.name);o.value=m.path;o.title=m.path;return o}));
  if(d.models.some(m=>m.path===chosen))list.value=chosen;
+ showNetwork(d);
  const i=d.install;
- $('newEngine').hidden=d.installed;
- $('newStart').disabled=$('newProg').value==='local'&&!d.installed;
+ const away=list.value.startsWith('remote:');  // Runs on another computer, so needs no llama.cpp here.
+ $('newEngine').hidden=d.installed||away;
+ $('newStart').disabled=$('newProg').value==='local'&&!d.installed&&!away;
  $('newEngineGet').hidden=i.running||!d.download;
  $('newEngineText').textContent=i.running?'Downloading llama.cpp: '+Math.floor(100*i.done/(i.total||1))+'% of '+gigabytes(i.total):
   i.problem||(d.download?'llama.cpp runs the model, and isn\u2019t installed yet. Click Download llama.cpp: Bullpen fetches it from its GitHub releases ('+gigabytes(d.download)+') and checks it. Start session works once it\u2019s installed.':'There\u2019s no download of llama.cpp for this computer.');
@@ -12835,6 +12856,26 @@ async function loadLocal(){
   m.problem||'No model file was found. Bullpen can download one from Hugging Face and check it.';
  if((!d.installed||m.running||!d.models.length)&&$('newDlg').open&&$('newProg').value==='local')localTimer=setTimeout(loadLocal,i.running||m.running?1000:5000);
 }
+function showNetwork(d){
+ const s=d.share,r=d.remote;
+ $('shareText').textContent=s.on?'Shared. On the other computer enter address '+(s.address||'(no network found)')+' and key '+s.key:'Not shared.';
+ $('shareToggle').textContent=s.on?'Stop sharing':'Share this computer\u2019s models';
+ $('shareToggle').dataset.action=s.on?'off':'on';
+ $('shareRenew').hidden=!s.on;
+ $('remoteOff').hidden=!r.host;
+ if(r.host&&!$('remoteAddress').value)$('remoteAddress').value=r.host+':'+r.port;
+}
+async function netPost(path,body){
+ const r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+ const d=await r.json().catch(()=>({error:'Unexpected response (HTTP '+r.status+').'}));
+ $('remoteText').textContent=d.error||(typeof d.message==='string'?d.message:'');
+ loadLocal();
+}
+$('shareToggle').addEventListener('click',()=>netPost('/api/sessions/share-models',{action:$('shareToggle').dataset.action}));
+$('shareRenew').addEventListener('click',()=>netPost('/api/sessions/share-models',{action:'renew'}));
+$('remoteUse').addEventListener('click',()=>netPost('/api/sessions/remote-models',{address:$('remoteAddress').value,key:$('remoteKey').value}));
+$('remoteOff').addEventListener('click',()=>netPost('/api/sessions/remote-models',{address:'off',key:''}));
+$('newLocalModel').addEventListener('change',()=>loadLocal());
 // Filled once, so that looking again doesn't undo what's being typed. Empty means llama.cpp decides.
 function showLlama(settings){
  const box=$('newLlamaFields');
@@ -13660,7 +13701,7 @@ def run_web(monitor, port, open_browser, app_browser_command=None, browser_pid=N
                 self.send_json(200, {"code": code})
                 return
             action = POST_ROUTES.get(self.path)
-            if self.on_phone and action in (set_phone, install_engine, install_ffmpeg, install_model, open_changed_file, save_llama_settings):
+            if self.on_phone and action in (set_phone, share_models, use_remote_models, install_engine, install_ffmpeg, install_model, open_changed_file, save_llama_settings):
                 self.respond(403, "text/plain", b"forbidden")  # Only this computer turns phone access on or installs programs.
                 return
             if not action:
@@ -13728,6 +13769,10 @@ def run_web(monitor, port, open_browser, app_browser_command=None, browser_pid=N
     phone["handler"] = type("PhoneHandler", (Handler,), {"on_phone": True})
     if phone_settings()["enabled"]:
         threading.Thread(target=start_phone_on_launch, daemon=True).start()
+    if bullpen_local.share_settings()["on"]:
+        problem = bullpen_local.apply_share()
+        if problem:
+            print(problem, file=sys.stderr)
     if app_browser_command:
         threading.Thread(target=server.serve_forever, daemon=True).start()
         attached_browser_pid = browser_pid or start_app_window(app_browser_command, app_url).pid
