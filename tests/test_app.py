@@ -6342,6 +6342,41 @@ class PastSearchTests(unittest.TestCase):
             self.assertEqual(app.search_past("giraffe")["results"], [])
 
 
+@unittest.skipIf(not shutil.which("git"), "needs git")
+class WorktreeAndReviewTests(unittest.TestCase):
+    def setUp(self):
+        self.root = os.path.realpath(tempfile.mkdtemp(dir=CONFIG))
+        self.project = os.path.join(self.root, "project")
+        os.makedirs(self.project)
+        for arguments in (("init", "-q"), ("config", "user.email", "a@b"), ("config", "user.name", "a")):
+            app.git(self.project, *arguments)
+        self.put("a.py", "one\n")
+        app.git(self.project, "add", "a.py")
+        self.assertTrue(app.git(self.project, "commit", "-qm", "x")[0])
+
+    def put(self, name, text):
+        with open(os.path.join(self.project, name), "w") as handle:
+            handle.write(text)
+
+    def test_each_task_has_its_own_and_an_approved_one_is_used_again(self):
+        first, _ = app.task_worktree(self.project, "Fix the parser!", None)
+        second, _ = app.task_worktree(self.project, "Fix the parser!", None)
+        self.assertEqual((os.path.basename(first), os.path.basename(second)),
+                         ("project-wt-fix-the-parser", "project-wt-fix-the-parser-2"))
+        self.assertEqual(app.task_worktree(self.project, "Fix the parser!", first)[0], first)
+        self.assertTrue(app.task_worktree(self.root, "x", None)[1])
+
+    def test_changes_and_new_files_are_reviewed_but_not_hidden_ones(self):
+        self.assertTrue(app.review_changes(self.project)[2])
+        self.put("a.py", "two\n")
+        self.put("new.py", "made\n")
+        self.put(".env", "SECRET\n")
+        diff, files, problem = app.review_changes(self.project)
+        self.assertEqual((sorted(files), problem), (["a.py", "new.py"], ""))
+        self.assertIn("+two", diff)
+        self.assertNotIn("SECRET", diff)
+
+
 class LocalSkillTests(unittest.TestCase):
     def test_listed_briefly_and_read_when_asked_for(self):
         local = app.bullpen_local

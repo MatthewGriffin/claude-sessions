@@ -82,6 +82,14 @@ log format and screen are internal, so fields may go blank after an update.
 **Search past conversations** with the box by **Previous sessions**: it looks through what was said in Claude,
 Copilot and local sessions on this computer (not tools' output), newest first. Results in that list can be resumed.
 
+**A task in its own worktree:** tick **In its own git worktree** in New session, and the session works on a new branch
+`bullpen/<name>` in a folder beside the project, so two sessions don't overwrite each other. Bullpen never removes
+it: merge the branch, then `git worktree remove` it.
+
+**Second opinion:** **Review** on an open session has Claude, Copilot or a local model look over that folder's
+uncommitted changes. You see which files would be sent first. Claude and Copilot reviews send them off the computer and
+use your allowance; nothing is changed, and nothing runs unless you press it.
+
 **Usage** is shown in the session you have open, not in the bar at the top: a Claude session shows the
 account's 5-hour and 7-day limits, and a Copilot session shows what it has used itself (AI credits, requests,
 tokens and lines changed), since Copilot doesn't report account limits to other programs.
