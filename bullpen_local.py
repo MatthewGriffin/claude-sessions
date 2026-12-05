@@ -855,9 +855,9 @@ def llama_options():
     return options
 
 
-def ask_once(messages):
-    """One short reply from a local model, outside any session: the one already loaded if there is one, else another
-    computer's if that is what's set up. Raises ModelError."""
+def ask_once(messages, wanted=""):
+    """One short reply from a local model, outside any session: the one wanted, else the one already loaded, else one
+    on this computer, else another computer's. Raises ModelError."""
     state = read_json(SERVER_FILE, {})
     models = find_models()
     loaded = state.get("model") if fresh(state) and state.get("ready") else None
@@ -865,16 +865,17 @@ def ask_once(messages):
     lease = os.path.join(LEASES, "once-" + secrets.token_hex(8) + ".json")
     finished = threading.Event()
     try:
-        if not loaded and not models:
+        if wanted.startswith(REMOTE) or not wanted and not loaded and not models:
             remote = remote_settings()
             if not remote or not remote["models"]:
                 raise ModelError("There's no local model to ask.")
             host, port, key = remote["host"], remote["port"], remote["key"]
-            path = "/v1/chat/completions?" + urllib.parse.urlencode({"model": remote["models"][0]["name"]})
+            path = "/v1/chat/completions?" + urllib.parse.urlencode(
+                {"model": wanted[len(REMOTE):] if wanted else remote["models"][0]["name"]})
         else:
             if not server_command():
                 raise ModelError("llama.cpp isn't installed.")
-            model, since = loaded or models[0]["path"], time.time()
+            model, since = wanted or loaded or models[0]["path"], time.time()
             private_folder(LEASES)
 
             def want():

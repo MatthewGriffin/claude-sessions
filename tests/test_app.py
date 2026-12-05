@@ -6539,8 +6539,10 @@ class ExplanationTests(unittest.TestCase):
         self.assertEqual(app.explain_order("copilot"), ["copilot", "claude", "local"])
         self.assertEqual(app.explain_order("local"), ["local"])
         self.assertEqual(app.explain_order("off"), [])
+        self.assertEqual([app.explain_order("same", p) for p in ("claude", "copilot", "local")],
+                         [["claude", "local"], ["copilot", "local"], ["local"]])
 
-        def explain(name, text):
+        def explain(name, text, model=""):
             if name != "local":
                 raise OSError("no subscription")
             return "Aim: list files"
