@@ -189,6 +189,9 @@ the model, `/compact` and `/clear` wait until it's idle.
   model changes files, and sends failures back to it, up to twice for a message. You're asked to allow it exactly as
   for any command. Existing test files it changed with its editing tools are pointed out; changes made by commands
   it runs aren't detected.
+- **No web:** `/web off` stops every local session opening pages or searching (`/web on` allows it again). Without it,
+  a session can open an address it has, asking first as its permission level says. A command you allow can still use
+  the network either way.
 - **Web search:** off until you give it your own [SearXNG](https://docs.searxng.org) server, with
   `/websearch http://ADDRESS:PORT` (`/websearch off` stops it; it's `search_url` in
   `~/.claude/monitor/local/settings.json`). The server must allow the `json` format. Your queries go to it, and from

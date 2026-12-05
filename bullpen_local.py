@@ -584,6 +584,23 @@ def save_llama(values):
     return True, f"Saved{': ' + changed if changed else ''}. It applies {when}, to every local session."
 
 
+def web_allowed():
+    """False once the user has turned web access off, with /web off: no pages and no searches."""
+    return (read_json(SETTINGS_FILE, {}) or {}).get("web") is not False
+
+
+def save_web(on):
+    saved = read_json(SETTINGS_FILE, {}) or {}
+    saved.pop("web", None)
+    if not on:
+        saved["web"] = False
+    private_folder(BASE)
+    write_json(SETTINGS_FILE, saved)
+
+
+WEB_OFF = "Web access is turned off (the user can turn it on with /web on). Don't try to reach the web another way."
+
+
 def search_url():
     """The user's own SearXNG server, which turns web search on. "" when there isn't one."""
     value = (read_json(SETTINGS_FILE, {}) or {}).get("search_url")
@@ -1858,8 +1875,8 @@ SYSTEM_PROMPT = """You are a coding assistant working in the project folder "{pr
 a drive letter is a full path: give it to the tools exactly as the user wrote it. list_files may not show everything, so \
 try a path the user named before saying it doesn't exist.
 
-{abilities} You can also open web pages with fetch_url, and use files outside the project folder by giving their \
-full path; the user is asked before either, so just try. This limits only what your tools do: in your replies you can explain, summarise and write whatever you are \
+{abilities} {web} You can also use files outside the project folder by giving their \
+full path; the user is asked first, so just try. This limits only what your tools do: in your replies you can explain, summarise and write whatever you are \
 asked for.
 
 Look before you answer, and never guess what a file contains. To find something by its name or wording (a function, a \
@@ -2131,7 +2148,7 @@ class Agent:
         """One reply from the model, as (text, calls, usage). What's written shows while it's being written."""
         server = self.server()
         self.set_state("working")
-        offered = {"tools": [*TOOLS, WEB_TOOL, QUESTION_TOOL, *([SEARCH_TOOL] if search_url() else []), *([] if self.mode == "read" else [*ACTION_TOOLS, REMEMBER_TOOL]),
+        offered = {"tools": [*TOOLS, *([WEB_TOOL] if web_allowed() else []), QUESTION_TOOL, *([SEARCH_TOOL] if web_allowed() and search_url() else []), *([] if self.mode == "read" else [*ACTION_TOOLS, REMEMBER_TOOL]),
                               *([SKILL_TOOL] if find_skills() else [])]} if tools else {}  # Only what there is to use.
         body = json.dumps({"messages": messages, **offered, **reply_options(), "stream": True,
                            "stream_options": {"include_usage": True}, "cache_prompt": True}).encode()
@@ -2225,6 +2242,8 @@ class Agent:
         return True
 
     def browse(self, raw):
+        if not web_allowed():
+            return {"result": WEB_OFF, "failed": True}
         arguments, wrong = read_arguments("fetch_url", raw)
         if wrong:
             return {"result": wrong, "failed": True}
@@ -2235,6 +2254,8 @@ class Agent:
 
     def web_search(self, raw):
         """A search leaves the computer, so a session asks before its first one with each server."""
+        if not web_allowed():
+            return {"result": WEB_OFF, "failed": True}
         arguments, wrong = read_arguments("web_search", raw)
         if wrong:
             return {"result": wrong, "failed": True}
@@ -2475,7 +2496,8 @@ class Agent:
         compacted = False
         abilities = READ_ABILITIES if self.mode == "read" else ACT_ABILITIES.format(
             shell="the Windows command prompt (cmd)" if WINDOWS else "a Linux shell (sh)")
-        system = {"role": "system", "content": SYSTEM_PROMPT.format(project=files.root, abilities=abilities)
+        system = {"role": "system", "content": SYSTEM_PROMPT.format(project=files.root, abilities=abilities,
+                  web="You can open web pages with fetch_url; the user may be asked first, so just try." if web_allowed() else WEB_OFF)
                   + project_instructions(files.root) + memory_notes(files.root) + skill_list() + named_paths(message)}
         base_system = system["content"]
         asked = {}

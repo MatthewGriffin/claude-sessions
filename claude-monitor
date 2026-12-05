@@ -5454,6 +5454,7 @@ def local_commands():
               ("goal", "[text|off]", "Keep one objective in view", []),
               ("undo", "", "Put back the files the last message's edits changed", []),
               ("tests", "[command|off]", "After changes, run this test command and have failures fixed", []),
+              ("web", "[on|off]", "Let local sessions open web pages and search, or not", []),
               ("websearch", "[address|off]", "Search the web through your own SearXNG server", []),
               ("schedule", "[interval task|off n]", "Run a read-only check on a timer", []),
               ("llama", "[setting value]", "llama.cpp settings, kept for every local session", [
@@ -5506,6 +5507,15 @@ def local_command(monitor, session, name, value):
     if name == "schedule":
         about = bullpen_local.meta(session["id"]) or {}
         return bullpen_local.schedule_command(value, about.get("cwd", ""), about.get("model", ""))
+    if name == "web":
+        if value.lower() in ("on", "off"):
+            bullpen_local.save_web(value.lower() == "on")
+        elif value:
+            return False, "Use /web on or /web off."
+        if bullpen_local.web_allowed():
+            return True, "Web access is on for local sessions: they can open pages, and search if /websearch has a server."
+        return True, ("Web access is off for every local session: no pages and no searches. A command you allow can still use "
+                      "the network.")
     if name == "websearch":
         if not value:
             now = bullpen_local.search_url()

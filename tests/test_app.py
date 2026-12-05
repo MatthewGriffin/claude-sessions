@@ -6193,6 +6193,16 @@ class LocalWebSearchTests(unittest.TestCase):
             patcher.start()
             self.addCleanup(patcher.stop)
 
+    def test_web_off_stops_pages_and_searches(self):
+        self.local.save_search_url("http://pi.local:8888")
+        self.local.save_web(False)
+        agent = types.SimpleNamespace(mode="all", about={})
+        self.assertIn("turned off", self.local.Agent.browse(agent, json.dumps({"url": "https://x.example"}))["result"])
+        self.assertIn("turned off", self.local.Agent.web_search(agent, json.dumps({"query": "cats"}))["result"])
+        self.assertEqual(self.local.search_url(), "http://pi.local:8888")
+        self.local.save_web(True)
+        self.assertTrue(self.local.web_allowed())
+
     def test_off_until_a_server_is_given(self):
         self.assertEqual(self.local.search_url(), "")
         for bad in ("pi:8888", "file:///etc", "http://a:b@host", "http://host?q=1"):
