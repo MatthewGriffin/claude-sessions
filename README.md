@@ -79,6 +79,9 @@ its model, context and mode, the conversation, the files it changed, its subagen
 running in the background. `copilot` must be on your PATH to start or resume sessions from the app. Copilot's
 log format and screen are internal, so fields may go blank after an update.
 
+**Search past conversations** with the box by **Previous sessions**: it looks through what was said in Claude,
+Copilot and local sessions on this computer (not tools' output), newest first. Results in that list can be resumed.
+
 **Usage** is shown in the session you have open, not in the bar at the top: a Claude session shows the
 account's 5-hour and 7-day limits, and a Copilot session shows what it has used itself (AI credits, requests,
 tokens and lines changed), since Copilot doesn't report account limits to other programs.

@@ -6328,6 +6328,20 @@ class LocalSideQuestionTests(unittest.TestCase):
         self.assertEqual(local.conversation(events), [{"role": "user", "content": "fix it"}])
 
 
+class PastSearchTests(unittest.TestCase):
+    def test_finds_what_was_said_and_not_tool_output(self):
+        folder = tempfile.mkdtemp(dir=CONFIG)
+        path = os.path.join(folder, "a.jsonl")
+        with open(path, "w", encoding="utf-8") as handle:
+            for entry in ({"type": "user", "cwd": "/work", "message": {"content": "fix the zebra parser"}},
+                          {"type": "user", "message": {"content": [{"type": "tool_result", "content": "giraffe output"}]}}):
+                handle.write(json.dumps(entry) + "\n")
+        with mock.patch.object(app, "conversation_files", lambda: [(1.0, "claude", "a", path)]):
+            found = app.search_past("Zebra Parser")["results"]
+            self.assertEqual([(r["id"], r["cwd"], r["title"]) for r in found], [("a", "/work", "fix the zebra parser")])
+            self.assertEqual(app.search_past("giraffe")["results"], [])
+
+
 class LocalSkillTests(unittest.TestCase):
     def test_listed_briefly_and_read_when_asked_for(self):
         local = app.bullpen_local
