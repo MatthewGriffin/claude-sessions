@@ -5445,6 +5445,7 @@ def local_commands():
               ("clear", "", "Forget the conversation so far", []),
               ("tests", "[command|off]", "After changes, run this test command and have failures fixed", []),
               ("websearch", "[address|off]", "Search the web through your own SearXNG server", []),
+              ("schedule", "[interval task|off n]", "Run a read-only check on a timer", []),
               ("llama", "[setting value]", "llama.cpp settings, kept for every local session", [
                   {"value": key, "description": text} for key, text in [*((k, v[0]) for k, v in bullpen_local.LLAMA_SETTINGS.items()),
                                                     *bullpen_local.REPLY_SETTINGS.items()]]),
@@ -5492,6 +5493,9 @@ def local_command(monitor, session, name, value):
     if name == "rename":
         done, message = rename_session(monitor, {"id": session["id"], "name": value})
         return done, message
+    if name == "schedule":
+        about = bullpen_local.meta(session["id"]) or {}
+        return bullpen_local.schedule_command(value, about.get("cwd", ""), about.get("model", ""))
     if name == "websearch":
         if not value:
             now = bullpen_local.search_url()
@@ -8042,6 +8046,16 @@ def deliver_queued(monitor):
             else:
                 # Not retried automatically: part of it may have been typed already.
                 items[0]["error"] = message
+
+
+def run_schedules(monitor):
+    """Local sessions' scheduled check-ins, while the app is running."""
+    while True:
+        time.sleep(60)
+        try:
+            bullpen_local.run_due_schedules()
+        except Exception as exc:  # One bad schedule mustn't end the rest.
+            print(f"Scheduled check-in failed: {exc}", file=sys.stderr)
 
 
 def run_queue_delivery(monitor):
@@ -13191,6 +13205,7 @@ def run_web(monitor, port, open_browser, app_browser_command=None, browser_pid=N
     serving_port = port
     threading.Thread(target=releases.watch, daemon=True).start()
     threading.Thread(target=run_queue_delivery, args=(monitor,), daemon=True).start()
+    threading.Thread(target=run_schedules, args=(monitor,), daemon=True).start()
     threading.Thread(target=installed_commands, daemon=True).start()  # Reading Claude Code takes a few seconds.
     threading.Thread(target=run_skill_trimming, daemon=True).start()
     phone["handler"] = type("PhoneHandler", (Handler,), {"on_phone": True})

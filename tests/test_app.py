@@ -6210,6 +6210,42 @@ class LocalWebSearchTests(unittest.TestCase):
         self.assertIn("https://x.example", text)
 
 
+class LocalScheduleTests(unittest.TestCase):
+    def setUp(self):
+        self.local = app.bullpen_local
+        folder = tempfile.mkdtemp(dir=CONFIG)
+        self.made = []
+        for name, value in (("BASE", folder), ("SCHEDULES_FILE", os.path.join(folder, "schedules.json")),
+                            ("SESSIONS", os.path.join(folder, "sessions")), ("usable_model", lambda path: True),
+                            ("start_agent", lambda session: (True, "")),
+                            ("create", lambda *a: self.made.append(a) or f"s{len(self.made)}")):
+            patcher = mock.patch.object(self.local, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.cwd = folder
+
+    def test_added_listed_and_removed(self):
+        for bad in ("5m look", "2h", "soon look"):
+            self.assertFalse(self.local.schedule_command(bad, self.cwd, "m")[0], bad)
+        self.assertTrue(self.local.schedule_command("2h check the tests", self.cwd, "m", now=0)[0])
+        self.assertIn("every 2h", self.local.schedule_command("", self.cwd, "m")[1])
+        self.assertTrue(self.local.schedule_command("off 1", self.cwd, "m")[0])
+        self.assertEqual(self.local.schedules(), [])
+
+    def test_runs_read_only_when_due_and_skips_a_busy_card(self):
+        self.local.schedule_command("15m look", self.cwd, "m", now=0)
+        with mock.patch.object(self.local, "gpu_busy", lambda: False):
+            self.local.run_due_schedules(now=100)
+            self.assertEqual(self.made, [])
+            self.local.run_due_schedules(now=1000)
+        self.assertEqual(self.made[0][4], "read")
+        with mock.patch.object(self.local, "gpu_busy", lambda: True):
+            self.local.run_due_schedules(now=5000)
+        self.assertEqual(len(self.made), 1)
+        self.assertIn("skipped", self.local.schedules()[0]["last"])
+        self.assertEqual(self.local.schedules()[0]["next"], 5900)
+
+
 class LocalSkillTests(unittest.TestCase):
     def test_listed_briefly_and_read_when_asked_for(self):
         local = app.bullpen_local

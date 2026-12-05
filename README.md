@@ -176,6 +176,11 @@ the model, `/compact` and `/clear` wait until it's idle.
   `/websearch http://ADDRESS:PORT` (`/websearch off` stops it; it's `search_url` in
   `~/.claude/monitor/local/settings.json`). The server must allow the `json` format. Your queries go to it, and from
   it to the search engines it uses. A session asks before its first search, and opening a result asks as any website does.
+- **Scheduled check-ins:** `/schedule 2h WHAT TO CHECK` (`30m`, `2h`, `1d`; at least 15 minutes) runs that task on a
+  timer, with this session's folder and model. `/schedule` lists them and `/schedule off NUMBER` removes one. Each
+  run is a new **Plan only** session, and anything needing your approval waits for you. A run is skipped if a local
+  session is working or waiting, or the graphics card is busy (read on Linux for AMD cards, and from `nvidia-smi`;
+  other cards aren't checked). They run only while Bullpen is running. Only you can add one.
 - Its file tools can't leave the folders you've allowed, including through links that point out of them, or change
   anything in `.git`.
 - **A command you allow is not confined:** it runs as you, and can do anything you can, including using the network.

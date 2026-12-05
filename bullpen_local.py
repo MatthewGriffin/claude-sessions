@@ -1668,6 +1668,123 @@ def delete(session_id):
     shutil.rmtree(session_dir(session_id), ignore_errors=True)
 
 
+# ---------------------------------------------------------------- scheduled check-ins
+
+# Only the user makes these, with /schedule: the model has no tool for it. Each run is a new session in Plan only.
+SCHEDULES_FILE = os.path.join(BASE, "schedules.json")
+SCHEDULE_MINIMUM = 15 * 60
+MAX_SCHEDULES = 10
+GPU_BUSY_PERCENT = 25
+GPU_BUSY_MEMORY = 0.35  # This much of a card in use, with no model loaded, means something else has it.
+schedule_lock = threading.Lock()
+
+
+def schedules():
+    found = (read_json(SCHEDULES_FILE, {}) or {}).get("schedules")
+    return [s for s in found if isinstance(s, dict) and {"id", "cwd", "model", "prompt", "every", "next"} <= set(s)] \
+        if isinstance(found, list) else []
+
+
+def save_schedules(items):
+    private_folder(BASE)
+    write_json(SCHEDULES_FILE, {"schedules": items})
+
+
+def interval_text(seconds):
+    for size, unit in ((86400, "d"), (3600, "h")):
+        if seconds % size == 0:
+            return f"{seconds // size}{unit}"
+    return f"{seconds // 60}m"
+
+
+def schedule_command(value, cwd, model, now=None):
+    """/schedule: list them, add one ("2h check the tests"), or remove one ("off 1"). Returns (succeeded, message)."""
+    now = time.time() if now is None else now
+    first, _, rest = value.strip().partition(" ")
+    with schedule_lock:
+        items = schedules()
+        if not first:
+            listed = "\n".join(f"{n}. every {interval_text(s['every'])} in {s['cwd']}: {s['prompt'][:100]}"
+                               + (f" ({s['last']})" if s.get("last") else "") for n, s in enumerate(items, 1))
+            return True, ((listed + "\n\nRemove one with /schedule off NUMBER.") if items else
+                          "Nothing is scheduled. To add one: /schedule 2h WHAT TO CHECK")
+        if first.lower() == "off":
+            if not rest.strip().isdigit() or not 1 <= int(rest) <= len(items):
+                return False, "Use /schedule off NUMBER, with a number from the /schedule list."
+            gone = items.pop(int(rest) - 1)
+            save_schedules(items)
+            return True, f"No longer scheduled: {gone['prompt'][:100]}"
+        match = re.fullmatch(r"(\d{1,4})([mhd])", first.lower())
+        every = int(match[1]) * {"m": 60, "h": 3600, "d": 86400}[match[2]] if match else 0
+        if every < SCHEDULE_MINIMUM or not rest.strip():
+            return False, "Use /schedule 30m, 2h or 1d followed by what to do. The shortest is 15m."
+        if len(items) >= MAX_SCHEDULES:
+            return False, f"There are already {MAX_SCHEDULES}. Remove one first."
+        items.append({"id": secrets.token_hex(8), "cwd": cwd, "model": model, "prompt": rest.strip()[:2000], "every": every,
+                      "next": now + every})
+        save_schedules(items)
+    return True, (f"Every {interval_text(every)}, starting in {interval_text(every)}, while Bullpen is running. Each run is a new "
+                  "Plan only session, and is skipped if the graphics card is busy.")
+
+
+def gpu_busy():
+    """Whether something is using a graphics card now, such as a game. False when it can't be told."""
+    loaded = fresh(read_json(SERVER_FILE, {}))
+    cards = []  # (percent busy, share of memory in use)
+    if not WINDOWS:
+        for card in glob.glob(os.path.join(GPU_SYSFS, "card*", "device")):
+            with contextlib.suppress(OSError, ValueError, ZeroDivisionError):
+                values = {}
+                for name in ("mem_info_vram_total", "mem_info_vram_used", "gpu_busy_percent"):
+                    with open(os.path.join(card, name)) as handle:
+                        values[name] = int(handle.read())
+                if values["mem_info_vram_total"] >= GPU_MIN_TOTAL:
+                    cards.append((values["gpu_busy_percent"], values["mem_info_vram_used"] / values["mem_info_vram_total"]))
+    program = shutil.which("nvidia-smi")
+    if program:
+        with contextlib.suppress(OSError, ValueError, ZeroDivisionError, subprocess.SubprocessError):
+            result = subprocess.run([program, "--query-gpu=utilization.gpu,memory.used,memory.total", "--format=csv,noheader,nounits"],
+                                    capture_output=True, text=True, timeout=10, stdin=subprocess.DEVNULL,
+                                    creationflags=0x08000000 if WINDOWS else 0)
+            if result.returncode == 0:
+                for line in result.stdout.splitlines():
+                    percent, used, total = (int(part) for part in line.split(","))
+                    cards.append((percent, used / total))
+    return any(percent >= GPU_BUSY_PERCENT or (not loaded and share >= GPU_BUSY_MEMORY) for percent, share in cards)
+
+
+def run_due_schedules(now=None):
+    """Start whichever scheduled check-in is due: one at a time, and never on top of other work."""
+    now = time.time() if now is None else now
+    with schedule_lock:
+        items = schedules()
+        due = next((s for s in items if s["next"] <= now), None)
+        if not due:
+            return
+        due["next"] = now + due["every"]  # From now, so that runs missed while closed don't pile up.
+        previous = agent_state(due.get("session", "")) if due.get("session") else None
+        working = any((agent_state(s) or {}).get("state") in ("working", "waiting") for s in live_ids())
+        skip = ("a local session was busy or waiting for you" if working else "the graphics card was busy" if gpu_busy()
+                else "the model or folder has gone" if not (usable_model(due["model"]) and os.path.isdir(due["cwd"])) else "")
+        if not skip:
+            if previous:
+                post(due["session"], "end")
+            due["session"] = create(due["cwd"], due["model"], due["prompt"], "Scheduled: " + due["prompt"][:40], "read")
+            started, why = start_agent(due["session"])
+            if not started:
+                delete(due.pop("session"))
+                skip = why[:200]
+        due["last"] = time.strftime("%d %b %H:%M ", time.localtime(now)) + (f"skipped: {skip}" if skip else "started")
+        save_schedules(items)
+
+
+def live_ids():
+    found = []
+    with contextlib.suppress(OSError):
+        found = [name for name in os.listdir(SESSIONS) if SESSION_ID.match(name)]
+    return found
+
+
 # ---------------------------------------------------------------- the agent
 
 SYSTEM_PROMPT = """You are a coding assistant working in the project folder "{project}". A path starting with "/" or \
