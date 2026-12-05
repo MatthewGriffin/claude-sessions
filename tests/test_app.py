@@ -6377,6 +6377,21 @@ class WorktreeAndReviewTests(unittest.TestCase):
         self.assertNotIn("SECRET", diff)
 
 
+class ReviewRecordTests(unittest.TestCase):
+    def test_kept_by_session_and_one_cut_off_by_a_restart_says_so(self):
+        folder = tempfile.mkdtemp(dir=CONFIG)
+        sent = []
+        with mock.patch.object(app, "MONITOR_DIR", folder), mock.patch.object(app.bullpen_local, "post", lambda *a, **k: sent.append((a, k))):
+            app.save_review("s", {"id": "1", "reviewer": "claude", "state": "done", "text": "fix a.py", "at": 1})
+            app.save_review("s", {"id": "2", "reviewer": "claude", "state": "running", "text": "", "at": 2})
+            self.assertEqual([r["state"] for r in app.session_reviews("s")], ["done", "failed"])
+            monitor = types.SimpleNamespace(cached={"sessions": [{"id": "s", "provider": "local"}]})
+            self.assertFalse(app.send_review(monitor, {"id": "s", "review": "2"})[0])
+            self.assertTrue(app.send_review(monitor, {"id": "s", "review": "1"})[0])
+        self.assertTrue(sent[0][1]["advice"])
+        self.assertIn("fix a.py", sent[0][1]["text"])
+
+
 class LocalSkillTests(unittest.TestCase):
     def test_listed_briefly_and_read_when_asked_for(self):
         local = app.bullpen_local

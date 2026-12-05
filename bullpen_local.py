@@ -2458,16 +2458,18 @@ class Agent:
                 continue
             append_event(self.id, "user", text=text, steer=True, **({"files": list(files)} if files else {}))
             # Added to what was said before, so that a "don't" in either still means asking.
-            self.message = f"{self.message}\n{text}"
+            if not item.get("advice"):
+                self.message = f"{self.message}\n{text}"
             taken = True
         return taken
 
     # ---- a turn
 
-    def answer(self, message, files_attached=()):
+    def answer(self, message, files_attached=(), advice=False):
         append_event(self.id, "user", text=message, **({"files": list(files_attached)} if files_attached else {}))
         self.turn = secrets.token_hex(8)  # What undo puts back at once.
-        self.message = message  # The user's own words, which are all that can approve anything unasked.
+        # Advice passed on from another model is not the user asking: nothing in it approves anything.
+        self.message = "" if advice else message  # The user's own words, which are all that can approve anything unasked.
         self.set_state("working")
         files = Files(self.about["cwd"], self.permit_folder, self.about.get("folders", []), page_size(self.context_limit))
         compacted = False
@@ -2580,7 +2582,7 @@ class Agent:
                     if item.get("type") == "message" and (str(item.get("text", "")).strip() or item.get("files")):
                         self.set_state("working")
                         self.stop_turn.clear()
-                        self.answer(str(item.get("text", "")), item.get("files") or ())
+                        self.answer(str(item.get("text", "")), item.get("files") or (), bool(item.get("advice")))
                         self.stop_turn.clear()
                         self.set_state("idle")
                         self.beat()

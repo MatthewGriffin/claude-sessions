@@ -88,7 +88,9 @@ it: merge the branch, then `git worktree remove` it.
 
 **Second opinion:** **Review** on an open session has Claude, Copilot or a local model look over that folder's
 uncommitted changes. You see which files would be sent first. Claude and Copilot reviews send them off the computer and
-use your allowance; nothing is changed, and nothing runs unless you press it.
+use your allowance; nothing is changed, and nothing runs unless you press it. You pick the model (and Claude's effort
+level), or which local model. Reviews are listed in the session's **Reviews** tab, where **Send to this session** passes
+one back for it to work on, after you confirm; the review's words never approve a change or a command there.
 
 **Usage** is shown in the session you have open, not in the bar at the top: a Claude session shows the
 account's 5-hour and 7-day limits, and a Copilot session shows what it has used itself (AI credits, requests,
