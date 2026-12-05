@@ -2904,9 +2904,11 @@ class LocalSessionTests(unittest.TestCase):
         session_id = self.start("full")
         self.assertIn("as long as the model can take", self.ended_with(session_id, "error")[-1]["message"])
         app.send_reply(self.monitor, {"id": session_id, "text": "loop"})
-        events = self.ended_with(session_id, "error", turns=2)
-        self.assertIn("without answering", events[-1]["message"])
+        self.assertTrue(wait_for(lambda: [e for e in local.read_events(local.events_path(session_id))[-1:]
+                                          if e["type"] == "assistant" and not e["calls"]], 20))
+        events = local.read_events(local.events_path(session_id))
         self.assertEqual(sum(e["type"] == "tool" and not e["failed"] for e in events), 2)  # Then it's told it has asked already.
+        self.assertEqual(sum(e["type"] == "tool" and e["failed"] for e in events), 3)  # And then its tools are taken away.
 
     def test_if_the_model_server_dies_the_session_says_so_and_carries_on(self):
         session_id = self.start("slow")
@@ -6171,6 +6173,26 @@ class LocalTestRunTests(unittest.TestCase):
         self.assertEqual([(r["failed"], r["again"]) for r in runs], [(True, True), (False, False)])
         self.assertEqual(runs[0]["changedTests"], ["tests/test_a.py"])
         self.assertIn("boom", replies[2][-1]["content"])
+
+    def test_a_model_that_keeps_repeating_itself_loses_its_tools(self):
+        local = app.bullpen_local
+        agent = local.Agent.__new__(local.Agent)
+        agent.__dict__.update(id="r", folder=CONFIG, mode="all", context=0, context_limit=32000, thought=[], partial=[],
+                              about={"cwd": CONFIG, "model": "m.gguf"})
+        events, asked = [], []
+
+        def ask(messages, tools=True):
+            asked.append(tools)
+            if not tools:
+                return "Stuck.", [], {}
+            return "", [{"id": str(len(asked)), "name": "list_files", "arguments": "{}"}], {}
+
+        agent.ask, agent.set_state, agent.beat, agent.check_stop = ask, lambda state: None, lambda: None, lambda: None
+        with mock.patch.object(local, "append_event", lambda i, kind, **f: events.append({"type": kind, **f})), \
+                mock.patch.object(local, "read_events", lambda path: events):
+            agent.answer("look")
+        self.assertEqual(asked, [True] * 5 + [False])
+        self.assertEqual(events[-1]["text"], "Stuck.")
 
     def test_it_gives_up_after_the_limit(self):
         runs, _ = self.turn([("Exit code 1.", True)] * 5)

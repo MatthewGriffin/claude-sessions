@@ -53,6 +53,7 @@ SESSION_ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 CONTEXT_TOKENS = 16384  # What a model is loaded with, unless the settings say otherwise.
 REPLY_TOKENS = 2048  # The most one reply can be.
+MAX_REPEATS = 3  # Refused repeats after which a model loses its tools, as one that ignores the refusal goes on asking.
 MAX_ROUNDS = 25  # Replies that can use tools in answer to one message, so a model going in circles stops.
 MAX_RESULT = 6000  # Characters of a tool's result, about 1,700 tokens.
 MAX_LISTED = 200
@@ -2250,7 +2251,11 @@ class Agent:
         try:
             return {"result": fetch_page(arguments["url"], self.permit_site, arguments.get("start")), "failed": False}
         except (Refused, OSError, ValueError, TypeError) as exc:
-            return {"result": str(exc), "failed": True}
+            hint = ""
+            if "answered 404" in str(exc):
+                hint = (" There is no page at that address, so don't try variations of it. "
+                        + ("Find the right one with web_search." if search_url() else "Ask the user for the address."))
+            return {"result": str(exc) + hint, "failed": True}
 
     def web_search(self, raw):
         """A search leaves the computer, so a session asks before its first one with each server."""
@@ -2501,6 +2506,7 @@ class Agent:
                   + project_instructions(files.root) + memory_notes(files.root) + skill_list() + named_paths(message)}
         base_system = system["content"]
         asked = {}
+        repeats = 0
         untested, changed_tests, test_runs = False, set(), 0
         rounds = MAX_ROUNDS
         self.wanting_since = time.time()
@@ -2520,7 +2526,16 @@ class Agent:
                 goal = self.about.get("goal")
                 system["content"] = base_system + (f"\n\nThe user's goal for this session, to keep in view: {goal}" if goal else "")
                 try:
-                    text, calls, usage = self.ask([system, *conversation(read_events(events_path(self.id)))])
+                    messages = [system, *conversation(read_events(events_path(self.id)))]
+                    if repeats >= MAX_REPEATS:
+                        messages.append({"role": "user", "content": "(Note from Bullpen: you kept repeating a request that had been "
+                                         "refused, so your tools are off for this reply. Say what you found, what didn't work, and "
+                                         "what the user could do.)"})
+                        text, _, usage = self.ask(messages, tools=False)
+                        calls = []
+                        text = text or "I got stuck repeating the same request, and couldn't finish."
+                    else:
+                        text, calls, usage = self.ask(messages)
                 except Full:
                     if compacted:  # Once for each message: if that didn't help, nothing will.
                         raise
@@ -2548,6 +2563,7 @@ class Agent:
                     key = (call["name"], call["arguments"])
                     asked[key] = asked.get(key, 0) + 1
                     if asked[key] > 2:
+                        repeats += 1
                         done = {"result": "You have asked for exactly this twice already. Use what you got, or try something else.",
                                 "failed": True}
                     elif call["name"] in ("write_file", "edit_file", "run_command"):
@@ -2559,6 +2575,7 @@ class Agent:
                             if done["change"]["type"] == "update" and TEST_FILE.search(path):
                                 changed_tests.add(path)
                             asked.clear()  # Reading or testing the same thing again now makes sense.
+                            repeats = 0
                     elif call["name"] == "fetch_url":
                         done = self.browse(call["arguments"])
                     elif call["name"] == "ask_user":
@@ -2575,6 +2592,7 @@ class Agent:
                     append_event(self.id, "tool", id=call["id"], name=call["name"], **done)
                 if self.steer():
                     asked.clear()
+                    repeats = 0
                     rounds = max(rounds, round_number + MAX_ROUNDS // 2)
             raise ModelError(f"It used tools {round_number} times without answering, so it was stopped. Try a narrower question.")
         except Stopped:
