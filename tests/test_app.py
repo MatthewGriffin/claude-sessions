@@ -6558,6 +6558,81 @@ class ExplanationTests(unittest.TestCase):
         self.assertFalse(app.explain_prompt(monitor, {"id": "s", "detail": "rm -rf /"})[0])
 
 
+class LocalPictureTests(unittest.TestCase):
+    def setUp(self):
+        self.local = app.bullpen_local
+        self.folder = tempfile.mkdtemp(dir=CONFIG)
+
+    def put(self, name, data=b"x"):
+        path = os.path.join(self.folder, name)
+        with open(path, "wb") as handle:
+            handle.write(data)
+        return path
+
+    def test_a_vision_file_is_only_paired_with_the_model_it_is_named_for(self):
+        seeing = self.put("mmproj-Qwen3.8-27B-F16.gguf")
+        for name in ("Qwen3.8-27B-UD-Q4_K_M.gguf", "Qwen3.8-27B-Q8_0.gguf", "Qwen3.8-27B.gguf"):
+            self.assertEqual(self.local.vision_file(os.path.join(self.folder, name)), seeing, name)
+        for name in ("Qwen3.8-27B-Instruct-Q4_K_M.gguf", "Qwen3.8-2-Q4_K_M.gguf", "Qwen3.8-27Bx.gguf", "Llama-Q4_K_M.gguf"):
+            self.assertEqual(self.local.vision_file(os.path.join(self.folder, name)), "", name)
+
+    def test_documents_are_read_here_and_a_huge_unpacking_is_refused(self):
+        path = os.path.join(self.folder, "a.xlsx")
+        with app.zipfile.ZipFile(path, "w", app.zipfile.ZIP_DEFLATED) as bundle:
+            bundle.writestr("xl/sharedStrings.xml", "<sst><si><t>name &amp; age</t></si></sst>")
+            bundle.writestr("xl/worksheets/sheet1.xml", '<worksheet><row r="1"><c t="s"><v>0</v></c><c/><c><v>42</v></c></row></worksheet>')
+        text, pages = self.local.read_document(path, ".xlsx", False, self.folder)
+        self.assertEqual((text, pages), ("--- Sheet 1 ---\nname & age\t\t42", []))
+        with mock.patch.object(self.local, "DOCUMENT_BYTES", 10), self.assertRaisesRegex(ValueError, "far more"):
+            self.local.read_document(path, ".xlsx", False, self.folder)
+        with self.assertRaises(ValueError):
+            self.local.read_document(self.put("b.docx"), ".docx", False, self.folder)
+
+    def test_long_attachments_are_paged_from_a_copy_that_can_be_read_but_not_changed(self):
+        agent = self.local.Agent.__new__(self.local.Agent)
+        agent.folder = self.folder
+        kept = agent.keep_pictures([{"name": "big.log", "content": "x" * 50000}])
+        self.assertLess(len(kept[0]["content"]), 21000)
+        saved = kept[0]["content"].rsplit("in this file: ", 1)[1].rstrip(")")
+        root = tempfile.mkdtemp(dir=CONFIG)
+        files = self.local.Files(root, attached=os.path.join(self.folder, "attached"))
+        self.assertIn("xxx", files.read_file(saved))
+        with self.assertRaisesRegex(self.local.Refused, "can't be changed"):
+            files.plan_write(saved, "no")
+
+    def test_pictures_already_replied_about_are_dropped_first(self):
+        events = [{"type": "user", "text": "look", "files": [{"name": "a.png", "picture": "/p/a.png"}]}]
+        self.assertFalse(self.local.pictures_seen(events))
+        events += [{"type": "assistant", "text": "A cat.", "calls": []}, {"type": "user", "text": "next"},
+                   {"type": "assistant", "text": "ok", "calls": []}]
+        self.assertTrue(self.local.pictures_seen(events))
+        events.append({"type": "unpicture"})
+        self.assertFalse(self.local.pictures_seen(events))
+        self.assertIn("/p/a.png", self.local.conversation(events)[0]["content"])
+
+    def test_the_latest_pictures_are_sent_and_a_blind_model_is_told(self):
+        paths = [self.put(f"{n}.png") for n in range(5)]
+        messages = [{"role": "user", "content": "look", "pictures": [p]} for p in paths]
+        sent = self.local.with_pictures(messages, True)
+        self.assertEqual([isinstance(m["content"], list) for m in sent], [False, False, True, True, True])
+        self.assertTrue(all("pictures" not in m for m in sent))
+        self.assertIn("can't see", self.local.with_pictures(messages[:1], False)[0]["content"])
+
+
+class PeerMessageTests(unittest.TestCase):
+    def test_another_sessions_message_is_folded_under_its_name_and_shown_once(self):
+        reader = app.HistoryReader.__new__(app.HistoryReader)
+        shown = []
+        reader.agents_noticed, reader.add = set(), shown.append
+        text = ('Another Claude session sent a message:\n<cross-session-message from="uds:/x.sock" from-name="Local AI" '
+                'from-mode="prompting">\nPlease add images.\n- and PDFs\n</cross-session-message>\n\nThis came from...')
+        self.assertTrue(reader._agent_messages(text))
+        self.assertTrue(reader._agent_messages(text))
+        self.assertEqual(shown, [{"role": "agent", "title": "Message from Local AI \u00b7 Please add images.",
+                                  "text": "Please add images.\n- and PDFs"}])
+        self.assertFalse(reader._agent_messages("just words"))
+
+
 class LocalSkillTests(unittest.TestCase):
     def test_listed_briefly_and_read_when_asked_for(self):
         local = app.bullpen_local

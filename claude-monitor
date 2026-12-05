@@ -287,6 +287,8 @@ BASH_INPUT = re.compile(r"<bash-input>(.*?)</bash-input>", re.S)
 BASH_OUTPUT = re.compile(r"<bash-stdout>(.*?)</bash-stdout>\s*(?:<bash-stderr>(.*?)</bash-stderr>)?|<bash-stderr>(.*?)</bash-stderr>", re.S)
 # A subagent's report, or another session's message. Claude Code indents each of its lines, so only the real end tag starts a line.
 AGENT_MESSAGE = re.compile(r'<agent-message from="([^"\n]*)">\n(.*?)\n</agent-message>', re.S)
+# A message from another Claude session on this computer, under the name that session goes by.
+PEER_MESSAGE = re.compile(r'<cross-session-message from="[^"\n]*"(?: from-name="([^"\n]*)")?[^>\n]*>\n(.*?)\n</cross-session-message>', re.S)
 TASK_SUMMARY = re.compile(r"<summary>(.*?)</summary>", re.S)
 TASK_OUTPUT_PATH = re.compile(r"<output-file>(.*?)</output-file>", re.S)
 TASK_ID = re.compile(r"<task-id>([A-Za-z0-9_-]{1,40})</task-id>")
@@ -3918,7 +3920,16 @@ class HistoryReader:
             first = next((line.strip(" #*") for line in body.split("\n") if line.strip(" #*")), "")
             title = "Subagent report" if report else "Message from another agent"
             self.add({"role": "agent", "title": f"{title} \u00b7 {first[:140]}" if first else title, "text": history_text(body, HISTORY_TEXT)})
-        return bool(found)
+        peers = PEER_MESSAGE.findall(str(text or ""))
+        for name, body in peers:
+            body = html.unescape(body).strip("\n")
+            if (name, body) in self.agents_noticed:
+                continue
+            self.agents_noticed.add((name, body))
+            first = next((line.strip(" #*") for line in body.split("\n") if line.strip(" #*")), "")
+            title = f"Message from {name}" if name else "Message from another session"
+            self.add({"role": "agent", "title": f"{title} \u00b7 {first[:140]}" if first else title, "text": history_text(body, HISTORY_TEXT)})
+        return bool(found or peers)
 
     def _human_message(self, text, entry):
         if not isinstance(text, str):  # A prompt recorded as blocks.
@@ -5398,11 +5409,11 @@ def local_session(monitor, request):
     return monitor.current(session_id)
 
 
-LOCAL_ATTACHED_CHARS = 20_000  # What attached files may add to one message: a local model holds little.
+LOCAL_ATTACHED_CHARS = 1_000_000  # Of text in one message. More than a little is paged to the model from a file.
 
 
-def local_attachments(names):
-    """([{name, content}], "") for the text files a message names, or (None, why they can't go)."""
+def local_attachments(names, model=""):
+    """([{name, content} or {name, picture}], "") for the files a message names, or (None, why they can't go)."""
     if not isinstance(names, list) or len(names) > MAX_IMAGES:
         return None, f"Up to {MAX_IMAGES} files can go in one message."
     found, total = [], 0
@@ -5414,8 +5425,25 @@ def local_attachments(names):
             data = handle.read(MAX_UPLOAD_BYTES)
         shown = name[33:]
         utf16 = data.startswith((b"\xff\xfe", b"\xfe\xff"))
-        if PICTURE_NAME.match(name) or shown.lower().endswith((".pdf", ".docx", ".xlsx", ".pptx")) or (b"\0" in data and not utf16):
-            return None, "Local models can only be sent plain text files, not pictures, PDFs or Office documents."
+        if PICTURE_NAME.match(name):
+            if not bullpen_local.can_see(model):
+                return None, (f"{bullpen_local.model_label(model)} can't see pictures. It needs its vision file beside it, "
+                              "named mmproj-<model name>-F16.gguf.")
+            found.append({"name": shown or "picture" + os.path.splitext(name)[1], "picture": path})
+            continue
+        ending = os.path.splitext(shown)[1].lower()
+        if ending in bullpen_local.DOCUMENT_ENDINGS:
+            try:
+                text, pages = bullpen_local.read_document(path, ending, bullpen_local.can_see(model), uploads_dir())
+            except ValueError as exc:
+                return None, f"{shown} can't be sent: {exc}."
+            found.extend({"name": f"{shown}, page {number}", "picture": page} for number, page in enumerate(pages, 1))
+            if text:
+                total += len(text)
+                found.append({"name": shown, "content": text})
+            continue
+        if b"\0" in data and not utf16:
+            return None, f"{shown} can't be read: it isn't text, a picture, a PDF or an Office document."
         content = data.decode("utf-16" if utf16 else "utf-8-sig", "replace").replace("\r\n", "\n")
         total += len(content)
         found.append({"name": shown, "content": content})
@@ -5597,7 +5625,7 @@ def note_local_command(session_id, text, answer):
 
 def send_local_message(session, request, monitor=None):
     text = HISTORY_CONTROL_CHARS.sub(" ", str(request.get("text", ""))).strip()
-    files, problem = local_attachments(request.get("images") or [])
+    files, problem = local_attachments(request.get("images") or [], (bullpen_local.meta(session["id"]) or {}).get("model", ""))
     if problem:
         return False, problem
     if not text and not files:
@@ -7448,7 +7476,7 @@ def heif_to_jpeg(data):
     return converted if image_type(converted) == "jpg" else None
 
 
-OFFICE_PARTS = {"docx": "word/", "xlsx": "xl/", "pptx": "ppt/"}
+OFFICE_PARTS = {"docx": "word/", "xlsx": "xl/", "pptx": "ppt/", "odt": "content.xml", "ods": "content.xml", "odp": "content.xml"}
 
 
 def document_problem(data, name):

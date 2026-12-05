@@ -234,8 +234,15 @@ the model, `/compact` and `/clear` wait until it's idle.
 - **A command you allow is not confined:** it runs as you, and can do anything you can, including using the network.
   Read it before allowing it. It's stopped after 10 minutes, or when you press **Interrupt**.
 - Files it changes are listed in the **Files** tab. Windows opened by its commands show in the live view.
-- **Plain text files** can be attached (up to 20,000 characters a message). Pictures, PDFs and Office documents
-  can't. Attached text never approves anything.
+- **Pictures** can be attached when the model can see: put its vision file (`mmproj`) beside it, named after it, such
+  as `mmproj-Qwen3.8-27B-F16.gguf` for `Qwen3.8-27B-UD-Q4_K_M.gguf`. It's used from the next time the model loads and
+  needs that much more memory. The latest 3 pictures are given to the model; each takes context, and a summary doesn't
+  keep them.
+- **Documents and text files** can be attached: code and other plain text, PDF, Word, Excel, PowerPoint and
+  OpenDocument. Their text is taken out on your computer (no macros run, nothing is uploaded elsewhere). Long ones
+  send only their start, and the model reads on from a saved copy. PDFs need `pdftotext` (Poppler), which Windows
+  doesn't come with; a PDF of scanned pages sends its first 3 pages as pictures, if the model can see. Audio and video
+  can't be sent. When the context fills, pictures the model has already replied about are dropped first.
 - A message sent while it's busy **steers it**: it's handed over after the current step's tools finish, or starts
   the next turn if there are none. It can be removed until then.
 
