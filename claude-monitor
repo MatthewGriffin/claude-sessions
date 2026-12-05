@@ -6663,6 +6663,10 @@ def reply_to_reviewer(monitor, request):
     review = next((r for r in session_reviews(session_id) if r["id"] == request.get("review") and r["state"] == "done"), None)
     if not review:
         return False, "That review is no longer here."
+    if not review.get("sent"):
+        return False, "Send the review to the session first, so that there's a reply to send back."
+    if review.get("replied"):
+        return False, "A reply to that review has already gone back."
     if not reply:
         return False, "Write the reply to send."
     if still_working(monitor, session_id):
@@ -6675,8 +6679,11 @@ def reply_to_reviewer(monitor, request):
         model = next((f["path"] for f in bullpen_local.find_models() + bullpen_local.remote_models() if f["name"] == model), None)
         if not model:
             return False, "The local model that wrote it isn't there any more."
-    return start_review(monitor, {"id": session_id, "reviewer": review["reviewer"], "model": model, "effort": review["effort"]},
-                        answering=(review, reply))
+    started, message = start_review(monitor, {"id": session_id, "reviewer": review["reviewer"], "model": model,
+                                              "effort": review["effort"]}, answering=(review, reply))
+    if started:
+        save_review(session_id, {**review, "replied": time.time()})
+    return started, message
 
 
 def review_base(earlier):
@@ -6879,6 +6886,8 @@ def send_review(monitor, request):
     review = next((r for r in session_reviews(session_id) if r["id"] == request.get("review") and r["state"] == "done"), None)
     if not session or not review:
         return False, "That review or its session is no longer here."
+    if review.get("sent"):
+        return False, "That review has already been sent to the session."
     if still_working(monitor, session_id):
         return False, STILL_WORKING
     text = ("Here is a second-opinion review of the uncommitted changes, from another model, which I'm passing to you. Check "
@@ -6887,8 +6896,12 @@ def send_review(monitor, request):
     if session.get("provider") == "local":
         # "advice": a reviewer's words must not count as the user asking for a change or a command.
         bullpen_local.post(session_id, "message", text=text, advice=True)
-        return True, "Sent."
-    return send_reply(monitor, {"id": session_id, "text": text, "pasted": [text]})
+        succeeded, message = True, "Sent."
+    else:
+        succeeded, message = send_reply(monitor, {"id": session_id, "text": text, "pasted": [text]})
+    if succeeded:
+        save_review(session_id, {**review, "sent": time.time()})
+    return succeeded, message
 
 
 # ---- Explaining what a permission prompt would allow ----
@@ -11139,7 +11152,7 @@ async function loadReviews(){
  let list;
  try{list=(await (await fetch('/api/reviews?id='+encodeURIComponent(id),{cache:'no-store'})).json()).reviews||[]}catch(e){return}
  if(id!==histSession)return;
- const sig=id+JSON.stringify(list.map(r=>[r.id,r.state]));
+ const sig=id+JSON.stringify(list.map(r=>[r.id,r.state,r.sent,r.replied]));
  for(const r of list)if(r.state==='running')showProgress(r);
  if(sig===reviewsSig||reviewsSig.startsWith(id)&&$('reviewsBox').querySelector('.reviewreply'))return;
  reviewsSig=sig;reviewCount=list.length;reviewsRunning=list.some(r=>r.state==='running');
@@ -11153,14 +11166,20 @@ async function loadReviews(){
   el('div','note state',head,(r.state==='running'?'Reviewing\u2026':r.state==='done'?'Finished':'Failed')+(r.took!==undefined?' in '+spanText(r.took):'')+' \u00b7 '+ageText(r.at)+(r.reply?' \u00b7 answers your reply':r.follows?' \u00b7 checks the earlier review':''));
   if(r.reply){const said=el('details','',row);el('summary','',said,'The reply it was sent');el('pre','',said,r.reply)}
   if(r.text||r.state==='running')el('pre','said',row,r.text||'').hidden=!r.text;
-  if(r.state==='done'){
+  // One step at a time: only what comes next is offered.
+  if(r.state==='done')el('div','note step',row,r.replied?'Your reply has gone to the reviewer. Its answer is a newer review.'
+   :r.sent?'Sent to the session. Next: send its reply back to the reviewer.':'Next: send this review to the session.');
+  if(r.state==='done'&&!r.sent){
    const send=el('button','needsidle',row,'Send to this session\u2026');send.type='button';
    send.addEventListener('click',async()=>{
     if(!await ask('Send this review to the session, for it to work on? Its usual permission prompts still apply.',{yes:'Send it'}))return;
     const out=await fetch('/api/sessions/review-send',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id,review:r.id})});
     const d=await out.json().catch(()=>({error:'Unexpected response.'}));
-    send.textContent=out.ok?'Sent':d.error||'Not sent';send.disabled=out.ok;if(out.ok)send.dataset.done='1';
+    if(!out.ok){send.textContent=d.error||'Not sent';return}
+    reviewsAt=0;reviewsSig='';loadReviews();
    });
+  }
+  if(r.state==='done'&&r.sent&&!r.replied){
    // The other way: what the session answered goes back to this reviewer, once you've seen it.
    const back=el('button','needsidle',row,'Send its reply to the reviewer\u2026');back.type='button';
    back.addEventListener('click',async()=>{
@@ -11168,10 +11187,12 @@ async function loadReviews(){
     let last='';
     try{
      const h=await (await fetch('/api/history?id='+encodeURIComponent(id)+'&limit=60',{cache:'no-store'})).json();
-     last=((h.messages||[]).filter(m=>m.role==='claude').pop()||{}).text||'';
+     // Only what it has said since the review reached it.
+     last=((h.messages||[]).filter(m=>m.role==='claude'&&(!m.at||m.at>=r.sent)).pop()||{}).text||'';
     }catch(e){}
     const form=el('div','reviewreply',row);
-    el('div','note',form,'The session\u2019s latest message. Edit it or add your own view; only this goes back, with the current changes.');
+    el('div','note',form,last?'The session\u2019s latest message. Edit it or add your own view; only this goes back, with the current changes.'
+     :'It hasn\u2019t answered since the review was sent. Wait for it, or write your own reply.');
     const box=el('textarea','',form);box.value=last;box.rows=8;
     const go=el('button','primary needsidle',form,'Send to the reviewer');go.type='button';
     const cancel=el('button','',form,'Cancel');cancel.type='button';
