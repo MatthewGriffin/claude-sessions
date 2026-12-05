@@ -10718,8 +10718,8 @@ button.deny{color:var(--bad)}
 #prevErr{color:var(--bad);overflow-wrap:anywhere;padding-top:6px}#prevErr:empty{display:none}
 #prevList{display:grid;gap:6px;padding-top:8px}
 #pairBox{margin:8px 12px;display:grid;gap:6px}#pairBox[hidden]{display:none}.pairrow{display:flex;flex-wrap:wrap;gap:6px 10px;align-items:center;background:#4a3a18;color:#ffd98a;padding:8px 12px;border-radius:4px}.pairrow b{font-size:18px;letter-spacing:2px}
-#explainBox{background:var(--card);border:1px solid var(--line);border-radius:4px;padding:8px 10px}#explainBox[hidden]{display:none}#explainHead{display:flex;gap:8px;align-items:center;justify-content:space-between}#explainHead select{width:auto}#explainText{white-space:pre-wrap;overflow-wrap:anywhere;max-height:28vh;overflow:auto;margin-top:6px}#explainText:empty{display:none}
-#reviewsBox{overflow:auto;padding:8px;display:grid;gap:10px;align-content:start}#reviewsBox[hidden]{display:none}.reviewrow{background:var(--card);border:1px solid var(--line);border-radius:4px;padding:8px 10px;min-width:0}.reviewrow .said{max-height:45vh;overflow:auto}.reviewrow pre{white-space:pre-wrap;overflow-wrap:anywhere}
+#explainBox{background:var(--card);border:1px solid var(--line);border-radius:4px;padding:8px 10px}#explainBox[hidden]{display:none}#explainHead{display:flex;gap:8px;align-items:center;justify-content:space-between}#explainHead select{width:auto}#explainText{overflow-wrap:anywhere;max-height:28vh;overflow:auto;margin-top:6px}#explainText:empty{display:none}
+#reviewsBox{overflow:auto;padding:8px;display:grid;gap:10px;align-content:start}#reviewsBox[hidden]{display:none}.reviewrow{background:var(--card);border:1px solid var(--line);border-radius:4px;padding:8px 10px;min-width:0}.reviewrow .said{max-height:45vh;overflow:auto;margin:8px 0;line-height:1.45;overflow-wrap:anywhere}.reviewrow pre{white-space:pre-wrap;overflow-wrap:anywhere}
 .reviewreply{display:grid;gap:6px;margin-top:8px}.reviewreply textarea{width:100%;resize:vertical}
 #reviewDlg{width:min(620px,calc(100vw - 32px))}.reviewform{padding:18px;display:grid;gap:14px}.reviewform h2{margin:0;font-size:18px}
 .reviewpicks{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px}.reviewpicks label{display:grid;gap:4px;margin:0;min-width:0}.reviewpicks label[hidden]{display:none}.reviewpicks select{width:100%}
@@ -11093,7 +11093,7 @@ async function showExplanation(s,again){
  $('explainBox').hidden=!asking;
  if(!asking){explainFor='';return}
  const key=s.id+'|'+a.at+'|'+(a.message||'')+'|'+(a.detail||'');
- if(key!==explainFor){explainFor=key;explainDone=false;$('explainText').textContent='Explaining\u2026'}
+ if(key!==explainFor){explainFor=key;explainDone=false;formatted($('explainText'),'Explaining\u2026')}
  if(explainBusy||explainDone&&!again)return;
  explainBusy=true;
  try{
@@ -11103,12 +11103,12 @@ async function showExplanation(s,again){
   const m=d.message;
   $('explainBy').value=m.choice;
   explainDone=m.state!=='running';
-  $('explainText').textContent=m.state==='running'?'Explaining\u2026':m.state==='off'?'':m.text+(m.by?'\n\n\u2014 '+m.by+'. A guide only: check the command itself.':'');
+  formatted($('explainText'),m.state==='running'?'Explaining\u2026':m.state==='off'?'':m.text+(m.by?'\n\n\u2014 '+m.by+'. A guide only: check the command itself.':''));
  }catch(e){}finally{explainBusy=false}
 }
 $('explainBy').addEventListener('change',async()=>{
  await fetch('/api/sessions/explainer',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({by:$('explainBy').value})});
- explainDone=false;$('explainText').textContent='Explaining\u2026';
+ explainDone=false;formatted($('explainText'),'Explaining\u2026');
  const c=cards.get(histSession);if(c)showExplanation(c.session,true);
 });
 // A second opinion: what would be sent is shown, and nothing goes until Review is pressed.
@@ -11164,8 +11164,8 @@ async function loadReviews(){
   const head=el('summary','',row);
   el('b','',head,[REVIEW_BY[r.reviewer],r.reviewer==='local'?r.model.split(/[\\/]/).pop():r.model,r.effort].filter(Boolean).join(' \u00b7 '));
   el('div','note state',head,(r.state==='running'?'Reviewing\u2026':r.state==='done'?'Finished':'Failed')+(r.took!==undefined?' in '+spanText(r.took):'')+' \u00b7 '+ageText(r.at)+(r.reply?' \u00b7 answers your reply':r.follows?' \u00b7 checks the earlier review':''));
-  if(r.reply){const said=el('details','',row);el('summary','',said,'The reply it was sent');el('pre','',said,r.reply)}
-  if(r.text||r.state==='running')el('pre','said',row,r.text||'').hidden=!r.text;
+  if(r.reply){const sent=el('details','',row);el('summary','',sent,'The reply it was sent');formatted(el('div','',sent),r.reply)}
+  if(r.text||r.state==='running'){const said=el('div','said',row);formatted(said,r.text||'');said.hidden=!r.text}
   // One step at a time: only what comes next is offered.
   if(r.state==='done')el('div','note step',row,r.replied?'Your reply has gone to the reviewer. Its answer is a newer review.'
    :r.sent?'Sent to the session. Next: send its reply back to the reviewer.':'Next: send this review to the session.');
@@ -11220,15 +11220,19 @@ function lockReviewButtons(){
   b.title=busy?'Wait until the session is idle':'';
  }
 }
+// Another model's words, formatted as the chat formats a reply.
+function formatted(box,text){
+ box.classList.add('md');box.dataset.text=text;box.replaceChildren();markdown(text,box);
+}
 // A running review: what it's doing, for how long, and what it has written, updated where it stands.
 function showProgress(r){
  const row=[...$('reviewsBox').children].find(d=>d.dataset.id===r.id);
  if(!row)return;
  const state=row.querySelector('.state'),said=row.querySelector('.said');
  if(state)state.textContent=r.stage+'\u2026 \u00b7 running '+spanText(r.seconds);
- if(said&&said.textContent!==r.text){
+ if(said&&said.dataset.text!==r.text){
   const atEnd=said.scrollHeight-said.scrollTop-said.clientHeight<24;
-  said.textContent=r.text;said.hidden=!r.text;
+  formatted(said,r.text);said.hidden=!r.text;
   if(atEnd)said.scrollTop=said.scrollHeight;
  }
 }
