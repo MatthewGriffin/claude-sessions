@@ -5363,8 +5363,6 @@ class LocalHistoryReader(HistoryReader):
             self.add({"role": "system", "text": history_text(f"/btw {event.get('question', '')}\n\n{event.get('answer', '')}", HISTORY_TEXT)})
         elif kind == "undo":
             self.add({"role": "system", "text": history_text(event.get("message", ""), HISTORY_TEXT)})
-        elif kind == "moved":
-            self._add_note("Its worktree was removed, so it now works in " + clean(str(event.get("cwd", ""))))
         elif kind == "mode":
             self._add_note("Permissions changed to: " + bullpen_local.MODES.get(event.get("mode"), "unknown"))
         elif kind == "model":
@@ -11142,20 +11140,19 @@ $('pastForm').addEventListener('submit',async e=>{
  if(found.incomplete)rows.push(el('small','',null,'The search stopped early, so older sessions may be missing.'));
  box.replaceChildren(...rows);
 });
-// A session whose worktree has been removed. A local one moves itself; the others can't change folder, so a new
-// session is offered in the project's folder, and the old one is ended once that has started.
+// A session whose worktree has been removed, whichever AI it is: a new session is offered in the project's folder, and
+// the old one is ended once that has started.
 let replacing=null;
 function showMoved(s){
  $('movedBox').hidden=!s.movedTo;
  if(!s.movedTo)return;
- const local=s.provider==='local';
- $('movedText').textContent='This session\u2019s worktree has been removed. '+(local?'Your next message carries on in '+s.movedTo+'.':'It can\u2019t change folder. The project is in '+s.movedTo+'.');
- $('movedGo').hidden=local;
+ $('movedText').textContent='This session\u2019s worktree has been removed. The project is in '+s.movedTo+'.';
+ $('movedGo').hidden=false;
 }
 $('movedGo').addEventListener('click',()=>{
  const c=cards.get(histSession);
  if(!c||!c.session.movedTo)return;
- replacing={id:c.session.id,cwd:c.session.movedTo,end:c.session.hosted};
+ replacing={id:c.session.id,cwd:c.session.movedTo,end:c.session.hosted||c.session.provider==='local'};
  $('hist').close();$('new').click();
  $('newProg').value=c.session.provider;setProgram();
  $('newCwd').value=replacing.cwd;$('newWorktree').checked=false;

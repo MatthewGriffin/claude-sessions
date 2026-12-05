@@ -6838,7 +6838,7 @@ class ReviewProgressTests(unittest.TestCase):
 
 
 class RemovedWorktreeTests(unittest.TestCase):
-    def test_a_session_moves_back_to_the_project_its_worktree_came_from(self):
+    def test_the_project_a_removed_worktree_came_from_is_found(self):
         local = app.bullpen_local
         root = os.path.realpath(tempfile.mkdtemp(dir=CONFIG))
         project = os.path.join(root, "game")
@@ -6848,15 +6848,6 @@ class RemovedWorktreeTests(unittest.TestCase):
         self.assertEqual(local.worktree_home(os.path.join(gone, "missing")), project)
         self.assertEqual(local.worktree_home(project), "")
         self.assertEqual(local.worktree_home(os.path.join(root, "other-wt-x")), "")
-        agent = local.Agent.__new__(local.Agent)
-        agent.__dict__.update(id="m", folder=tempfile.mkdtemp(dir=CONFIG), about={"cwd": gone})
-        events = []
-        with mock.patch.object(local, "append_event", lambda i, kind, **f: events.append({"type": kind, **f})):
-            self.assertTrue(agent.move_home())
-            self.assertFalse(agent.move_home())
-        self.assertEqual(agent.about["cwd"], project)
-        note = local.conversation([*events, {"type": "user", "text": "go"}])[-1]["content"]
-        self.assertIn(project, note)
         os.makedirs(gone)
         self.assertEqual(local.worktree_home(gone), "")
 
