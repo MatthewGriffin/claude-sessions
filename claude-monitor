@@ -6601,6 +6601,7 @@ REVIEW_EFFORTS = ("", "low", "medium", "high", "xhigh", "max")
 REVIEWS_KEPT = 10  # For each session.
 reviews_lock = threading.Lock()
 reviews_running = set()  # Ids of the reviews this process is waiting on.
+review_progress = {}  # Id -> {"stage", "text"} while it runs: what it is doing, and what it has written so far.
 
 
 def reviews_file():
@@ -6626,6 +6627,9 @@ def session_reviews(session_id):
     """A session's reviews, oldest first. One still marked as running that nothing here is waiting on has been cut off."""
     found = stored_reviews().get(session_id, [])
     for review in found:
+        if review["state"] == "running":
+            now = review_progress.get(review["id"], {})
+            review.update(stage=now.get("stage", "Starting"), text=now.get("text", ""), seconds=max(0, int(time.time() - review["at"])))
         if review["state"] == "running" and review["id"] not in reviews_running:
             review.update(state="failed", text="Bullpen restarted before it finished.")
             save_review(session_id, review)
@@ -6716,32 +6720,84 @@ def review_changes(cwd, base="HEAD"):
     return diff, files, "" if files else "There are no uncommitted changes to review."
 
 
+def claude_review_line(line, written):
+    """One line of Claude's stream-json: (stage or None, whole answer or None). Text so far is added to written."""
+    try:
+        entry = json.loads(line)
+        kind = entry.get("type")
+        if kind == "result":
+            return None, (str(entry.get("result") or ""), bool(entry.get("is_error")))
+        if kind == "system":
+            return "Reading the changes", None
+        delta = entry["event"]["delta"] if kind == "stream_event" and entry["event"]["type"] == "content_block_delta" else {}
+        if delta.get("type") == "text_delta":
+            written.append(delta["text"])
+            return "Writing the review", None
+        return ("Thinking" if delta.get("type") == "thinking_delta" else None), None
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return None, None
+
+
+def follow_reviewer(review, command, text, folder):
+    """Run Claude or Copilot, keeping review_progress up to date. Returns (succeeded, its answer or what went wrong)."""
+    claude = "stream-json" in command
+    with tempfile.TemporaryFile() as errors:
+        process = subprocess.Popen(command, cwd=folder, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors, text=True,
+                                   encoding="utf-8", errors="replace", creationflags=0x08000000 if WINDOWS else 0)
+        helper_pids.add(process.pid)
+        late = threading.Event()
+        timer = threading.Timer(REVIEW_SECONDS, lambda: (late.set(), process.kill()))
+        timer.start()
+        try:
+            with contextlib.suppress(OSError):
+                process.stdin.write(text)
+                process.stdin.close()
+            written, answer = [], None
+            review_progress[review["id"]] = {"stage": "Waiting for a reply", "text": ""}
+            for line in process.stdout:
+                if claude:
+                    stage, whole = claude_review_line(line, written)
+                    answer = whole or answer
+                else:
+                    written.append(line)
+                    stage = "Writing the review"
+                if stage:
+                    review_progress[review["id"]] = {"stage": stage, "text": "".join(written)[-20000:]}
+            process.wait()
+        finally:
+            timer.cancel()
+            helper_pids.discard(process.pid)
+        errors.seek(0)
+        failed = errors.read(4000).decode("utf-8", "replace")
+    if late.is_set():
+        return False, "It took too long."
+    out, wrong = answer if answer else ("".join(written), False)
+    done = process.returncode == 0 and bool(out.strip()) and not wrong
+    return done, (out if done else failed or out or "No answer.").strip()
+
+
 def run_reviewer(session_id, review, command, text):
     """Ask the reviewer, with no tools. Claude and Copilot run from an empty folder so that no project's settings apply;
     a local model is asked directly, so none of them opens a session."""
+    def progress(stage, written=""):
+        review_progress[review["id"]] = {"stage": stage, "text": written[-20000:]}
+
     try:
         if command is None:
-            review.update(state="done", text=bullpen_local.ask_once([{"role": "user", "content": text}], review.pop("path"),
-                                                                    REVIEW_SECONDS)[:40000])
+            answer = bullpen_local.ask_once([{"role": "user", "content": text}], review.pop("path"), REVIEW_SECONDS, progress)
+            done = True
         else:
             with tempfile.TemporaryDirectory(prefix=HELPER_FOLDER) as folder:
-                process = subprocess.Popen(command, cwd=folder, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                           text=True, encoding="utf-8", errors="replace", creationflags=0x08000000 if WINDOWS else 0)
-                helper_pids.add(process.pid)
-                try:
-                    out, err = process.communicate(text, timeout=REVIEW_SECONDS)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.communicate()
-                    out, err = "", "It took too long."
-                finally:
-                    helper_pids.discard(process.pid)
-            done = process.returncode == 0 and out.strip()
-            review.update(state="done" if done else "failed", text=(out if done else err or out or "No answer.").strip()[:40000])
+                done, answer = follow_reviewer(review, command, text, folder)
+        review.update(state="done" if done else "failed", text=answer[:40000])
     except Exception as exc:  # Whatever goes wrong, the review mustn't be left looking as if it's running.
         review.update(state="failed", text=f"It couldn't be done: {exc}")
+    for key in ("stage", "seconds"):
+        review.pop(key, None)
+    review["took"] = max(0, int(time.time() - review["at"]))
     save_review(session_id, review)
     reviews_running.discard(review["id"])
+    review_progress.pop(review["id"], None)
 
 
 def listed_session(monitor, session_id):
@@ -6792,7 +6848,8 @@ def start_review(monitor, request, answering=None):
     if not program:
         return False, f"{reviewer} isn't installed, or isn't on your PATH."
     if reviewer == "claude":
-        command, sent = [program, "-p", "--safe-mode", "--tools", "", "--strict-mcp-config", "--no-session-persistence"], text
+        command, sent = [program, "-p", "--safe-mode", "--tools", "", "--strict-mcp-config", "--no-session-persistence",
+                         "--output-format", "stream-json", "--verbose", "--include-partial-messages"], text
         command += ([f"--model={model}"] if model else []) + (["--effort", effort] if effort else [])
     else:
         command, sent = [program, "-p", text.replace("\0", ""), "-s"], ""  # Without --allow flags, nothing is permitted.
@@ -10635,7 +10692,7 @@ button.deny{color:var(--bad)}
 #prevList{display:grid;gap:6px;padding-top:8px}
 #pairBox{margin:8px 12px;display:grid;gap:6px}#pairBox[hidden]{display:none}.pairrow{display:flex;flex-wrap:wrap;gap:6px 10px;align-items:center;background:#4a3a18;color:#ffd98a;padding:8px 12px;border-radius:4px}.pairrow b{font-size:18px;letter-spacing:2px}
 #explainBox{background:var(--card);border:1px solid var(--line);border-radius:4px;padding:8px 10px}#explainBox[hidden]{display:none}#explainHead{display:flex;gap:8px;align-items:center;justify-content:space-between}#explainHead select{width:auto}#explainText{white-space:pre-wrap;overflow-wrap:anywhere;max-height:28vh;overflow:auto;margin-top:6px}#explainText:empty{display:none}
-#reviewsBox{overflow:auto;padding:8px;display:grid;gap:10px;align-content:start}#reviewsBox[hidden]{display:none}.reviewrow{background:var(--card);border:1px solid var(--line);border-radius:4px;padding:8px 10px;min-width:0}.reviewrow pre{white-space:pre-wrap;overflow-wrap:anywhere}
+#reviewsBox{overflow:auto;padding:8px;display:grid;gap:10px;align-content:start}#reviewsBox[hidden]{display:none}.reviewrow{background:var(--card);border:1px solid var(--line);border-radius:4px;padding:8px 10px;min-width:0}.reviewrow .said{max-height:45vh;overflow:auto}.reviewrow pre{white-space:pre-wrap;overflow-wrap:anywhere}
 .reviewreply{display:grid;gap:6px;margin-top:8px}.reviewreply textarea{width:100%;resize:vertical}
 #reviewDlg{width:min(620px,calc(100vw - 32px))}.reviewform{padding:18px;display:grid;gap:14px}.reviewform h2{margin:0;font-size:18px}
 .reviewpicks{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px}.reviewpicks label{display:grid;gap:4px;margin:0;min-width:0}.reviewpicks label[hidden]{display:none}.reviewpicks select{width:100%}
@@ -11069,8 +11126,9 @@ async function loadReviews(){
  try{list=(await (await fetch('/api/reviews?id='+encodeURIComponent(id),{cache:'no-store'})).json()).reviews||[]}catch(e){return}
  if(id!==histSession)return;
  const sig=id+JSON.stringify(list.map(r=>[r.id,r.state]));
+ for(const r of list)if(r.state==='running')showProgress(r);
  if(sig===reviewsSig||reviewsSig.startsWith(id)&&$('reviewsBox').querySelector('.reviewreply'))return;
- reviewsSig=sig;reviewCount=list.length;
+ reviewsSig=sig;reviewCount=list.length;reviewsRunning=list.some(r=>r.state==='running');
  // Each folds. The newest starts open, and what you've opened or closed stays that way.
  for(const d of $('reviewsBox').children)reviewOpen.set(d.dataset.id,d.open);
  $('reviewsBox').replaceChildren(...list.slice().reverse().map((r,n)=>{
@@ -11078,9 +11136,9 @@ async function loadReviews(){
   row.open=reviewOpen.has(r.id)?reviewOpen.get(r.id):n===0;
   const head=el('summary','',row);
   el('b','',head,[REVIEW_BY[r.reviewer],r.reviewer==='local'?r.model.split(/[\\/]/).pop():r.model,r.effort].filter(Boolean).join(' \u00b7 '));
-  el('div','note',head,(r.state==='running'?'Reviewing\u2026':r.state==='done'?'Finished':'Failed')+' \u00b7 '+ageText(r.at)+(r.reply?' \u00b7 answers your reply':r.follows?' \u00b7 checks the earlier review':''));
+  el('div','note state',head,(r.state==='running'?'Reviewing\u2026':r.state==='done'?'Finished':'Failed')+(r.took!==undefined?' in '+spanText(r.took):'')+' \u00b7 '+ageText(r.at)+(r.reply?' \u00b7 answers your reply':r.follows?' \u00b7 checks the earlier review':''));
   if(r.reply){const said=el('details','',row);el('summary','',said,'The reply it was sent');el('pre','',said,r.reply)}
-  if(r.text)el('pre','',row,r.text);
+  if(r.text||r.state==='running')el('pre','said',row,r.text||'').hidden=!r.text;
   if(r.state==='done'){
    const send=el('button','',row,'Send to this session\u2026');send.type='button';
    send.addEventListener('click',async()=>{
@@ -11115,7 +11173,20 @@ async function loadReviews(){
   }
   return row;
  }));
+ for(const r of list)if(r.state==='running')showProgress(r);
  layoutPreview();
+}
+// A running review: what it's doing, for how long, and what it has written, updated where it stands.
+function showProgress(r){
+ const row=[...$('reviewsBox').children].find(d=>d.dataset.id===r.id);
+ if(!row)return;
+ const state=row.querySelector('.state'),said=row.querySelector('.said');
+ if(state)state.textContent=r.stage+'\u2026 \u00b7 running '+spanText(r.seconds);
+ if(said&&said.textContent!==r.text){
+  const atEnd=said.scrollHeight-said.scrollTop-said.clientHeight<24;
+  said.textContent=r.text;said.hidden=!r.text;
+  if(atEnd)said.scrollTop=said.scrollHeight;
+ }
 }
 $('prevRemember').addEventListener('change',async e=>{
  const on=e.target.checked;
@@ -11454,7 +11525,7 @@ function renderDevices(sessions){
 // A tab only appears when it has something in it. The choice is remembered, and comes back
 // when that tab does.
 const roomyScreen=matchMedia('(min-width:1300px)');
-let reviewCount=0,changedCount=0,agentCount=0,requestCount=0,btwCount=0,panelShown='',lastContext=null,sideTab='preview',shownSideTab='files';
+let reviewsRunning=false,reviewCount=0,changedCount=0,agentCount=0,requestCount=0,btwCount=0,panelShown='',lastContext=null,sideTab='preview',shownSideTab='files';
 try{sideTab=localStorage.getItem('sideTab')||'preview'}catch(e){}
 const SIDE_TABS={chat:'tabChat',preview:'tabPreview',requests:'tabRequests',btw:'tabBtw',reviews:'tabReviews',files:'tabFiles',context:'tabContext',agents:'tabAgents'};
 function selectSideTab(tab){
@@ -11507,7 +11578,7 @@ function layoutPreview(){
  $('tabRequests').textContent=(narrow?'Reqs':'Requests')+(requestCount?' ('+requestCount+')':'');
  $('tabBtw').textContent=(narrow?'Cmds':'Commands')+(panelShown?' ●':btwCount?' ('+btwCount+')':'');
  $('tabContext').textContent=narrow?'Ctx':'Context';
- $('tabReviews').textContent='Reviews'+(reviewCount?' ('+reviewCount+')':'');
+ $('tabReviews').textContent=(reviewsRunning?'\u25cf ':'')+'Reviews'+(reviewCount?' ('+reviewCount+')':'');
  const others=['preview','requests','btw','reviews','context','agents'].filter(n=>avail[n]);
  $('histFiles').textContent=others.length?'Side panel':files;
  sizePanes();

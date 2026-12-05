@@ -6788,6 +6788,28 @@ class SummaryTests(unittest.TestCase):
             self.assertIn(part, kept)
 
 
+class ReviewProgressTests(unittest.TestCase):
+    def test_what_it_is_doing_and_writing_shows_while_it_runs_and_the_answer_is_kept(self):
+        seen, written = [], []
+        delta = lambda kind, key, value: json.dumps({"type": "stream_event", "event": {"type": "content_block_delta",
+                                                                                     "delta": {"type": kind, key: value}}})
+        for line in (json.dumps({"type": "system"}), delta("thinking_delta", "thinking", "hm"), delta("text_delta", "text", "Line 3 "),
+                     "not json"):
+            seen.append(app.claude_review_line(line, written)[0])
+        self.assertEqual((seen, written), (["Reading the changes", "Thinking", "Writing the review", None], ["Line 3 "]))
+        self.assertEqual(app.claude_review_line(json.dumps({"type": "result", "result": "Done", "is_error": False}), [])[1],
+                         ("Done", False))
+        folder = tempfile.mkdtemp(dir=CONFIG)
+        script = "import sys; sys.stdin.read(); print('a bug'); print('another')"
+        review = {"id": "p", "reviewer": "copilot", "state": "running", "text": "", "at": time.time()}
+        with mock.patch.object(app, "MONITOR_DIR", folder):
+            app.run_reviewer("s", review, [sys.executable, "-c", script], "diff")
+            kept = app.session_reviews("s")[0]
+        self.assertEqual((kept["state"], kept["text"]), ("done", "a bug\nanother"))
+        self.assertIn("took", kept)
+        self.assertNotIn("p", app.review_progress)
+
+
 class LocalSkillTests(unittest.TestCase):
     def test_listed_briefly_and_read_when_asked_for(self):
         local = app.bullpen_local

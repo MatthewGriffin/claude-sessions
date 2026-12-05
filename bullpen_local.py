@@ -1197,13 +1197,16 @@ def llama_options():
     return options
 
 
-def ask_once(messages, wanted="", timeout=180):
+def ask_once(messages, wanted="", timeout=180, progress=None):
     """One short reply from a local model, outside any session: the one wanted, else the one already loaded, else one
-    on this computer, else another computer's. Raises ModelError."""
+    on this computer, else another computer's. Raises ModelError. progress(stage, text) hears how it is going, with
+    the reply so far."""
+    tell = progress or (lambda stage, text="": None)
     state = read_json(SERVER_FILE, {})
     models = find_models()
     loaded = state.get("model") if fresh(state) and state.get("ready") else None
-    body = json.dumps({"messages": messages, **reply_options(), "stream": False}).encode()
+    body = json.dumps({"messages": messages, **reply_options(), "stream": bool(progress)}).encode()
+    tell("Waiting for the model to load")
     lease = os.path.join(LEASES, "once-" + secrets.token_hex(8) + ".json")
     finished = threading.Event()
     try:
@@ -1248,7 +1251,23 @@ def ask_once(messages, wanted="", timeout=180):
             response = connection.getresponse()
             if response.status != 200:
                 raise ModelError(f"The model's server answered {response.status}.")
-            text = str(json.loads(response.read(1024 * 1024))["choices"][0]["message"].get("content") or "").strip()
+            tell("Reading the changes")
+            if progress:
+                pieces, thinking = [], False
+                for line in iter(response.readline, b""):
+                    if not line.startswith(b"data:") or line[5:].strip() == b"[DONE]":
+                        continue
+                    for choice in json.loads(line[5:]).get("choices") or []:
+                        delta = choice.get("delta") or {}
+                        if delta.get("content"):
+                            pieces.append(delta["content"])
+                            tell("Writing the review", "".join(pieces))
+                        elif delta.get("reasoning_content") and not thinking:
+                            thinking = True
+                            tell("Thinking")
+                text = "".join(pieces).strip()
+            else:
+                text = str(json.loads(response.read(1024 * 1024))["choices"][0]["message"].get("content") or "").strip()
         finally:
             connection.close()
         if not text:
