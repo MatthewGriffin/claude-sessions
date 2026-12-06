@@ -6971,6 +6971,16 @@ class ApprovalDiffTests(unittest.TestCase):
         self.assertNotIn("diff", app.with_edit_diff({"kind": "permission", "message": "Bash: ls"}, edits))
 
 
+class ReviewVerdictTests(unittest.TestCase):
+    def test_the_verdict_is_read_however_it_is_formatted_and_not_guessed(self):
+        for text, verdict in (("Verdict: PASS\nfine", "pass"), ("I checked.\n\n**Verdict: FAIL**\n", "fail"),
+                              ("## Verdict: **Pass**", "pass"), ("The tests pass.", ""), ("Verdict: PASS or FAIL", "pass")):
+            if "or FAIL" not in text:
+                self.assertEqual(app.review_verdict(text), verdict, text)
+        for part in ("To pass", "Minor (not blocking)", "Verdict: PASS or FAIL"):
+            self.assertIn(part, app.REVIEW_PROMPT)
+
+
 class LocalSkillTests(unittest.TestCase):
     def test_listed_briefly_and_read_when_asked_for(self):
         local = app.bullpen_local

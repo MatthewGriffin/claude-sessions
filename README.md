@@ -99,6 +99,10 @@ fallbacks, **Local model only** (the command never leaves your computer or your 
 Copilot use your allowance and are sent the command or change being asked about, including a local session's. It's a
 guide, not a check: it can be wrong, and **Allow** and **Deny** never wait for it.
 
+**A review gives a verdict**, shown as **Pass** or **Fail**: for a fail, what would need to change to pass, with
+examples; then minor points that don't block it (unused code, simpler or newer ways of writing things), and what it
+checked. The verdict is the reviewer's opinion.
+
 **Copilot's model** is picked in New session: your saved default, Auto (or its efficiency, balance or intelligence
 tier), any model GitHub lists for the CLI, or an id you type; and an effort level. For **Copilot Fusion**, type `/model`
 in the session and pick it there, as GitHub documents no way to ask for it when starting.
