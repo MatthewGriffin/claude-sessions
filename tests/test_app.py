@@ -6899,6 +6899,15 @@ class ToolReviewTests(unittest.TestCase):
         self.assertEqual(app.copy_project(project, copy), "")
         self.assertEqual(sorted(os.listdir(copy)), [".gitignore", "a.py"])
 
+    def test_the_commands_are_remembered_for_the_project(self):
+        project = tempfile.mkdtemp(dir=CONFIG)
+        with mock.patch.object(app, "MONITOR_DIR", tempfile.mkdtemp(dir=CONFIG)):
+            self.assertIsNone(app.saved_checks(project))
+            app.save_checks(project, [])
+            self.assertEqual(app.saved_checks(project), [])
+            app.save_checks(project, ["make test"])
+            self.assertEqual(app.saved_checks(project), ["make test"])
+
     def test_whole_files_are_left_out_and_named(self):
         diff = "diff --git a/one b/one\n+1\ndiff --git a/big b/big\n" + "+x\n" * 100 + "=== New file two ===\n2\n"
         shown, left = app.fit_changes(diff, 80)

@@ -116,9 +116,9 @@ uncommitted changes. You see which files would be sent first. The reviewer also 
 folder, how git treats each (tracked, untracked or ignored) and the `.gitignore`, but no other file's contents. Claude and Copilot reviews send them off the computer and
 use your allowance; nothing is changed, and nothing runs unless you press it. You pick the model (and Claude's effort
 level), or which local model. Reviews are listed in the session's **Reviews** tab, where **Send to this session** passes
-one back for it to work on, after you confirm. Tick **Let the reviewer
-look round a copy of the project** (Claude or local) for it to read any file and run only the build and test commands
-you list there. It works in a throwaway copy without ignored or hidden files, so your project isn't changed, but those
+one back for it to work on, after you confirm. A Claude or local reviewer always reads the
+project itself, and may run only the build and test commands listed in the Review window (remembered per project).
+It works in a throwaway copy without ignored or hidden files, so your project isn't changed, but those
 commands run the code under review as you, which the copy doesn't confine. Long changes are left out file by file, and
 you're told which; the review's words never approve a change or a command there. Each
 review folds away. A later review is given the earlier ones, says which of their points are now fixed, and compares
