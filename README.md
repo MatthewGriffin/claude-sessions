@@ -89,7 +89,7 @@ What is sent, including file contents the model reads, **isn't encrypted**, so u
 until you turn it on; the sharing computer must have Bullpen running, and allow port 8790 through its firewall.
 
 **Permission prompts are explained.** Under a prompt Bullpen shows, **What it would do** says what the action is
-trying to do, what each part does, and anything to be careful of. By default it's written by a **second, fresh
+trying to do, in a line, and adds a warning only for something to be careful of. By default it's written by a **second, fresh
 instance from the same provider**: that provider's cheapest model for Claude (Haiku) or Copilot, or the same model for
 a local session. It hasn't seen the asking session's reasoning; if it can't
 be had, by a local model, never by another subscription. A local session's explanation needs the model's one slot, so
