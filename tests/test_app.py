@@ -6899,6 +6899,16 @@ class ToolReviewTests(unittest.TestCase):
         self.assertEqual(app.copy_project(project, copy), "")
         self.assertEqual(sorted(os.listdir(copy)), [".gitignore", "a.py"])
 
+    def test_copilot_gets_only_rules_that_stay_narrow_and_can_never_write(self):
+        kept, rules = app.copilot_checks(["dotnet build", "dotnet run -- --test", "make test", "python3 -m unittest",
+                                          "node build.js", "npm --prefix x run", "bash build.sh"])
+        self.assertEqual(kept, ["dotnet build", "dotnet run -- --test", "make test"])
+        self.assertEqual(rules, ["shell(dotnet build)", "shell(dotnet run)", "shell(make)"])
+        options = app.copilot_tool_options(rules)
+        for option in ("--deny-tool=write", "--deny-tool=url", "--disallow-temp-dir", "--allow-tool=shell(make)"):
+            self.assertIn(option, options)
+        self.assertFalse([o for o in options if o.startswith("--allow-all")])
+
     def test_the_commands_are_remembered_for_the_project(self):
         project = tempfile.mkdtemp(dir=CONFIG)
         with mock.patch.object(app, "MONITOR_DIR", tempfile.mkdtemp(dir=CONFIG)):

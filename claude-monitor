@@ -6865,7 +6865,10 @@ def fit_changes(diff, room):
 
 # It works in a throwaway copy, so the project can't be changed. The commands still run the code under review as this
 # user, which the copy does nothing to confine: hence asked for each time, and only the commands listed.
-TOOL_REVIEWERS = ("claude", "local")  # Copilot's limits can't be checked here, so it isn't given tools.
+TOOL_REVIEWERS = ("claude", "copilot", "local")
+# Programs whose Copilot rule can be held to one subcommand. Its rules go no finer, and for others (python, node, sh)
+# the rule would allow anything at all, so they aren't given to it.
+COPILOT_SUBCOMMAND_TOOLS = ("dotnet", "npm", "cargo", "go", "mvn", "gradle", "pnpm", "yarn")
 TOOL_REVIEW_SECONDS = 1800
 COPY_BYTES = 300 * 1024 * 1024
 COPY_FILES = 20000
@@ -6969,6 +6972,26 @@ def claude_tool_options(commands):
             "--permission-prompts", "none"]
 
 
+def copilot_checks(commands):
+    """(the commands Copilot can be allowed, its rule for each). A rule covers that subcommand with any arguments."""
+    kept, rules = [], []
+    for command in commands:
+        words = command.split()
+        rule = (f"{words[0]} {words[1]}" if words[0] in COPILOT_SUBCOMMAND_TOOLS and len(words) > 1 and not words[1].startswith("-")
+                else "make" if words[0] == "make" else "")
+        if rule:
+            kept.append(command)
+            rules.append(f"shell({rule})")
+    return kept, list(dict.fromkeys(rules))
+
+
+def copilot_tool_options(rules):
+    """Copilot held to reading the folder it's in and these rules: with no one to ask, what no rule allows is refused,
+    and writing, the web and memories are denied outright."""
+    return ["--no-auto-update", "--no-ask-user", "--no-custom-instructions", "--disable-builtin-mcps", "--disallow-temp-dir",
+            "--deny-tool=write", "--deny-tool=url", "--deny-tool=memory", *(f"--allow-tool={rule}" for rule in rules)]
+
+
 def run_reviewer(session_id, review, command, text):
     """Ask the reviewer, with no tools. Claude and Copilot run from an empty folder so that no project's settings apply;
     a local model is asked directly, so none of them opens a session."""
@@ -7025,6 +7048,9 @@ def start_review(monitor, request, answering=None):
         commands, problem = allowed_checks(request.get("commands"))
         if problem:
             return False, problem
+    listed, rules = commands, []
+    if reviewer == "copilot":
+        commands, rules = copilot_checks(commands)
     earlier = [r for r in session_reviews(session_id) if r["state"] == "done"]
     base = review_base(earlier)
     diff, files, problem = review_changes(session.get("cwd", ""), base)
@@ -7045,9 +7071,9 @@ def start_review(monitor, request, answering=None):
     review["follows"] = bool(before[len(layout):])
     review["left"] = left[:100]
     if look:
-        review.update(look=True, commands=commands, source=session["cwd"])
+        review.update(look=True, commands=commands, source=session["cwd"], skipped=[c for c in listed if c not in commands])
         if not answering:
-            save_checks(session["cwd"], commands)
+            save_checks(session["cwd"], listed)
     if answering:
         review["reply"] = answering[1]
     if reviewer == "local":
@@ -7070,7 +7096,7 @@ def start_review(monitor, request, answering=None):
         command += ([f"--model={model}"] if model else []) + (["--effort", effort] if effort else [])
     else:
         command, sent = [program, "-p", text.replace("\0", ""), "-s"], ""  # Without --allow flags, nothing is permitted.
-        command += ([f"--model={model}"] if model else []) + ([f"--effort={effort}"] if effort else [])
+        command += copilot_tool_options(rules) + ([f"--model={model}"] if model else []) + ([f"--effort={effort}"] if effort else [])
     reviews_running.add(review["id"])
     save_review(session_id, review)
     threading.Thread(target=run_reviewer, args=(session_id, review, command, sent), daemon=True).start()
@@ -11359,7 +11385,7 @@ let reviewFor='',reviewLists={},reviewsSig='',reviewsAt=0;
 const reviewOpen=new Map();
 const REVIEW_ABOUT={claude:'The changes below are sent to Claude and count against your usage.',copilot:'The changes below are sent to GitHub Copilot and use your allowance.',local:'The changes go only to your local model.'};
 for(const key in REVIEW_ABOUT)REVIEW_ABOUT[key]+=' It also gets the names in the project\u2019s top folder and its .gitignore.';
-REVIEW_ABOUT.copilot+=' Copilot sees only what is sent: it can\u2019t read the project or run anything here.';
+REVIEW_ABOUT.copilot+=' Copilot\u2019s limits go by program and subcommand (allowing dotnet run allows any arguments), and it can\u2019t be given python, node or shell commands.';
 const REVIEW_BY={claude:'Claude',copilot:'GitHub Copilot',local:'Local model'};
 function reviewChoices(){
  const by=$('reviewBy').value;
@@ -11367,10 +11393,9 @@ function reviewChoices(){
   :by==='copilot'?[['','Default'],['auto','Auto'],...(reviewLists.copilotModels||[]).map(n=>[n,n])]:(reviewLists.localModels||[]).map(f=>[f.path,f.name]);
  $('reviewModel').replaceChildren(...list.map(([value,label])=>{const o=el('option','',null,label);o.value=value;return o}));
  $('reviewEffortRow').hidden=by==='local';
- $('reviewChecks').hidden=by==='copilot';
  const left=(reviewLists.leftOut||{})[by]||[];
  $('reviewLeft').hidden=!left.length;
- $('reviewLeft').textContent=left.length?'Too long to send whole. Changes left out: '+left.join(', ')+(by!=='copilot'?'. The reviewer can read those files itself.':'.'):'';
+ $('reviewLeft').textContent=left.length?'Too long to send whole. Changes left out: '+left.join(', ')+'. The reviewer can read those files itself.':'';
  $('reviewAbout').textContent=REVIEW_ABOUT[by];
 }
 $('histReview').addEventListener('click',async()=>{
@@ -11418,6 +11443,7 @@ async function loadReviews(){
   if(r.reply){const sent=el('details','',row);el('summary','',sent,'The reply it was sent');formatted(el('div','',sent),r.reply)}
   if(r.text||r.state==='running'){const said=el('div','said',row);formatted(said,r.text||'');said.hidden=!r.text}
   if(r.left&&r.left.length)el('div','note',row,'Not sent whole, changes left out: '+r.left.join(', '));
+  if(r.skipped&&r.skipped.length)el('div','note',row,'Couldn\u2019t be allowed for this reviewer, so not run: '+r.skipped.join('; '));
   if(r.look)el('div','note',row,'Could read a copy of the project'+(r.commands&&r.commands.length?' and run: '+r.commands.join('; '):''));
   // One step at a time: only what comes next is offered.
   const current=r.id===latest;

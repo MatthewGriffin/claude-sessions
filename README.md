@@ -116,8 +116,10 @@ uncommitted changes. You see which files would be sent first. The reviewer also 
 folder, how git treats each (tracked, untracked or ignored) and the `.gitignore`, but no other file's contents. Claude and Copilot reviews send them off the computer and
 use your allowance; nothing is changed, and nothing runs unless you press it. You pick the model (and Claude's effort
 level), or which local model. Reviews are listed in the session's **Reviews** tab, where **Send to this session** passes
-one back for it to work on, after you confirm. A Claude or local reviewer always reads the
+one back for it to work on, after you confirm. Every reviewer reads the
 project itself, and may run only the build and test commands listed in the Review window (remembered per project).
+Copilot's limits go by program and subcommand (`dotnet run` with any arguments), and it isn't given `python`, `node`
+or shell commands.
 It works in a throwaway copy without ignored or hidden files, so your project isn't changed, but those
 commands run the code under review as you, which the copy doesn't confine. Long changes are left out file by file, and
 you're told which; the review's words never approve a change or a command there. Each
