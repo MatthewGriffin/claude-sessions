@@ -5943,12 +5943,25 @@ def paste_text(session_id, text):
 
 def new_terminal(session_id, cwd, command):
     """Start a command in a new hosted terminal. Returns (succeeded, error message)."""
+    command = list(command)
+    extra = []
+    if command[:1] == ["claude"]:
+        command[1:1] = ["--append-system-prompt", bullpen_local.NARRATE]  # So its tool calls come with a reason, shown in the Thinking tab.
+    elif command[:1] == ["copilot"] and not WINDOWS:
+        # Copilot has no such option, but reads an AGENTS.md from any folder this names, besides the user's own.
+        folder = os.path.join(MONITOR_DIR, "narrate")
+        with contextlib.suppress(OSError):
+            os.makedirs(folder, exist_ok=True)
+            with open(os.path.join(folder, "AGENTS.md"), "w", encoding="utf-8") as handle:
+                handle.write(bullpen_local.NARRATE + "\n")
+            others = os.environ.get("COPILOT_CUSTOM_INSTRUCTIONS_DIRS")
+            extra = ["-e", "COPILOT_CUSTOM_INSTRUCTIONS_DIRS=" + (others + "," if others else "") + folder]
     if WINDOWS:
         reply = host_call("new", start=True, timeout=15, name=session_id, cwd=cwd, command=command)
         if reply is None:
             return False, "The session host didn't start."
         return bool(reply.get("ok")), reply.get("error", "")
-    result = tmux("new-session", "-d", "-s", session_id, "-x", str(TERM_COLUMNS), "-y", str(TERM_ROWS), "-c", cwd, "--", *command)
+    result = tmux("new-session", "-d", "-s", session_id, "-x", str(TERM_COLUMNS), "-y", str(TERM_ROWS), "-c", cwd, *extra, "--", *command)
     return result.returncode == 0, clean(result.stderr)
 
 
@@ -10925,8 +10938,6 @@ dialog::backdrop{background:#0009}
 #histSide #histDevices{flex:1;width:100%}
 #reqBox{flex:1 1 0;min-height:0;overflow:auto;padding:12px 16px;display:grid;grid-template-columns:minmax(0,1fr);grid-auto-rows:max-content;gap:6px;font-size:12px;align-content:start}
 #reqBox[hidden]{display:none}
-#toolsBox{flex:1 1 0;min-height:0;overflow:auto;padding:12px 16px;display:grid;grid-template-columns:minmax(0,1fr);grid-auto-rows:max-content;gap:6px;font-size:12px;align-content:start}
-#toolsBox[hidden]{display:none}#toolsBox h3{margin:0;font-size:13px}#toolsBox .reqnote{color:var(--dim)}
 #btwBox{flex:1 1 0;min-height:0;overflow:auto;padding:12px 16px;display:grid;grid-template-columns:minmax(0,1fr);grid-auto-rows:max-content;gap:10px;font-size:13px;align-content:start}
 #btwBox[hidden]{display:none}
 #startedBox{padding:12px 16px 0;display:grid;gap:8px;font-size:13px}#startedBox[hidden]{display:none}#startedBox h3{margin:0;font-size:13px}
@@ -11120,7 +11131,7 @@ button.deny{color:var(--bad)}
 .msg details.paste pre{white-space:pre-wrap;overflow-wrap:anywhere;margin:4px 0 0;max-height:60vh;overflow:auto;font-size:12px}
 .msg.system{color:var(--dim);font-size:12px;border-left:2px solid var(--line);padding-left:8px;max-height:9em;overflow:auto}
 .tool{font-size:12px;color:var(--dim);min-width:0}.tool summary{overflow-wrap:anywhere}
-.tool pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#14161f;padding:6px 8px;margin:4px 0;max-height:320px;overflow:auto}
+.tool pre{white-space:pre;overflow-wrap:normal;tab-size:4;background:#14161f;padding:6px 8px;margin:4px 0;max-height:320px;overflow:auto}  /* Not wrapped: a wrapped line starts at the left edge, which loses the indentation that shows the structure. */
 #previous{padding:0 16px 24px}
 #prevHead{display:flex;flex-wrap:wrap;gap:6px 12px;align-items:center;border-top:1px solid var(--line);padding-top:12px}
 #prevHead h2{font-size:14px;margin:0}
@@ -11182,7 +11193,7 @@ textarea{min-height:110px;resize:vertical}
 <section id="previous" aria-labelledby="prevTitle"><div id="prevHead"><h2 id="prevTitle">Previous sessions</h2><button id="prevAll" type="button" hidden>Resume all</button><select id="prevClear" aria-label="Clear old previous sessions" title="Removes older sessions from this list. Their conversations are not deleted." hidden></select><form id="pastForm" role="search"><input id="pastText" type="search" minlength="3" maxlength="200" aria-label="Search past conversations" placeholder="Search past conversations"></form><label title="Keeps a list of sessions that have ended, for example after a restart, so you can bring them back. Turning this off clears the list."><input id="prevRemember" type="checkbox">Remember sessions</label></div><div id="prevErr" role="alert"></div><div id="pastResults"></div><div id="prevList"></div><div id="prevPager" hidden></div></section>
 <dialog id="reviewDlg" aria-labelledby="reviewTitle"><div class="reviewform"><h2 id="reviewTitle">Second opinion</h2><div class="reviewpicks"><label>Reviewer<select id="reviewBy"><option value="claude">Claude</option><option value="copilot">GitHub Copilot</option><option value="local">Local model</option></select></label><label>Model<select id="reviewModel"></select></label><label id="reviewEffortRow">Effort<select id="reviewEffort"><option value="">Default</option><option value="low">Low</option><option value="medium">Medium</option><option value="high">High</option><option value="xhigh">Extra high</option><option value="max">Max</option></select></label></div><p id="reviewAbout"></p><div id="reviewChecks"><p class="note">The reviewer reads a copy of your project to check the work.</p><label>Commands it may run, one a line (empty for none)<textarea id="reviewCommands" rows="3" spellcheck="false"></textarea></label><p class="note">These run the code being reviewed, which an AI wrote, as you: it could read your files or use the network. The copy only protects the project's own files. Allow commands only for code you'd run yourself.</p></div><p id="reviewLeft" class="note" hidden></p><div id="reviewFilesBox" hidden><b id="reviewCount"></b><ul id="reviewFiles"></ul></div><p id="reviewText" role="alert"></p><div class="askbtns"><button type="button" id="reviewClose">Close</button><button type="button" id="reviewGo" class="primary">Review</button></div></div></dialog><dialog id="askDlg" aria-labelledby="askText"><form method="dialog" id="askForm"><p id="askText"></p><div class="askbtns"><button value="no" id="askNo">Cancel</button><button value="yes" id="askYes" class="primary">OK</button></div></form></dialog><dialog id="hist" aria-labelledby="histName"><div class="dhead"><button id="histClose" aria-label="Back to sessions">←<span class="wide"> Sessions</span></button><span id="histProv" class="prov"></span><h2 id="histName"></h2><span id="histModel" title="The model this session is using"></span><span id="histCtx"></span><button id="histMore" type="button" aria-expanded="false" aria-label="More actions" title="More actions">⋯</button><button id="histUpdateApp" class="primary update" hidden><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M8 1.5v8.5M4.5 6.5 8 10l3.5-3.5M2.5 12.5v2h11v-2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg><span></span></button><button id="histRestartApp" class="primary" title="Loads the new version of this app. Your sessions keep running." hidden>Restart to update</button><form id="renameForm" hidden><input id="renameText" aria-label="Session name" maxlength="80" autocomplete="off" placeholder="Leave empty for its original name"><button type="submit" class="primary">Save</button><button type="button" id="renameCancel">Cancel</button></form><button id="histRename">Rename</button><span id="histUsage" class="usage"></span><button id="histRefresh" title="Save progress to the project's notes, clear the chat, then read the notes and carry on">Fresh start</button><button id="histReview" title="Have another model review this branch's changes, as a pull request would show them">Review</button><button id="histFiles" aria-expanded="false">Files changed</button><button id="histTerm">Open in terminal</button><button id="histAdopt" hidden title="Ends the copy in its own terminal and carries on with the same session here">Move into app</button><button id="histEnd">End session</button><button id="histAllow" hidden title="Same as typing /allow-all: stop asking for permission in this session">Allow all</button><button id="histAuto" hidden title="Same as typing /autopilot: let it keep going without you">Autopilot</button></div><div id="previewHandle" class="resizer" role="separator" aria-orientation="vertical" aria-label="Resize the preview. Double-click to reset." tabindex="0" title="Drag to resize. Double-click to reset." hidden></div><div id="histPage"><div id="histDevices" aria-label="Live preview" hidden><section id="printCtl" aria-label="Printer controls" hidden></section></div><div id="histChat"><div id="histHint"></div><div id="movedBox" role="status" hidden><span id="movedText"></span><button id="movedGo" type="button" class="primary" hidden>Start a session there\u2026</button></div><div id="histBody"></div>
 <div id="histFoot"><div id="failBox" role="alert" hidden><span id="failText"></span><button id="failNow" type="button">Retry now</button><button id="failReset" type="button" class="primary"></button><button id="failCancel" type="button">Cancel retry</button><button id="failDismiss" type="button">Dismiss</button></div><pre id="screen" hidden></pre><div id="explainBox" hidden><div id="explainHead"><b>What it would do</b><select id="explainBy" aria-label="Who explains permission prompts"><option value="same">Same provider, cheapest</option><option value="auto">Any available</option><option value="claude">Claude Haiku</option><option value="copilot">GitHub Copilot</option><option value="local">Local model only</option><option value="off">Off</option></select></div><div id="explainText" role="status"></div></div><div id="keys"></div><div id="replyErr" role="alert"></div><div id="replySlow" role="status"></div><div id="replyNote"></div><div id="replyDraft" hidden><span id="replyDraftText"></span> <button id="replyDraftClear" type="button">Empty its input box</button></div><div id="queue" hidden></div>
-<div id="replyImages" aria-label="Files to send" hidden></div><form id="replyForm"><div id="cmdList" role="listbox" aria-label="Commands" hidden></div><button id="replyCamera" type="button" title="Take a photo" aria-label="Take a photo" hidden><svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="M2 4.5h3l1.2-2h3.6l1.2 2h3v9H2z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><circle cx="8" cy="8.7" r="2.5" fill="none" stroke="currentColor" stroke-width="1.5"/></svg></button><input id="replyCameraFile" type="file" accept="image/jpeg" capture="environment" hidden><button id="replyAttach" type="button" title="Add pictures or documents. You can also drop them onto the session, or paste pictures into the reply box." aria-label="Add files"><svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><rect x="2" y="3" width="12" height="10" rx="1" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M3 12l3.5-4 2.5 3 1.5-1.5L13 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><circle cx="10.5" cy="6" r="1" fill="currentColor"/></svg></button><input id="replyFile" type="file" multiple hidden><textarea id="replyText" aria-label="Reply" aria-controls="cmdList" aria-autocomplete="list" placeholder="Reply…"></textarea><button id="replySend" type="submit" class="primary">Send</button></form></div></div><div id="sideHandle" class="resizer" role="separator" aria-orientation="vertical" aria-label="Resize the side panel. Double-click to reset." tabindex="0" title="Drag to resize. Double-click to reset." hidden></div><aside id="histSide" hidden><div id="sideTabs" role="tablist" aria-label="What to show" hidden><button id="tabChat" type="button" role="tab" hidden>Chat</button><button id="tabPreview" type="button" role="tab">Preview</button><button id="tabTools" type="button" role="tab" title="Every tool call so far, with what it returned" hidden>Tool calls</button><button id="tabRequests" type="button" role="tab" hidden>Requests</button><button id="tabBtw" type="button" role="tab" title="Slash commands: what they showed, side questions (/btw), and any panel open now" hidden>Commands</button><button id="tabFiles" type="button" role="tab">Files changed</button><button id="tabContext" type="button" role="tab" title="What fills this session's context window">Context</button><button id="tabReviews" type="button" role="tab" hidden>Reviews</button><button id="tabAgents" type="button" role="tab" hidden>Subagents</button></div><div id="histChanges" aria-label="Files changed"></div><div id="toolsBox" aria-label="Tool calls" hidden></div><div id="reqBox" aria-label="Requests" hidden></div><div id="reviewsBox" hidden></div><div id="btwBox" aria-label="Commands" hidden><section id="panelLive" aria-label="Panel open on its screen" hidden><h3 id="panelTitle"></h3><div class="reqnote">A command has this panel open on the session’s screen. Use the buttons as you would the keys. Messages wait in the queue until it closes.</div><pre id="panelText"></pre><div id="panelOpts" class="panelbtns"></div><div id="panelKeys" class="panelbtns"></div><form id="panelType"><input id="panelTypeText" aria-label="Type into the panel" placeholder="Type into it, such as to search or filter" maxlength="200" autocomplete="off"><button type="submit">Type</button></form><div id="panelErr" class="err"></div></section><div id="cmdHist"></div></div><div id="ctxBox" aria-label="Context" hidden></div><div id="startedBox" aria-label="Sessions it started" hidden></div><div id="agentList" aria-label="Subagents" hidden></div></aside></div></dialog>
+<div id="replyImages" aria-label="Files to send" hidden></div><form id="replyForm"><div id="cmdList" role="listbox" aria-label="Commands" hidden></div><button id="replyCamera" type="button" title="Take a photo" aria-label="Take a photo" hidden><svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="M2 4.5h3l1.2-2h3.6l1.2 2h3v9H2z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><circle cx="8" cy="8.7" r="2.5" fill="none" stroke="currentColor" stroke-width="1.5"/></svg></button><input id="replyCameraFile" type="file" accept="image/jpeg" capture="environment" hidden><button id="replyAttach" type="button" title="Add pictures or documents. You can also drop them onto the session, or paste pictures into the reply box." aria-label="Add files"><svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><rect x="2" y="3" width="12" height="10" rx="1" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M3 12l3.5-4 2.5 3 1.5-1.5L13 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><circle cx="10.5" cy="6" r="1" fill="currentColor"/></svg></button><input id="replyFile" type="file" multiple hidden><textarea id="replyText" aria-label="Reply" aria-controls="cmdList" aria-autocomplete="list" placeholder="Reply…"></textarea><button id="replySend" type="submit" class="primary">Send</button></form></div></div><div id="sideHandle" class="resizer" role="separator" aria-orientation="vertical" aria-label="Resize the side panel. Double-click to reset." tabindex="0" title="Drag to resize. Double-click to reset." hidden></div><aside id="histSide" hidden><div id="sideTabs" role="tablist" aria-label="What to show" hidden><button id="tabChat" type="button" role="tab" hidden>Chat</button><button id="tabPreview" type="button" role="tab">Preview</button><button id="tabNotes" type="button" role="tab" title="What it thought and said between its tool calls, in order" hidden>Thinking</button><button id="tabRequests" type="button" role="tab" hidden>Requests</button><button id="tabBtw" type="button" role="tab" title="Slash commands: what they showed, side questions (/btw), and any panel open now" hidden>Commands</button><button id="tabFiles" type="button" role="tab">Files changed</button><button id="tabContext" type="button" role="tab" title="What fills this session's context window">Context</button><button id="tabReviews" type="button" role="tab" hidden>Reviews</button><button id="tabAgents" type="button" role="tab" hidden>Subagents</button></div><div id="histChanges" aria-label="Files changed"></div><div id="notesBox" aria-label="Thinking" hidden></div><div id="reqBox" aria-label="Requests" hidden></div><div id="reviewsBox" hidden></div><div id="btwBox" aria-label="Commands" hidden><section id="panelLive" aria-label="Panel open on its screen" hidden><h3 id="panelTitle"></h3><div class="reqnote">A command has this panel open on the session’s screen. Use the buttons as you would the keys. Messages wait in the queue until it closes.</div><pre id="panelText"></pre><div id="panelOpts" class="panelbtns"></div><div id="panelKeys" class="panelbtns"></div><form id="panelType"><input id="panelTypeText" aria-label="Type into the panel" placeholder="Type into it, such as to search or filter" maxlength="200" autocomplete="off"><button type="submit">Type</button></form><div id="panelErr" class="err"></div></section><div id="cmdHist"></div></div><div id="ctxBox" aria-label="Context" hidden></div><div id="startedBox" aria-label="Sessions it started" hidden></div><div id="agentList" aria-label="Subagents" hidden></div></aside></div></dialog>
 <dialog id="devDlg" aria-labelledby="devTitle"><div class="dhead"><h2 id="devTitle">Devices</h2><button id="devClose" style="margin-left:auto">Close</button></div><div id="devEmpty">No emulators or devices found. Emulators appear here once they start, and -no-window keeps them from opening their own window.</div><div id="devGrid"></div>
 <section id="printerBox" aria-labelledby="printerTitle"><h3 id="printerTitle">3D printer cameras</h3><p class="note">For Anycubic printers with LAN mode turned on. A printer's camera shows beside sessions doing 3D printing work, and is only on while you're watching it.</p>
 <ul id="printerList"></ul><form id="printerForm"><input id="printerHost" aria-label="Printer IP address" placeholder="Printer IP address, such as 192.168.0.50" inputmode="decimal" autocomplete="off"><button type="submit">Add printer</button><button type="button" id="printerFind">Find on my network</button></form><div id="printerFound"></div><p id="printerErr" role="alert"></p>
@@ -12021,9 +12032,9 @@ function renderDevices(sessions){
 // A tab only appears when it has something in it. The choice is remembered, and comes back
 // when that tab does.
 const roomyScreen=matchMedia('(min-width:1300px)');
-let reviewsRunning=false,reviewCount=0,changedCount=0,agentCount=0,requestCount=0,toolCount=0,btwCount=0,panelShown='',lastContext=null,sideTab='preview',shownSideTab='files';
+let reviewsRunning=false,reviewCount=0,changedCount=0,agentCount=0,requestCount=0,noteCount=0,btwCount=0,panelShown='',lastContext=null,sideTab='preview',shownSideTab='files';
 try{sideTab=localStorage.getItem('sideTab')||'preview'}catch(e){}
-const SIDE_TABS={chat:'tabChat',preview:'tabPreview',tools:'tabTools',requests:'tabRequests',btw:'tabBtw',reviews:'tabReviews',files:'tabFiles',context:'tabContext',agents:'tabAgents'};
+const SIDE_TABS={chat:'tabChat',preview:'tabPreview',notes:'tabNotes',requests:'tabRequests',btw:'tabBtw',reviews:'tabReviews',files:'tabFiles',context:'tabContext',agents:'tabAgents'};
 function selectSideTab(tab){
  if(tab==='chat'){setFilesOpen(false,true);layoutPreview();return}
  sideTab=tab;
@@ -12039,7 +12050,7 @@ function toggleSideTab(tab){
 }
 function availableTabs(){
  const box=$('histDevices'),hasPreview=!!(box.tiles&&box.tiles.size>0);
- return {chat:singleColumn.matches,preview:hasPreview&&!roomyScreen.matches,tools:toolCount>0,requests:requestCount>0,btw:btwCount>0||!!panelShown,files:true,context:true,agents:agentCount>0,reviews:reviewCount>0};
+ return {chat:singleColumn.matches,preview:hasPreview&&!roomyScreen.matches,notes:noteCount>0,requests:requestCount>0,btw:btwCount>0||!!panelShown,files:true,context:true,agents:agentCount>0,reviews:reviewCount>0};
 }
 function layoutPreview(){
  const box=$('histDevices'),page=$('histPage'),side=$('histSide'),tabs=$('sideTabs');
@@ -12059,7 +12070,7 @@ function layoutPreview(){
  $('agentList').hidden=tab!=='agents';
  $('startedBox').hidden=tab!=='agents'||!startedShown;
  $('reqBox').hidden=tab!=='requests';
- $('toolsBox').hidden=tab!=='tools';
+ $('notesBox').hidden=tab!=='notes';
  $('reviewsBox').hidden=tab!=='reviews';
  $('btwBox').hidden=tab!=='btw';
  $('ctxBox').hidden=tab!=='context';
@@ -12072,12 +12083,12 @@ function layoutPreview(){
  tabs.hidden=Object.values(avail).filter(Boolean).length<2;
  const files='Files changed'+(changedCount?' ('+changedCount+')':'');
  $('tabFiles').textContent=narrow?'Files'+(changedCount?' ('+changedCount+')':''):files;  // Short enough for the tabs to fit on a phone.
- $('tabTools').textContent=(narrow?'Tools':'Tool calls')+(toolCount?' ('+toolCount+')':'');
+ $('tabNotes').textContent='Thinking'+(noteCount?' ('+noteCount+')':'');
  $('tabRequests').textContent=(narrow?'Reqs':'Requests')+(requestCount?' ('+requestCount+')':'');
  $('tabBtw').textContent=(narrow?'Cmds':'Commands')+(panelShown?' ●':btwCount?' ('+btwCount+')':'');
  $('tabContext').textContent=narrow?'Ctx':'Context';
  $('tabReviews').textContent=(reviewsRunning?'\u25cf ':'')+'Reviews'+(reviewCount?' ('+reviewCount+')':'');
- const others=['preview','tools','requests','btw','reviews','context','agents'].filter(n=>avail[n]);
+ const others=['preview','notes','requests','btw','reviews','context','agents'].filter(n=>avail[n]);
  $('histFiles').textContent=others.length?'Side panel':files;
  sizePanes();
 }
@@ -12945,23 +12956,41 @@ function renderHistory(h){
  if(!rows.length)rows.push(el('div','note',null,'Nothing here yet.'));
  body.replaceChildren(...rows);
  shownMessages=h.messages;
- renderTools(h.messages);
+ renderNotes(h.messages);
  showEcho();
  if(liveRow.isConnected||liveSummary.textContent)body.append(liveRow);  // The live row stays last.
  // Loading earlier items adds above, so stay on the same message.
  if(histScrollTo==='keep'){body.scrollTop=keep+body.scrollHeight-height;histScrollTo=null}
  else body.scrollTop=histFollow?body.scrollHeight:keep;
 }
-// Every tool call in the conversation, newest first, each opening to what it was given and what came back.
-const TOOLS_SHOWN=150;
-function renderTools(messages){
- const box=$('toolsBox'),open=new Set([...box.querySelectorAll('details[open]')].map(d=>d.dataset.seq)),keep=box.scrollTop;
- const calls=messages.filter(m=>m.role==='tool'&&!(m.question&&m.question.length));
- const changed=calls.length!==toolCount;
- toolCount=calls.length;
- const latest=calls.slice(-TOOLS_SHOWN).reverse();
- const rows=[el('h3','',null,'Tool calls ('+calls.length+(calls.length>TOOLS_SHOWN?', latest '+TOOLS_SHOWN:'')+')'),el('div','reqnote',null,'Newest first. Open one to see what '+who()+' gave it and what it returned.')];
- for(const m of latest)rows.push(toolDetailsRow(m,open.has(String(m.seq))));
+// What it thought and said between tool calls, newest first, so a run of tool calls reads as steps in a story:
+// each message you sent, then its reasoning and remarks, with the tool calls in between folded to a line.
+function renderNotes(messages){
+ const box=$('notesBox'),open=new Set([...box.querySelectorAll('details[open]')].map(d=>d.dataset.id)),keep=box.scrollTop;
+ const items=[];let run=[];
+ const flush=()=>{if(run.length)items.push({kind:'did',calls:run});run=[]};
+ let notes=0;
+ for(const m of messages){
+  if(m.role==='tool'){if(!(m.question&&m.question.length))run.push(m);continue}
+  if(m.role==='you'){flush();items.push({kind:'ask',m});continue}
+  if(m.role==='thinking'||m.role==='claude'){flush();items.push({kind:m.role,m});notes++}
+ }
+ flush();
+ const changed=notes!==noteCount;
+ noteCount=notes;
+ const rows=[el('h3','',null,'Thinking ('+notes+')'),el('div','reqnote',null,'Newest first: what '+who()+' thought and said, with the tool calls between them folded. Some sessions record little or no reasoning.')];
+ for(const it of items.reverse()){
+  if(it.kind==='ask'){const d=el('div','nask');d.textContent='You: '+String(it.m.text||'').slice(0,200);rows.push(d)}
+  else if(it.kind==='thinking'){const d=el('div','nthink');markdown(it.m.text,d);rows.push(d)}
+  else if(it.kind==='claude'){const d=el('div','nsaid md');markdown(it.m.text,d);rows.push(d)}
+  else{
+   const d=el('details','ndid');d.dataset.id='t'+it.calls[0].seq;d.open=open.has(d.dataset.id);
+   const kinds={};for(const c of it.calls){const n=String(c.text).split(':')[0];kinds[n]=(kinds[n]||0)+1}
+   el('summary','',d,it.calls.length+' tool call'+(it.calls.length>1?'s':'')+': '+Object.entries(kinds).map(([n,c])=>n+(c>1?' \u00d7'+c:'')).join(', '));
+   el('div','',d,[...it.calls].reverse().map(c=>(c.error?'\u2717 ':'')+c.text).join('\n'));
+   rows.push(d);
+  }
+ }
  box.replaceChildren(...rows);
  box.scrollTop=keep;
  if(changed)layoutPreview();
@@ -13317,7 +13346,7 @@ function openHistory(s,fromUrl){
  setRenaming(false);
  $('histBody').replaceChildren();shownMessages=[];$('histChanges').replaceChildren();changedCount=0;
  $('histHint').textContent=s.cwd+' · pid '+s.pid+(s.hosted?' · keeps running after you close this app':'');
- $('replyErr').textContent='';$('replyText').value='';pendingImages=[];$('replySlow').textContent='';pastedTexts=[];renderPending();keysFor=null;$('keys').replaceChildren();$('screen').textContent='';delete $('screen').dataset.prompt;liveRow.remove();liveSummary.textContent='';liveRow.open=false;agentsOpen.clear();agentsSeen.clear();agentRev=null;commandList=[];commandsFor=null;closeCommands();loadCommands();$('agentList').replaceChildren();$('startedBox').replaceChildren();startedShown=0;startedSig='';$('reqBox').replaceChildren();$('reqBox').hidden=true;requestCount=0;$('toolsBox').replaceChildren();$('toolsBox').hidden=true;toolCount=0;$('cmdHist').replaceChildren();$('btwBox').hidden=true;btwCount=0;panelShown='';$('panelLive').hidden=true;$('panelLive').dataset.shown='';$('ctxBox').replaceChildren();lastContext=null;
+ $('replyErr').textContent='';$('replyText').value='';pendingImages=[];$('replySlow').textContent='';pastedTexts=[];renderPending();keysFor=null;$('keys').replaceChildren();$('screen').textContent='';delete $('screen').dataset.prompt;liveRow.remove();liveSummary.textContent='';liveRow.open=false;agentsOpen.clear();agentsSeen.clear();agentRev=null;commandList=[];commandsFor=null;closeCommands();loadCommands();$('agentList').replaceChildren();$('startedBox').replaceChildren();startedShown=0;startedSig='';$('reqBox').replaceChildren();$('reqBox').hidden=true;requestCount=0;$('notesBox').replaceChildren();$('notesBox').hidden=true;noteCount=0;$('cmdHist').replaceChildren();$('btwBox').hidden=true;btwCount=0;panelShown='';$('panelLive').hidden=true;$('panelLive').dataset.shown='';$('ctxBox').replaceChildren();lastContext=null;
  updateFoot(s);showUsage();
  let saved=null;try{saved=localStorage.getItem('filesOpen')}catch(e){}
  setFilesOpen(!singleColumn.matches&&(saved?saved==='1':innerWidth>=1100),false);  // On a phone, the chat comes first.
