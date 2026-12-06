@@ -6497,6 +6497,21 @@ class WorktreeAndReviewTests(unittest.TestCase):
             self.assertNotIn(part, layout)
         self.assertEqual(app.project_layout(tempfile.mkdtemp(dir=CONFIG)), "")
 
+    def test_a_branch_is_reviewed_as_its_pull_request_would_be(self):
+        app.git(self.project, "branch", "-M", "main")
+        app.git(self.project, "checkout", "-qb", "feature")
+        self.put("b.py", "committed on the branch\n")
+        app.git(self.project, "add", "b.py")
+        app.git(self.project, "commit", "-qm", "work")
+        self.put("a.py", "not committed\n")
+        diff, files, problem = app.review_changes(self.project)
+        self.assertEqual((sorted(files), problem), (["a.py", "b.py"], ""))
+        self.assertIn("committed on the branch", diff)
+        self.assertEqual(app.branch_base(self.project)[1], "main")
+        self.assertIn("1 commit and uncommitted changes, compared with main", app.review_scope(self.project, app.branch_base(self.project)[0]))
+        app.git(self.project, "checkout", "-qf", "main")
+        self.assertEqual(app.branch_base(self.project), ("HEAD", ""))
+
     def test_a_project_with_nothing_committed_yet_is_all_new(self):
         project = tempfile.mkdtemp(dir=CONFIG)
         app.git(project, "init", "-q")

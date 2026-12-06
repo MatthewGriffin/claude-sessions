@@ -6653,7 +6653,7 @@ def task_worktree(cwd, label, approved):
 REVIEWERS = ("claude", "copilot", "local")
 REVIEW_CHARS = {"claude": 600_000, "copilot": 24000}  # Copilot takes it on its command line. A local model's depends.
 REVIEW_SECONDS = 600
-REVIEW_PROMPT = ("Review these uncommitted changes made by another AI model. Don't change anything. Answer in Markdown in "
+REVIEW_PROMPT = ("Review these changes made by another AI model, as for a pull request: everything on its branch. Don't change anything. Answer in Markdown in "
                  "exactly this shape:\n\n"
                  "Verdict: PASS or FAIL\n(one sentence why). FAIL only for something that should stop this being accepted: a "
                  "bug, a broken build or test, data loss, a security risk, or not doing what was asked.\n\n"
@@ -6764,12 +6764,49 @@ def review_base(earlier):
     return next((r["base"] for r in earlier if r.get("base")), "HEAD")
 
 
-def review_changes(cwd, base="HEAD"):
+def branch_base(cwd):
+    """(the commit to compare with, as a pull request from this branch would, and the branch it is against). On the main
+    branch itself it's where the upstream copy is, so unpushed commits count. ("HEAD", "") when there's neither."""
+    found, current = git(cwd, "symbolic-ref", "--quiet", "--short", "HEAD")
+    current = current.strip() if found else ""
+    found, head = git(cwd, "symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD")
+    targets = [head.strip()] if found else []
+    targets += ["origin/main", "origin/master", "main", "master"]
+    exists = lambda ref: git(cwd, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}")[0]
+    main = next((ref for ref in targets if exists(ref)), "")
+    if main and current in (main, main.removeprefix("origin/")):
+        main = f"{current}@{{upstream}}" if exists(f"{current}@{{upstream}}") else ""
+    if main:
+        found, base = git(cwd, "merge-base", "HEAD", main)
+        if found:
+            return base.strip(), main.replace("@{upstream}", " as last pushed")
+    return "HEAD", ""
+
+
+def review_scope(cwd, base):
+    """What a review covers, in words."""
+    found, count = git(cwd, "rev-list", "--count", f"{base}..HEAD") if base != "HEAD" else (False, "")
+    number = int(count) if found and count.strip().isdigit() else 0
+    against = branch_base(cwd)[1]
+    if number:
+        return (f"{number} commit{'s' if number > 1 else ''} and uncommitted changes"
+                + (f", compared with {against}" if against else " since the first review"))
+    return "Uncommitted changes" + (f"; nothing committed beyond {against}" if against else "")
+
+
+def review_from(cwd, earlier):
+    """The commit a review compares with: the branch's, or on a main branch with no upstream the first review's."""
+    base = branch_base(cwd)[0]
+    return base if base != "HEAD" else review_base(earlier)
+
+
+def review_changes(cwd, base=None):
     """(the changes in cwd's project as text, the files in them, why there are none). Hidden new files are left out."""
     found, top = git(cwd, "rev-parse", "--show-toplevel")
     if not found:
         return "", [], "This folder isn't in a git project, so there's nothing to compare with."
     top = top.strip()
+    base = base or branch_base(top)[0]
     if base != "HEAD" and not (re.fullmatch(r"[0-9a-f]{40,64}", base) and git(top, "merge-base", "--is-ancestor", base, "HEAD")[0]):
         base = "HEAD"  # That commit is gone, or another branch is checked out.
     if base == "HEAD" and not git(top, "rev-parse", "--verify", "--quiet", "HEAD")[0]:
@@ -6799,7 +6836,7 @@ def review_changes(cwd, base="HEAD"):
         diff += f"\n=== New file {name} ===\n{data.decode('utf-8', 'replace')}\n"
         files.append(name)
     files = [f for f in files if f]
-    return diff, files, "" if files else "There are no uncommitted changes to review."
+    return diff, files, "" if files else "There are no changes to review on this branch."
 
 
 def claude_review_line(line, written):
@@ -7119,7 +7156,7 @@ def start_review(monitor, request, answering=None):
     if reviewer == "copilot":
         commands, rules = copilot_checks(commands)
     earlier = [r for r in session_reviews(session_id) if r["state"] == "done"]
-    base = review_base(earlier)
+    base = review_from(session.get("cwd", ""), earlier)
     diff, files, problem = review_changes(session.get("cwd", ""), base)
     if problem and not answering:
         return False, problem
@@ -7203,7 +7240,7 @@ def send_review(monitor, request):
         return False, "That review has already been sent to the session."
     if still_working(monitor, session_id):
         return False, STILL_WORKING
-    text = ("Here is a second-opinion review of the uncommitted changes, from another model, which I'm passing to you. Check "
+    text = ("Here is a second-opinion review of the changes, from another model, which I'm passing to you. Check "
             "each point before acting on it. Fix the real blocking ones first, then the minor ones worth doing, and say which "
             "you disagree with.\n\n" + review["text"])
     text = text.encode()[:MAX_REPLY_BYTES - 100].decode("utf-8", "ignore")
@@ -11083,7 +11120,7 @@ textarea{min-height:110px;resize:vertical}
 <header><h1>Bullpen</h1><span id="summary">connecting…</span><span id="error"></span><button id="updateApp" class="primary update" hidden><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M8 1.5v8.5M4.5 6.5 8 10l3.5-3.5M2.5 12.5v2h11v-2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg><span></span></button><button id="restartApp" class="primary" title="Loads the new version of this app. Your sessions keep running." hidden>Restart to update</button><button id="devices">Devices</button><button id="phoneBtn" title="Use this app from your phone, on the same Wi-Fi" aria-label="Phone access"><svg viewBox="0 0 16 16" width="14" height="16" aria-hidden="true"><rect x="4" y="1.5" width="8" height="13" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M7 12h2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg></button><button id="new" class="primary">New session</button></header>
 <div id="pairBox" role="alert" hidden></div><main id="grid"></main><div id="empty" hidden>No sessions running.</div>
 <section id="previous" aria-labelledby="prevTitle"><div id="prevHead"><h2 id="prevTitle">Previous sessions</h2><button id="prevAll" type="button" hidden>Resume all</button><select id="prevClear" aria-label="Clear old previous sessions" title="Removes older sessions from this list. Their conversations are not deleted." hidden></select><form id="pastForm" role="search"><input id="pastText" type="search" minlength="3" maxlength="200" aria-label="Search past conversations" placeholder="Search past conversations"></form><label title="Keeps a list of sessions that have ended, for example after a restart, so you can bring them back. Turning this off clears the list."><input id="prevRemember" type="checkbox">Remember sessions</label></div><div id="prevErr" role="alert"></div><div id="pastResults"></div><div id="prevList"></div><div id="prevPager" hidden></div></section>
-<dialog id="reviewDlg" aria-labelledby="reviewTitle"><div class="reviewform"><h2 id="reviewTitle">Second opinion</h2><div class="reviewpicks"><label>Reviewer<select id="reviewBy"><option value="claude">Claude</option><option value="copilot">GitHub Copilot</option><option value="local">Local model</option></select></label><label>Model<select id="reviewModel"></select></label><label id="reviewEffortRow">Effort<select id="reviewEffort"><option value="">Default</option><option value="low">Low</option><option value="medium">Medium</option><option value="high">High</option><option value="xhigh">Extra high</option><option value="max">Max</option></select></label></div><p id="reviewAbout"></p><div id="reviewChecks"><p class="note">The reviewer reads a copy of your project to check the work.</p><label>Commands it may run, one a line (empty for none)<textarea id="reviewCommands" rows="3" spellcheck="false"></textarea></label><p class="note">These run the code being reviewed, which an AI wrote, as you: it could read your files or use the network. The copy only protects the project's own files. Allow commands only for code you'd run yourself.</p></div><p id="reviewLeft" class="note" hidden></p><div id="reviewFilesBox" hidden><b id="reviewCount"></b><ul id="reviewFiles"></ul></div><p id="reviewText" role="alert"></p><div class="askbtns"><button type="button" id="reviewClose">Close</button><button type="button" id="reviewGo" class="primary">Review</button></div></div></dialog><dialog id="askDlg" aria-labelledby="askText"><form method="dialog" id="askForm"><p id="askText"></p><div class="askbtns"><button value="no" id="askNo">Cancel</button><button value="yes" id="askYes" class="primary">OK</button></div></form></dialog><dialog id="hist" aria-labelledby="histName"><div class="dhead"><button id="histClose" aria-label="Back to sessions">←<span class="wide"> Sessions</span></button><span id="histProv" class="prov"></span><h2 id="histName"></h2><span id="histModel" title="The model this session is using"></span><span id="histCtx"></span><button id="histMore" type="button" aria-expanded="false" aria-label="More actions" title="More actions">⋯</button><button id="histUpdateApp" class="primary update" hidden><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M8 1.5v8.5M4.5 6.5 8 10l3.5-3.5M2.5 12.5v2h11v-2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg><span></span></button><button id="histRestartApp" class="primary" title="Loads the new version of this app. Your sessions keep running." hidden>Restart to update</button><form id="renameForm" hidden><input id="renameText" aria-label="Session name" maxlength="80" autocomplete="off" placeholder="Leave empty for its original name"><button type="submit" class="primary">Save</button><button type="button" id="renameCancel">Cancel</button></form><button id="histRename">Rename</button><span id="histUsage" class="usage"></span><button id="histRefresh" title="Save progress to the project's notes, clear the chat, then read the notes and carry on">Fresh start</button><button id="histReview" title="Have another model look over this folder's uncommitted changes">Review</button><button id="histFiles" aria-expanded="false">Files changed</button><button id="histTerm">Open in terminal</button><button id="histAdopt" hidden title="Ends the copy in its own terminal and carries on with the same session here">Move into app</button><button id="histEnd">End session</button><button id="histAllow" hidden title="Same as typing /allow-all: stop asking for permission in this session">Allow all</button><button id="histAuto" hidden title="Same as typing /autopilot: let it keep going without you">Autopilot</button></div><div id="previewHandle" class="resizer" role="separator" aria-orientation="vertical" aria-label="Resize the preview. Double-click to reset." tabindex="0" title="Drag to resize. Double-click to reset." hidden></div><div id="histPage"><div id="histDevices" aria-label="Live preview" hidden><section id="printCtl" aria-label="Printer controls" hidden></section></div><div id="histChat"><div id="histHint"></div><div id="movedBox" role="status" hidden><span id="movedText"></span><button id="movedGo" type="button" class="primary" hidden>Start a session there\u2026</button></div><div id="histBody"></div>
+<dialog id="reviewDlg" aria-labelledby="reviewTitle"><div class="reviewform"><h2 id="reviewTitle">Second opinion</h2><div class="reviewpicks"><label>Reviewer<select id="reviewBy"><option value="claude">Claude</option><option value="copilot">GitHub Copilot</option><option value="local">Local model</option></select></label><label>Model<select id="reviewModel"></select></label><label id="reviewEffortRow">Effort<select id="reviewEffort"><option value="">Default</option><option value="low">Low</option><option value="medium">Medium</option><option value="high">High</option><option value="xhigh">Extra high</option><option value="max">Max</option></select></label></div><p id="reviewAbout"></p><div id="reviewChecks"><p class="note">The reviewer reads a copy of your project to check the work.</p><label>Commands it may run, one a line (empty for none)<textarea id="reviewCommands" rows="3" spellcheck="false"></textarea></label><p class="note">These run the code being reviewed, which an AI wrote, as you: it could read your files or use the network. The copy only protects the project's own files. Allow commands only for code you'd run yourself.</p></div><p id="reviewLeft" class="note" hidden></p><div id="reviewFilesBox" hidden><b id="reviewCount"></b><ul id="reviewFiles"></ul></div><p id="reviewText" role="alert"></p><div class="askbtns"><button type="button" id="reviewClose">Close</button><button type="button" id="reviewGo" class="primary">Review</button></div></div></dialog><dialog id="askDlg" aria-labelledby="askText"><form method="dialog" id="askForm"><p id="askText"></p><div class="askbtns"><button value="no" id="askNo">Cancel</button><button value="yes" id="askYes" class="primary">OK</button></div></form></dialog><dialog id="hist" aria-labelledby="histName"><div class="dhead"><button id="histClose" aria-label="Back to sessions">←<span class="wide"> Sessions</span></button><span id="histProv" class="prov"></span><h2 id="histName"></h2><span id="histModel" title="The model this session is using"></span><span id="histCtx"></span><button id="histMore" type="button" aria-expanded="false" aria-label="More actions" title="More actions">⋯</button><button id="histUpdateApp" class="primary update" hidden><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M8 1.5v8.5M4.5 6.5 8 10l3.5-3.5M2.5 12.5v2h11v-2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg><span></span></button><button id="histRestartApp" class="primary" title="Loads the new version of this app. Your sessions keep running." hidden>Restart to update</button><form id="renameForm" hidden><input id="renameText" aria-label="Session name" maxlength="80" autocomplete="off" placeholder="Leave empty for its original name"><button type="submit" class="primary">Save</button><button type="button" id="renameCancel">Cancel</button></form><button id="histRename">Rename</button><span id="histUsage" class="usage"></span><button id="histRefresh" title="Save progress to the project's notes, clear the chat, then read the notes and carry on">Fresh start</button><button id="histReview" title="Have another model review this branch's changes, as a pull request would show them">Review</button><button id="histFiles" aria-expanded="false">Files changed</button><button id="histTerm">Open in terminal</button><button id="histAdopt" hidden title="Ends the copy in its own terminal and carries on with the same session here">Move into app</button><button id="histEnd">End session</button><button id="histAllow" hidden title="Same as typing /allow-all: stop asking for permission in this session">Allow all</button><button id="histAuto" hidden title="Same as typing /autopilot: let it keep going without you">Autopilot</button></div><div id="previewHandle" class="resizer" role="separator" aria-orientation="vertical" aria-label="Resize the preview. Double-click to reset." tabindex="0" title="Drag to resize. Double-click to reset." hidden></div><div id="histPage"><div id="histDevices" aria-label="Live preview" hidden><section id="printCtl" aria-label="Printer controls" hidden></section></div><div id="histChat"><div id="histHint"></div><div id="movedBox" role="status" hidden><span id="movedText"></span><button id="movedGo" type="button" class="primary" hidden>Start a session there\u2026</button></div><div id="histBody"></div>
 <div id="histFoot"><div id="failBox" role="alert" hidden><span id="failText"></span><button id="failNow" type="button">Retry now</button><button id="failReset" type="button" class="primary"></button><button id="failCancel" type="button">Cancel retry</button><button id="failDismiss" type="button">Dismiss</button></div><pre id="screen" hidden></pre><div id="explainBox" hidden><div id="explainHead"><b>What it would do</b><select id="explainBy" aria-label="Who explains permission prompts"><option value="same">Same provider, cheapest</option><option value="auto">Any available</option><option value="claude">Claude Haiku</option><option value="copilot">GitHub Copilot</option><option value="local">Local model only</option><option value="off">Off</option></select></div><div id="explainText" role="status"></div></div><div id="keys"></div><div id="replyErr" role="alert"></div><div id="replySlow" role="status"></div><div id="replyNote"></div><div id="replyDraft" hidden><span id="replyDraftText"></span> <button id="replyDraftClear" type="button">Empty its input box</button></div><div id="queue" hidden></div>
 <div id="replyImages" aria-label="Files to send" hidden></div><form id="replyForm"><div id="cmdList" role="listbox" aria-label="Commands" hidden></div><button id="replyCamera" type="button" title="Take a photo" aria-label="Take a photo" hidden><svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="M2 4.5h3l1.2-2h3.6l1.2 2h3v9H2z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><circle cx="8" cy="8.7" r="2.5" fill="none" stroke="currentColor" stroke-width="1.5"/></svg></button><input id="replyCameraFile" type="file" accept="image/jpeg" capture="environment" hidden><button id="replyAttach" type="button" title="Add pictures or documents. You can also drop them onto the session, or paste pictures into the reply box." aria-label="Add files"><svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><rect x="2" y="3" width="12" height="10" rx="1" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M3 12l3.5-4 2.5 3 1.5-1.5L13 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><circle cx="10.5" cy="6" r="1" fill="currentColor"/></svg></button><input id="replyFile" type="file" multiple hidden><textarea id="replyText" aria-label="Reply" aria-controls="cmdList" aria-autocomplete="list" placeholder="Reply…"></textarea><button id="replySend" type="submit" class="primary">Send</button></form></div></div><div id="sideHandle" class="resizer" role="separator" aria-orientation="vertical" aria-label="Resize the side panel. Double-click to reset." tabindex="0" title="Drag to resize. Double-click to reset." hidden></div><aside id="histSide" hidden><div id="sideTabs" role="tablist" aria-label="What to show" hidden><button id="tabChat" type="button" role="tab" hidden>Chat</button><button id="tabPreview" type="button" role="tab">Preview</button><button id="tabRequests" type="button" role="tab" hidden>Requests</button><button id="tabBtw" type="button" role="tab" title="Slash commands: what they showed, side questions (/btw), and any panel open now" hidden>Commands</button><button id="tabFiles" type="button" role="tab">Files changed</button><button id="tabContext" type="button" role="tab" title="What fills this session's context window">Context</button><button id="tabReviews" type="button" role="tab" hidden>Reviews</button><button id="tabAgents" type="button" role="tab" hidden>Subagents</button></div><div id="histChanges" aria-label="Files changed"></div><div id="reqBox" aria-label="Requests" hidden></div><div id="reviewsBox" hidden></div><div id="btwBox" aria-label="Commands" hidden><section id="panelLive" aria-label="Panel open on its screen" hidden><h3 id="panelTitle"></h3><div class="reqnote">A command has this panel open on the session’s screen. Use the buttons as you would the keys. Messages wait in the queue until it closes.</div><pre id="panelText"></pre><div id="panelOpts" class="panelbtns"></div><div id="panelKeys" class="panelbtns"></div><form id="panelType"><input id="panelTypeText" aria-label="Type into the panel" placeholder="Type into it, such as to search or filter" maxlength="200" autocomplete="off"><button type="submit">Type</button></form><div id="panelErr" class="err"></div></section><div id="cmdHist"></div></div><div id="ctxBox" aria-label="Context" hidden></div><div id="startedBox" aria-label="Sessions it started" hidden></div><div id="agentList" aria-label="Subagents" hidden></div></aside></div></dialog>
 <dialog id="devDlg" aria-labelledby="devTitle"><div class="dhead"><h2 id="devTitle">Devices</h2><button id="devClose" style="margin-left:auto">Close</button></div><div id="devEmpty">No emulators or devices found. Emulators appear here once they start, and -no-window keeps them from opening their own window.</div><div id="devGrid"></div>
@@ -11475,7 +11512,7 @@ $('histReview').addEventListener('click',async()=>{
  $('reviewCommands').value=(reviewLists.checks||[]).join('\n');
  const files=reviewLists.files||[];
  $('reviewFilesBox').hidden=!files.length;
- $('reviewCount').textContent=files.length+(files.length===1?' file':' files')+' to be reviewed';
+ $('reviewCount').textContent=files.length+(files.length===1?' file':' files')+' to be reviewed'+(reviewLists.scope?' \u00b7 '+reviewLists.scope:'');
  $('reviewFiles').replaceChildren(...files.map(f=>el('li','',null,f)));
  $('reviewText').textContent=reviewLists.problem||'';
  $('reviewGo').disabled=!!reviewLists.problem;
@@ -14507,10 +14544,12 @@ def run_web(monitor, port, open_browser, app_browser_command=None, browser_pid=N
                     pass  # The page moved on to a newer frame.
             elif parts.path == "/api/review":
                 session = listed_session(monitor, query.get("id", [""])[0])
-                diff, files, problem = (review_changes(session.get("cwd", ""), review_base(session_reviews(session["id"])))
+                diff, files, problem = (review_changes(session.get("cwd", ""), review_from(session.get("cwd", ""), session_reviews(session["id"])))
                                         if session else ("", [], "That session is gone."))
                 tests = (bullpen_local.meta(session["id"]) or {}).get("tests", "") if session and session.get("provider") == "local" else ""
-                self.send_json(200, {"files": files[:200], "problem": problem, "copilotModels": copilot_choices(),
+                scope = (review_scope(session.get("cwd", ""), review_from(session.get("cwd", ""), session_reviews(session["id"])))
+                         if session and not problem else "")
+                self.send_json(200, {"files": files[:200], "problem": problem, "scope": scope, "copilotModels": copilot_choices(),
                                      "checks": ((lambda kept: detected_checks(session.get("cwd", ""), tests) if kept is None else kept)
                                                 (saved_checks(session.get("cwd", ""))) if session else []),
                                      "leftOut": {r: fit_changes(diff, review_room(r))[1][:100] for r in REVIEWERS},

@@ -116,7 +116,8 @@ it: merge the branch, then `git worktree remove` it. Once it's removed, Bullpen 
 project's own folder, for Claude, Copilot and local sessions alike, and ends the old one once the new one starts.
 
 **Second opinion:** **Review** on an open session has Claude, Copilot or a local model look over that folder's
-uncommitted changes. You see which files would be sent first. The reviewer also gets the names in the project's top
+changes, as a pull request would show them: everything committed on the branch since it left the main branch, and
+what isn't committed yet (on the main branch itself, what isn't pushed). You see which files would be sent first. The reviewer also gets the names in the project's top
 folder, how git treats each (tracked, untracked or ignored) and the `.gitignore`, but no other file's contents. Claude and Copilot reviews send them off the computer and
 use your allowance; nothing is changed, and nothing runs unless you press it. You pick the model (and Claude's effort
 level), or which local model. Reviews are listed in the session's **Reviews** tab, where **Send to this session** passes
