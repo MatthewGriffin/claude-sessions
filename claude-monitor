@@ -508,6 +508,7 @@ class Transcript:
         self.resume_model = None  # The model alias the user last picked with /model ("" for the default), for Resume.
         self.context = 0
         self.actions = collections.deque(maxlen=8)
+        self.edits = {}  # Tool call id -> (tool, input) for file edits not yet carried out.
         self.pending = {}
         self.entrypoint = ""  # How Claude Code was run: "cli" by someone, "sdk-..." by a program.
         self.permission_mode = ""
@@ -610,6 +611,7 @@ class Transcript:
                 for block in blocks:
                     if isinstance(block, dict) and block.get("type") == "tool_result":
                         call = self.pending.pop(block.get("tool_use_id"), None)
+                        self.edits.pop(block.get("tool_use_id"), None)
                         task = result.get("backgroundTaskId")
                         if task and isinstance(task, str):
                             self._note_task_folder(block.get("content"))
@@ -661,6 +663,8 @@ class Transcript:
                 description = describe_tool(block.get("name", "?"), block.get("input"))
                 self.actions.append(description)
                 self.pending[block.get("id")] = description
+                if block.get("name") in ("Edit", "Write", "MultiEdit") and isinstance(block.get("input"), dict):
+                    self.edits[block.get("id")] = (block["name"], block["input"])  # To show, if it asks permission.
                 self._note_device_uses(block, timestamp)
                 if block.get("name") in ("TaskStop", "KillShell", "KillBash"):
                     tool_input = block.get("input") or {}
@@ -1300,7 +1304,7 @@ class Monitor:
             "job": session.get("id", ""),
             "hosted": session.get("pid") in self.panes,
             "tmux": self.panes.get(session.get("pid")),
-            "attention": read_attention(session),
+            "attention": with_edit_diff(read_attention(session), transcript),
             "heldBusy": bool(session.get("heldBusy")),
             "panel": bool(self.panels.get(session["sessionId"])),
             "waitingFor": str(session.get("waitingFor") or "")[:60],
@@ -1362,7 +1366,7 @@ class Monitor:
         asking = state.get("asking") if session.get("status") == "waiting" else None
         question = bool(asking) and asking.get("kind") == "question"
         attention = {"kind": "question" if question else "permission", "message": clean(asking["line"])[:MAX_TEXT], "at": asking["at"],
-                     "choices": [clean(c) for c in asking.get("choices") or []],
+                     "choices": [clean(c) for c in asking.get("choices") or []], "diff": edit_diff(asking.get("change")),
                      "ago": int(time.time() - asking["at"]), "ask": asking["id"],
                      "detail": history_text(asking["detail"], 6000)} if asking else None
         if not attention and not busy and transcript.done_at:
@@ -1405,7 +1409,7 @@ class Monitor:
         if not wanted:
             return None
         return {"kind": wanted["kind"], "message": wanted["message"], "at": wanted["at"], "ago": int(time.time() - wanted["at"]) if wanted["at"] else 0,
-                "detail": wanted.get("detail", "")}
+                "detail": wanted.get("detail", ""), "diff": wanted.get("diff")}
 
     def background_state(self, session, transcript):
         open_tasks = open_background_tasks()
@@ -3805,7 +3809,8 @@ def edit_diff(result, most=None):
     change = next(iter(files.values()))
     room, hunks = most or MAX_CHAT_DIFF_LINES, []
     for hunk in change["hunks"]:
-        lines = [history_text(line, 500) for line in hunk["lines"][:room]]
+        # Not history_text, which trims: an unchanged line starts with a space, and its indentation is the point.
+        lines = [HISTORY_CONTROL_CHARS.sub(" ", line)[:500] for line in hunk["lines"][:room]]
         if lines:
             hunks.append({"newStart": hunk["newStart"], "lines": lines})
         room -= len(lines)
@@ -4627,6 +4632,47 @@ COPILOT_DIFF_FILE = re.compile(r"^diff --git a/(.+?) b/(.+)$")
 COPILOT_DIFF_HUNK = re.compile(r"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@")
 
 
+PREVIEW_FILE_BYTES = 1024 * 1024
+
+
+def pending_edit_diff(tool, given):
+    """The lines a Claude file edit that hasn't happened yet would remove and add, or None."""
+    path = str(given.get("file_path") or "")
+    before = None
+    with contextlib.suppress(OSError, ValueError):
+        if os.path.isabs(path) and os.path.isfile(path) and os.path.getsize(path) <= PREVIEW_FILE_BYTES:
+            with open(path, "rb") as handle:
+                before = handle.read().decode("utf-8", "replace").replace("\r\n", "\n")
+    if tool == "Write":
+        after = str(given.get("content") or "")
+    else:
+        after = before
+        for edit in given.get("edits") or [given]:
+            old, new = str(edit.get("old_string") or ""), str(edit.get("new_string") or "")
+            if after is not None and old and old in after:
+                after = after.replace(old, new) if edit.get("replace_all") else after.replace(old, new, 1)
+            else:  # The file can't be matched, so just the two pieces are compared.
+                before = after = None
+                break
+        if after is None:
+            before, after = str(given.get("old_string") or ""), str(given.get("new_string") or "")
+    if len(after) > PREVIEW_FILE_BYTES:
+        return None
+    return edit_diff(bullpen_local.change_record(path or "file", before, after.replace("\r\n", "\n")))
+
+
+def with_edit_diff(attention, transcript):
+    """A Claude permission prompt for a file edit, with the lines it would change."""
+    if not attention or attention.get("kind") != "permission" or not transcript or not transcript.edits:
+        return attention
+    tool, given = list(transcript.edits.values())[-1]
+    name = os.path.basename(str(given.get("file_path") or ""))
+    if not name or name not in str(attention.get("message", "")):
+        return attention  # The prompt is for something else.
+    diff = pending_edit_diff(tool, given)
+    return {**attention, "diff": diff} if diff else attention
+
+
 def copilot_diff_results(diff):
     """note_file_change's input for each file in the git-style diff a finished edit reports (result.detailedContent)."""
     results, current, hunk = [], None, None
@@ -4730,6 +4776,7 @@ class CopilotTranscript:
         self.turn_open = False
         self.permissions = {}  # Permission request id -> what is being asked, until answered.
         self.permission_details = {}  # Permission request id -> the command or file it is about.
+        self.permission_diffs = {}  # Request id -> the lines a file edit would change.
         self.done_at = 0  # When it last gave its answer, until it's given something else to do.
         self.questions = {}  # ask_user tool call id -> the question, until answered.
         self.waiting_at = 0  # When the prompt now waiting was raised.
@@ -4767,6 +4814,7 @@ class CopilotTranscript:
         if self.permissions:
             request = list(self.permissions)[-1]
             return {"kind": "permission", "message": self.permissions[request], "detail": self.permission_details.get(request, ""),
+                    **({"diff": self.permission_diffs[request]} if self.permission_diffs.get(request) else {}),
                     "at": self.waiting_at}
         if self.questions:
             return {"kind": "question", "message": list(self.questions.values())[-1], "at": self.waiting_at}
@@ -4905,6 +4953,9 @@ class CopilotTranscript:
             self.permissions[data.get("requestId")] = clean(str(request.get("intention") or request.get("fullCommandText") or request.get("kind") or "Permission"))[:MAX_TEXT]
             detail = request.get("fullCommandText") or request.get("fileName") or request.get("path") or request.get("url") or ""
             self.permission_details[data.get("requestId")] = history_text(str(detail), 4000)
+            found = copilot_diff_results(request.get("diff")) if "diff --git" in str(request.get("diff") or "") else []
+            if found:
+                self.permission_diffs[data.get("requestId")] = edit_diff(found[0])
         elif kind == "permission.completed":
             self.permissions.pop(data.get("requestId"), None)
         elif kind == "session.usage_record":
@@ -10987,6 +11038,7 @@ button.deny{color:var(--bad)}
 .pimg button{position:absolute;top:-6px;right:-6px;width:22px;height:22px;padding:0;border-radius:50%;font-size:14px;line-height:1}
 #replyAttach,#replyCamera{flex:none;align-self:stretch;padding:0 10px}
 .qimgs{display:flex;flex-wrap:wrap;gap:4px;margin-top:4px}.qimgs img{width:36px;height:36px;object-fit:cover;border-radius:3px}
+div.askdetail.diff{flex:1 1 100%;max-height:40vh;overflow:auto;border:1px solid var(--line);border-radius:4px;font-family:ui-monospace,SFMono-Regular,Consolas,monospace}div.askdetail.diff div{white-space:pre-wrap}
 .askline{flex:1 1 100%;font-weight:700;overflow-wrap:anywhere}.askdetail{flex:1 1 100%;margin:0;max-height:30vh;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;font-size:12px;background:#14161f;border-radius:4px;padding:6px 8px}
 .filechip{font-size:11px;border:1px solid var(--line);border-radius:4px;padding:3px 6px;overflow-wrap:anywhere}
 .pimg.pfile{width:auto;max-width:180px;display:flex;align-items:center;padding-right:8px}.pfile .filechip{overflow:hidden;max-height:100%}
@@ -12369,7 +12421,8 @@ function localFoot(s){
   }
  }else if(asking){
   el('div','askline',$('keys'),asking.message+'?');
-  el('pre','askdetail',$('keys'),asking.detail);
+  if(asking.diff)diffLines(el('div','diff askdetail',$('keys')),asking.diff);
+  else el('pre','askdetail',$('keys'),asking.detail);
   keyButton('Allow','primary',{action:'allow',ask:asking.ask});
   keyButton('Deny','deny',{action:'deny',ask:asking.ask});
   const all=el('button','',$('keys'),'Allow all');all.type='button';
@@ -12435,12 +12488,13 @@ function updateFoot(s){
  syncDraft(s);
  $('replyNote').textContent=s.hosted?'':s.job?'Started outside this app. To reply, use Open in terminal.':s.inBackground?'This session is running in the background of another one in the same terminal. Switch to it there to reply.':s.provider==='copilot'?'A GitHub Copilot session started in its own terminal, so it is read-only here. Reply there, or use Move into app.':'Started in its own terminal. Reply there.';
  const want=!s.hosted?'':waiting&&options.length?'menu:'+a.at+':'+JSON.stringify(options):permission?'perm:'+a.at:waiting?'wait':s.status==='busy'?'busy':'';
- const shown=permission?want+'|'+a.at+'|'+(a.message||''):want;
+ const shown=permission?want+'|'+a.at+'|'+(a.message||'')+'|'+(a.diff?1:0):want;
  if(shown===keysFor)return;
  keysFor=shown;$('keys').replaceChildren();
  if(permission){
   el('div','askline',$('keys'),(s.hosted?'Asking permission: ':'Asking permission in its own terminal: ')+(a.message||''));
-  if(a.detail&&a.detail!==a.message)el('pre','askdetail',$('keys'),a.detail);
+  if(a.diff)diffLines(el('div','diff askdetail',$('keys')),a.diff);
+  else if(a.detail&&a.detail!==a.message)el('pre','askdetail',$('keys'),a.detail);
  }
  if(!s.hosted)return;  // Nothing typed here would reach it.
  // A button for each answer on the session's menu, for permissions and questions alike.

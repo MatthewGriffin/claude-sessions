@@ -6954,6 +6954,23 @@ class CloseWindowTests(unittest.TestCase):
         self.assertEqual(sorted(app.window_browsers("/p/claude-sessions-profile", proc)), [11, 14])
 
 
+class ApprovalDiffTests(unittest.TestCase):
+    def test_a_pending_edit_shows_what_it_would_remove_and_add(self):
+        path = os.path.join(tempfile.mkdtemp(dir=CONFIG), "a.cs")
+        with open(path, "w") as handle:
+            handle.write("one\n    two\nthree\n")
+        diff = app.pending_edit_diff("Edit", {"file_path": path, "old_string": "    two", "new_string": "    2\n    more"})
+        self.assertEqual((diff["added"], diff["removed"]), (2, 1))
+        self.assertIn("-    two", diff["hunks"][0]["lines"])
+        self.assertIn("+    more", diff["hunks"][0]["lines"])
+        indented = app.edit_diff({"filePath": path, "type": "update",
+                                  "structuredPatch": [{"oldStart": 1, "newStart": 1, "lines": ["     kept", "+x"]}]})
+        self.assertEqual(indented["hunks"][0]["lines"][0], "     kept")
+        edits = types.SimpleNamespace(edits={"1": ("Write", {"file_path": path, "content": "new\n"})})
+        self.assertIn("diff", app.with_edit_diff({"kind": "permission", "message": "Write a.cs"}, edits))
+        self.assertNotIn("diff", app.with_edit_diff({"kind": "permission", "message": "Bash: ls"}, edits))
+
+
 class LocalSkillTests(unittest.TestCase):
     def test_listed_briefly_and_read_when_asked_for(self):
         local = app.bullpen_local

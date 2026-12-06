@@ -3183,9 +3183,11 @@ class Agent:
             self.stop_turn.clear()
             self.set_state("idle")
 
-    def allowed(self, line, detail):
+    def allowed(self, line, detail, change=None):
         """Wait for the user to allow or refuse something. The model is given up meanwhile, for other sessions to use."""
-        self.asking = {"id": secrets.token_hex(8), "line": line[:300], "detail": detail[:6000], "at": time.time()}
+        self.asking = {"id": secrets.token_hex(8), "line": line[:300], "detail": detail[:6000], "at": time.time(),
+                       **({"change": {**change, "structuredPatch": [{**h, "lines": h["lines"][:300]}
+                                                                   for h in change["structuredPatch"][:20]]}} if change else {})}
         wanting, self.wanting_since = self.wanting_since, 0
         take_inbox(self.id, only=("allow", "deny", "allow-all"))  # Left from an earlier question.
         self.state = "waiting"
@@ -3271,7 +3273,7 @@ class Agent:
                 if len(shown) > 5500:
                     shown = shown[:5500] + f"\n\u2026 cut short here: the file would be {len(after)} characters."
                 what = ("Create " if before is None else "Change ") + files.shown(full)
-                if not self.allowed(what, shown):
+                if not self.allowed(what, shown, change):
                     return refused
                 if plan(**arguments)[1] != before:
                     return {"result": "The file changed while waiting, so nothing was written. Read it again.", "failed": True}
