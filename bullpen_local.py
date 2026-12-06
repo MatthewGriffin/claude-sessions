@@ -57,6 +57,12 @@ SESSION_ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 CONTEXT_TOKENS = 16384  # What a model is loaded with, unless the settings say otherwise.
 REPLY_TOKENS = 2048  # The most one reply can be.
+SAME_ERROR_NOTE = 3  # Times one error comes back, from whatever was tried, before the model is told it is going round.
+SAME_ERROR_STOP = 5  # And before its tools are taken away.
+ERROR_LINE = re.compile(r"(?i)\b(?:errors?|failed|failure|fatal|exception|not found|must be installed|cannot|can't|could not|"
+                        r"denied|no such|unable to|not recognized)\b")
+NO_ERROR = re.compile(r"(?i)\b0\s+(?:errors?|failed|failures?|warnings?)\b|\b(?:errors?|failed|failures?):\s*0\b|\bno errors?\b|"
+                      r"\b0 Error\(s\)")
 MAX_COMPACTIONS = 6  # For one message. Each forgets what was asked for twice, so they need a limit of their own.
 MAX_REPEATS = 3  # Refused repeats after which a model loses its tools, as one that ignores the refusal goes on asking.
 MAX_ROUNDS = 100  # Replies that can use tools in answer to one message, unless /rounds says otherwise.
@@ -1988,10 +1994,11 @@ def change_record(full, before, after):
     return {"filePath": full, "type": "create" if before is None else "update", "structuredPatch": hunks}
 
 
-def run_command(command, folder, check_stop):
+def run_command(command, folder, check_stop, left=None):
     """Run a command in the project folder. Returns (what to tell the model, failed).
 
-    Output goes to a file, not a pipe, so something left running in the background can't hold this up."""
+    Output goes to a file, not a pipe, so something left running in the background can't hold this up.
+    left: called with the process group's id when the command has finished but something it started is still running."""
     options = {"cwd": folder, "shell": True, "stdin": subprocess.DEVNULL, "stderr": subprocess.STDOUT}
     if WINDOWS:
         options["creationflags"] = 0x08000000 | 0x00000200  # CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
@@ -2023,6 +2030,13 @@ def run_command(command, folder, check_stop):
         size = output.seek(0, os.SEEK_END)
         output.seek(max(0, size - MAX_RESULT * 2))
         text = output.read().decode("utf-8", "replace").replace("\r\n", "\n").strip()
+    if left and not late and not WINDOWS:
+        try:
+            os.killpg(process.pid, 0)
+        except OSError:
+            pass
+        else:
+            left(process.pid)
     room = MAX_RESULT - 200
     if len(text) > room:
         text = "(earlier output not shown)\n" + text[-room:]
@@ -2769,6 +2783,17 @@ def done_so_far(events):
             "complete and consistent before saying you're finished):\n" + "\n".join(lines))
 
 
+def error_signatures(result):
+    """The error lines of a command's output, with what varies from try to try taken out, whatever its exit code said:
+    a pipe makes a failed command report success."""
+    found = set()
+    for line in str(result).split("\n"):
+        if not line.startswith("Exit code") and ERROR_LINE.search(line) and not NO_ERROR.search(line):
+            plain = re.sub(r"(?:[A-Za-z]:)?[\\/][^\s:'\"]*", "<path>", line.lower())
+            found.add(" ".join(re.sub(r"0x[0-9a-f]+|\d+", "#", plain).split())[:200])
+    return found
+
+
 def pictures_seen(events):
     """Whether the conversation holds pictures the model has already replied about."""
     messages = conversation(events)
@@ -3254,7 +3279,8 @@ class Agent:
                         note = asked_for
                     elif not self.allowed("Run a command", command):
                         return refused
-                result, failed = run_command(command, files.root, self.check_stop)
+                result, failed = run_command(command, files.root, self.check_stop, lambda group: append_event(
+                    self.id, "background", group=group, command=command[:300]))
                 return {"result": result + note, "failed": failed, "ran": True}
             plan = files.plan_write if name == "write_file" else files.plan_edit
             full, before, after = plan(**arguments)
@@ -3380,6 +3406,7 @@ class Agent:
                   + project_instructions(files.root) + memory_notes(files.root) + skill_list() + named_paths(message)}
         base_system = system["content"]
         asked = {}
+        failures = {}  # Error line -> how many results have had it since a file last changed.
         repeats = 0
         untested, changed_tests, test_runs = False, set(), 0
         most = rounds = tool_rounds()
@@ -3417,7 +3444,7 @@ class Agent:
                     messages = [system, *conversation(read_events(events_path(self.id)))]
                     if repeats >= MAX_REPEATS:
                         messages.append({"role": "user", "content": "(Note from Bullpen: you kept repeating a request that had been "
-                                         "refused, so your tools are off for this reply. Say what you found, what didn't work, and "
+                                         "refused, or kept meeting the same error, so your tools are off for this reply. Say what you found, what didn't work, and "
                                          "what the user could do.)"})
                         text, _, usage = self.ask(messages, tools=False)
                         calls = []
@@ -3480,6 +3507,19 @@ class Agent:
                     else:
                         result, failed = run_tool(files, call["name"], call["arguments"])
                         done = {"result": result, "failed": failed}
+                    if "change" in done:
+                        failures.clear()  # Something is different now, so the same error again is worth seeing.
+                    elif call["name"] in ("run_command", "fetch_url"):
+                        for signature in error_signatures(done.get("result", "")):
+                            failures[signature] = failures.get(signature, 0) + 1
+                        most_seen = max((failures[s] for s in error_signatures(done.get("result", ""))), default=0)
+                        if most_seen >= SAME_ERROR_STOP:
+                            repeats = max(repeats, MAX_REPEATS)
+                        if most_seen >= SAME_ERROR_NOTE:
+                            done["result"] = (f"{done.get('result', '')}\n\n(Note from Bullpen: this same error has now come back "
+                                              f"{most_seen} times from different tries. Stop varying the command. Run it once without "
+                                              "| sed, | head or | tail, which hide lines and the real exit code, and read all of the "
+                                              "error. Then change your approach, or tell the user what is wrong.)")
                     append_event(self.id, "tool", id=call["id"], name=call["name"], **done)
                 if self.steer():
                     asked.clear()

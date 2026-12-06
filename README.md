@@ -245,6 +245,8 @@ the model, `/compact` and `/clear` wait until it's idle.
   were). Model folders, web, search and sharing settings are left as they are.
 - **Tool limit:** a message can use tools up to 100 times, then it stops; send "continue" to carry on. `/rounds 200`
   changes it (10 to 1000, or `auto`).
+- **Same error, different tries:** if commands that differ keep giving the same error (even with a pipe making them
+  report success), the model is told after 3, and loses its tools after 5. Changing a file starts the count again.
 - **Loops:** a model that goes on repeating a request after being refused three times loses its tools for that reply,
   and has to answer with what it has.
 - **Questions:** when what you want is unclear, it can stop and ask, with likely answers as buttons. Type your own in

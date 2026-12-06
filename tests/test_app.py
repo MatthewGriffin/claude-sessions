@@ -6221,6 +6221,34 @@ class LocalTestRunTests(unittest.TestCase):
                 self.assertEqual(local.llama_values()["threads"] is None, reset, code)
                 self.assertEqual("reset to their defaults" in manager.errors["m"][1], reset)
 
+    def test_the_same_error_from_different_commands_ends_the_trying(self):
+        local = app.bullpen_local
+        agent = local.Agent.__new__(local.Agent)
+        agent.__dict__.update(id="e", folder=tempfile.mkdtemp(dir=CONFIG), mode="all", context=0, context_limit=32000,
+                              thought=[], partial=[], about={"cwd": CONFIG, "model": "m.gguf"})
+        events, asked = [], []
+
+        def ask(messages, tools=True):
+            asked.append(tools)
+            if not tools:
+                return "It needs DOTNET_ROOT.", [], {}
+            command = json.dumps({"command": f"X={len(asked)} coverlet a | sed -n 1,{len(asked)}p"})
+            return "", [{"id": str(len(asked)), "name": "run_command", "arguments": command}], {}
+
+        agent.ask, agent.set_state, agent.beat, agent.check_stop = ask, lambda state: None, lambda: None, lambda: None
+        outputs = [f"Exit code 0.\nYou must install .NET, host {n}: /opt/a{n}" if n % 2 else "Exit code 0.\n.NET location: Not found"
+                   for n in range(30)]
+        with mock.patch.object(local, "append_event", lambda i, kind, **f: events.append({"type": kind, **f})), \
+                mock.patch.object(local, "read_events", lambda path: events), \
+                mock.patch.object(local, "run_command", lambda *a: (outputs.pop(0), False)):
+            agent.answer("cover the code")
+        results = [e["result"] for e in events if e["type"] == "tool"]
+        self.assertEqual(asked[-1], False)
+        self.assertLessEqual(len(results), 10)
+        self.assertIn("same error", results[-1])
+        self.assertNotIn("same error", results[0])
+        self.assertEqual(local.error_signatures("Exit code 0.\n    0 Error(s)\nPassed: 18, Failed: 0"), set())
+
     def test_the_tool_limit_can_be_changed(self):
         local = app.bullpen_local
         folder = tempfile.mkdtemp(dir=CONFIG)

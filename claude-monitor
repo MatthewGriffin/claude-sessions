@@ -613,12 +613,14 @@ class Transcript:
                         call = self.pending.pop(block.get("tool_use_id"), None)
                         self.edits.pop(block.get("tool_use_id"), None)
                         task = result.get("backgroundTaskId")
+                        if not task and str(call).startswith("Monitor") and isinstance(result.get("taskId"), str):
+                            task = result["taskId"]  # The Monitor tool names its task taskId; other tools' taskId isn't a running process.
                         if task and isinstance(task, str):
                             self._note_task_folder(block.get("content"))
                         if task and isinstance(task, str) and task not in self.background_ended:
                             self.background[task] = {
                                 "id": task,
-                                "description": (call or "Background command").removeprefix("Bash: ")[:MAX_TEXT],
+                                "description": (call or "Background command").removeprefix("Bash: ").removeprefix("Monitor: ")[:MAX_TEXT],
                                 "started": entry_time(entry),
                             }
                     elif isinstance(block, dict) and block.get("type") == "text":
@@ -677,7 +679,8 @@ class Transcript:
         for note in TASK_NOTIFICATION.findall(text):
             task = TASK_ID.search(note)
             status = TASK_STATUS.search(note)
-            if task and not (status and status.group(1) == "running"):
+            # A Monitor's "Monitor event" notices are lines it printed, not its end.
+            if task and not (status and status.group(1) == "running") and "<summary>Monitor event" not in note:
                 self._end_task(task.group(1))
 
     def _end_task(self, task):
@@ -740,17 +743,32 @@ class Transcript:
         try:
             with open(self.path, "rb") as handle:
                 for line in handle:
+                    monitor = False
                     if marker not in line and marker_compact not in line:
-                        continue
+                        if f'"taskId": "{task}"'.encode() not in line and f'"taskId":"{task}"'.encode() not in line:
+                            continue
+                        monitor = True  # The Monitor tool's task. Other tools' taskId isn't a process, so that's checked below.
                     entry = json.loads(line)
                     found = {"id": task, "description": "Background command", "started": entry_time(entry)}
                     blocks = (entry.get("message") or {}).get("content")
                     use_id = next((b.get("tool_use_id") for b in blocks if isinstance(b, dict) and b.get("tool_use_id")), None) if isinstance(blocks, list) else None
                     if use_id:
                         found["description"] = self._find_tool_description(use_id) or found["description"]
+                    if monitor and not (use_id and self._find_tool_name(use_id) == "Monitor"):
+                        continue
                     return found
         except (OSError, ValueError, TypeError, AttributeError):
             pass
+        return None
+
+    def _find_tool_name(self, use_id):
+        marker = use_id.encode()
+        with open(self.path, "rb") as handle:
+            for line in handle:
+                if marker in line and b'"tool_use"' in line:
+                    for block in (json.loads(line).get("message") or {}).get("content") or []:
+                        if isinstance(block, dict) and block.get("id") == use_id:
+                            return block.get("name")
         return None
 
     def _find_tool_description(self, use_id):
@@ -761,7 +779,7 @@ class Transcript:
                     entry = json.loads(line)
                     for block in (entry.get("message") or {}).get("content") or []:
                         if isinstance(block, dict) and block.get("id") == use_id:
-                            return describe_tool(block.get("name", "?"), block.get("input")).removeprefix("Bash: ")[:MAX_TEXT]
+                            return describe_tool(block.get("name", "?"), block.get("input")).removeprefix("Bash: ").removeprefix("Monitor: ")[:MAX_TEXT]
         return None
 
     def _note_device_uses(self, block, timestamp):
@@ -1380,7 +1398,9 @@ class Monitor:
             "up": format_age(time.time() - started / 1000) if started else "-", "quiet": int(quiet) if quiet is not None else None,
             "title": transcript.title[:MAX_TEXT], "prompt": transcript.prompt[:MAX_TEXT], "said": transcript.text[:MAX_TEXT],
             "now": now[:MAX_TEXT], "actions": [a[:MAX_TEXT] for a in reversed(transcript.actions)], "subagents": [],
-            "background": [], "job": "", "hosted": False, "tmux": None, "attention": attention, "heldBusy": False, "panel": False,
+            "background": [{"id": t["id"], "description": t["description"], "running": int(time.time() - t["started"]) if t["started"] else None}
+                           for t in transcript.background_tasks(None, None)],
+            "job": "", "hosted": False, "tmux": None, "attention": attention, "heldBusy": False, "panel": False,
             "waitingFor": "", "draft": "", "mode": bullpen_local.MODES.get(state.get("mode"), "Auto"),
             "canUndo": bool(bullpen_local.checkpoints(bullpen_local.session_dir(session["sessionId"]))),
         }
@@ -3667,6 +3687,31 @@ def history_text(value, limit):
     return text
 
 
+def copilot_result_text(data):
+    """What a Copilot tool call returned: its output, or failing that the detail it gave, or why it failed."""
+    result = data.get("result") if isinstance(data.get("result"), dict) else {}
+    error = data.get("error") if isinstance(data.get("error"), dict) else {}
+    return str(result.get("content") or result.get("detailedContent") or error.get("message") or "")
+
+
+def readable_input(value):
+    """A tool call's arguments as plain text: a name and its value on each line, with text as it is written, not as JSON escapes it."""
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except ValueError:
+            return value
+    if not isinstance(value, dict):
+        return json.dumps(value, indent=1, ensure_ascii=False)
+    parts = []
+    for key, item in value.items():
+        if isinstance(item, str):
+            parts.append(f"{key}:\n{item}" if "\n" in item or len(item) > 80 else f"{key}: {item}")
+        else:
+            parts.append(f"{key}: {json.dumps(item, indent=1, ensure_ascii=False)}")
+    return "\n\n".join(parts)
+
+
 def tool_result_parts(content):
     """A tool result's (text, images), where each image is a transcript image block."""
     if not isinstance(content, list):
@@ -4173,7 +4218,7 @@ class HistoryReader:
         starts_agent = name in AGENT_TOOLS
         if starts_agent:
             self.spawns[block.get("id")] = self._stated_reason()
-        tool_input = json.dumps(block.get("input"), indent=1)
+        tool_input = readable_input(block.get("input"))
         message = self.add({
             "role": "tool",
             "id": block.get("id"),
@@ -4251,7 +4296,7 @@ class HistoryReader:
         details = {"input": "", "result": "", "images": []}
         for block in (self._read_entry(tool["use_at"]).get("message") or {}).get("content") or []:
             if isinstance(block, dict) and block.get("id") == tool_id:
-                details["input"] = history_text(json.dumps(block.get("input"), indent=1), FULL_TOOL_TEXT)
+                details["input"] = history_text(readable_input(block.get("input")), FULL_TOOL_TEXT)
         if tool["result_at"] is None:
             return details
         diff = edit_diff(self._read_entry(tool["result_at"]).get("toolUseResult"), MAX_DIFF_LINES_PER_FILE)
@@ -5133,7 +5178,7 @@ class CopilotHistoryReader(HistoryReader):
         starts_agent = name in COPILOT_AGENT_TOOLS
         if starts_agent:
             self.spawns[call_id] = self._stated_reason()
-        text = json.dumps(arguments, indent=1)
+        text = readable_input(arguments)
         message = {
             "role": "tool", "id": call_id, "text": copilot_describe_tool(name, arguments)[:300], "input": preview(text),
             "result": "", "error": False, "images": 0, "more": len(text) > HISTORY_TOOL_TEXT, "pending": True, "starts_agent": starts_agent,
@@ -5161,9 +5206,8 @@ class CopilotHistoryReader(HistoryReader):
         tool = self.tools.get(data.get("toolCallId"))
         if not tool:
             return
+        text = copilot_result_text(data)
         result = data.get("result") if isinstance(data.get("result"), dict) else {}
-        error = data.get("error") if isinstance(data.get("error"), dict) else {}
-        text = str(result.get("content") or error.get("message") or "")
         message = tool["message"]
         tool["result_at"] = position
         message["pending"] = False
@@ -5243,10 +5287,9 @@ class CopilotHistoryReader(HistoryReader):
         if not tool:
             return None
         arguments = (self._read_entry(tool["use_at"]).get("data") or {}).get("arguments")
-        details = {"input": history_text(json.dumps(arguments, indent=1), FULL_TOOL_TEXT), "result": "", "images": []}
+        details = {"input": history_text(readable_input(arguments), FULL_TOOL_TEXT), "result": "", "images": []}
         if tool["result_at"] is not None:
-            result = (self._read_entry(tool["result_at"]).get("data") or {}).get("result")
-            details["result"] = history_text(result.get("content", "") if isinstance(result, dict) else "", FULL_TOOL_TEXT)
+            details["result"] = history_text(copilot_result_text(self._read_entry(tool["result_at"]).get("data") or {}), FULL_TOOL_TEXT)
         return details
 
     def tool_image(self, tool_id, number):
@@ -5288,6 +5331,7 @@ class LocalTranscript:
         self.context = self.context_limit = 0
         self.actions = collections.deque(maxlen=8)
         self.pending = {}  # Tool call id -> what it is, until it finishes.
+        self.shells = {}  # Process group -> {id, description, started}: what its commands left running.
         self.failure = None
         self.human_messages = 0
         self.device_uses = {}
@@ -5305,7 +5349,15 @@ class LocalTranscript:
         return []
 
     def background_tasks(self, live, started):
-        return []
+        """What its commands started and left running: the group is still there, as {id, description, started}."""
+        for group in list(self.shells):
+            try:
+                os.killpg(group, 0)
+            except PermissionError:
+                pass
+            except (OSError, AttributeError):
+                del self.shells[group]
+        return sorted(self.shells.values(), key=lambda t: t["started"])
 
     def poll(self):
         try:
@@ -5349,6 +5401,9 @@ class LocalTranscript:
             self.context_limit = event.get("contextLimit") or self.context_limit
         elif kind == "tool":
             self.pending.pop(event["id"], None)
+        elif kind == "background":
+            group = int(event["group"])
+            self.shells[group] = {"id": str(group), "description": clean(str(event.get("command", "")))[:200], "started": event.get("at") or 0}
         elif kind == "clear":
             self.done_at = 0
             self.context = 0  # Nothing of the old conversation is in it, until the next reply says what is.
@@ -5382,8 +5437,8 @@ class LocalHistoryReader(HistoryReader):
                 text = str(call.get("arguments", ""))
                 message = self.add({
                     "role": "tool", "id": call.get("id"), "text": bullpen_local.describe_call(call.get("name"), text)[:300],
-                    "input": preview(text), "result": "", "error": False, "images": 0, "more": len(text) > HISTORY_TOOL_TEXT,
-                    "pending": True, "starts_agent": False,
+                    "input": preview(readable_input(text)), "result": "", "error": False, "images": 0,
+                    "more": len(readable_input(text)) > HISTORY_TOOL_TEXT, "pending": True, "starts_agent": False,
                 })
                 self.tools[call.get("id")] = {"message": message, "use_at": position, "result_at": None}
         elif kind == "tool" and event.get("id") in self.tools:
@@ -5445,7 +5500,7 @@ class LocalHistoryReader(HistoryReader):
         result = self._read_entry(tool["result_at"]).get("result", "") if tool["result_at"] is not None else ""
         change = self._read_entry(tool["result_at"]).get("change") if tool["result_at"] is not None else None
         diff = edit_diff(change, MAX_DIFF_LINES_PER_FILE)
-        return {"input": history_text(call.get("arguments", ""), FULL_TOOL_TEXT), "result": history_text(result, FULL_TOOL_TEXT), "images": [],
+        return {"input": history_text(readable_input(call.get("arguments", "")), FULL_TOOL_TEXT), "result": history_text(result, FULL_TOOL_TEXT), "images": [],
                 **({"diff": diff} if diff else {})}
 
     def tool_image(self, tool_id, number):
@@ -10870,6 +10925,8 @@ dialog::backdrop{background:#0009}
 #histSide #histDevices{flex:1;width:100%}
 #reqBox{flex:1 1 0;min-height:0;overflow:auto;padding:12px 16px;display:grid;grid-template-columns:minmax(0,1fr);grid-auto-rows:max-content;gap:6px;font-size:12px;align-content:start}
 #reqBox[hidden]{display:none}
+#toolsBox{flex:1 1 0;min-height:0;overflow:auto;padding:12px 16px;display:grid;grid-template-columns:minmax(0,1fr);grid-auto-rows:max-content;gap:6px;font-size:12px;align-content:start}
+#toolsBox[hidden]{display:none}#toolsBox h3{margin:0;font-size:13px}#toolsBox .reqnote{color:var(--dim)}
 #btwBox{flex:1 1 0;min-height:0;overflow:auto;padding:12px 16px;display:grid;grid-template-columns:minmax(0,1fr);grid-auto-rows:max-content;gap:10px;font-size:13px;align-content:start}
 #btwBox[hidden]{display:none}
 #startedBox{padding:12px 16px 0;display:grid;gap:8px;font-size:13px}#startedBox[hidden]{display:none}#startedBox h3{margin:0;font-size:13px}
@@ -10969,6 +11026,9 @@ html:has(#hist[open]){overflow:hidden}
 .diff .l-add{background:#1d3129;color:#a8e6c4}.diff .l-del{background:#3d2022;color:#f5b5b3}.diff .l-hunk{color:#7f93c9;background:#1c2233}
 .tool.failed summary{color:var(--bad)}
 .tool .showall{margin:4px 0}
+.tool .tlabel{margin:8px 0 0;font-size:11px;font-weight:700;letter-spacing:.04em;text-transform:uppercase;color:var(--dim)}
+.tool .tlabel.in::before{content:"\2192  "}.tool .tlabel.out::before{content:"\2190  "}.tool .tlabel.bad{color:var(--bad)}
+.tool pre.tinput{border-left:3px solid var(--line)}.tool pre.tresult{border-left:3px solid #4a8f6a}.tool.failed pre.tresult{border-left-color:var(--bad)}
 .tool img{display:block;max-width:min(100%,480px);margin:6px 0;border:1px solid var(--line)}
 .toolwrap{display:grid;gap:6px;min-width:0}
 .tpics{display:flex;flex-wrap:wrap;gap:8px}.tpics:empty{display:none}
@@ -11122,7 +11182,7 @@ textarea{min-height:110px;resize:vertical}
 <section id="previous" aria-labelledby="prevTitle"><div id="prevHead"><h2 id="prevTitle">Previous sessions</h2><button id="prevAll" type="button" hidden>Resume all</button><select id="prevClear" aria-label="Clear old previous sessions" title="Removes older sessions from this list. Their conversations are not deleted." hidden></select><form id="pastForm" role="search"><input id="pastText" type="search" minlength="3" maxlength="200" aria-label="Search past conversations" placeholder="Search past conversations"></form><label title="Keeps a list of sessions that have ended, for example after a restart, so you can bring them back. Turning this off clears the list."><input id="prevRemember" type="checkbox">Remember sessions</label></div><div id="prevErr" role="alert"></div><div id="pastResults"></div><div id="prevList"></div><div id="prevPager" hidden></div></section>
 <dialog id="reviewDlg" aria-labelledby="reviewTitle"><div class="reviewform"><h2 id="reviewTitle">Second opinion</h2><div class="reviewpicks"><label>Reviewer<select id="reviewBy"><option value="claude">Claude</option><option value="copilot">GitHub Copilot</option><option value="local">Local model</option></select></label><label>Model<select id="reviewModel"></select></label><label id="reviewEffortRow">Effort<select id="reviewEffort"><option value="">Default</option><option value="low">Low</option><option value="medium">Medium</option><option value="high">High</option><option value="xhigh">Extra high</option><option value="max">Max</option></select></label></div><p id="reviewAbout"></p><div id="reviewChecks"><p class="note">The reviewer reads a copy of your project to check the work.</p><label>Commands it may run, one a line (empty for none)<textarea id="reviewCommands" rows="3" spellcheck="false"></textarea></label><p class="note">These run the code being reviewed, which an AI wrote, as you: it could read your files or use the network. The copy only protects the project's own files. Allow commands only for code you'd run yourself.</p></div><p id="reviewLeft" class="note" hidden></p><div id="reviewFilesBox" hidden><b id="reviewCount"></b><ul id="reviewFiles"></ul></div><p id="reviewText" role="alert"></p><div class="askbtns"><button type="button" id="reviewClose">Close</button><button type="button" id="reviewGo" class="primary">Review</button></div></div></dialog><dialog id="askDlg" aria-labelledby="askText"><form method="dialog" id="askForm"><p id="askText"></p><div class="askbtns"><button value="no" id="askNo">Cancel</button><button value="yes" id="askYes" class="primary">OK</button></div></form></dialog><dialog id="hist" aria-labelledby="histName"><div class="dhead"><button id="histClose" aria-label="Back to sessions">←<span class="wide"> Sessions</span></button><span id="histProv" class="prov"></span><h2 id="histName"></h2><span id="histModel" title="The model this session is using"></span><span id="histCtx"></span><button id="histMore" type="button" aria-expanded="false" aria-label="More actions" title="More actions">⋯</button><button id="histUpdateApp" class="primary update" hidden><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M8 1.5v8.5M4.5 6.5 8 10l3.5-3.5M2.5 12.5v2h11v-2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg><span></span></button><button id="histRestartApp" class="primary" title="Loads the new version of this app. Your sessions keep running." hidden>Restart to update</button><form id="renameForm" hidden><input id="renameText" aria-label="Session name" maxlength="80" autocomplete="off" placeholder="Leave empty for its original name"><button type="submit" class="primary">Save</button><button type="button" id="renameCancel">Cancel</button></form><button id="histRename">Rename</button><span id="histUsage" class="usage"></span><button id="histRefresh" title="Save progress to the project's notes, clear the chat, then read the notes and carry on">Fresh start</button><button id="histReview" title="Have another model review this branch's changes, as a pull request would show them">Review</button><button id="histFiles" aria-expanded="false">Files changed</button><button id="histTerm">Open in terminal</button><button id="histAdopt" hidden title="Ends the copy in its own terminal and carries on with the same session here">Move into app</button><button id="histEnd">End session</button><button id="histAllow" hidden title="Same as typing /allow-all: stop asking for permission in this session">Allow all</button><button id="histAuto" hidden title="Same as typing /autopilot: let it keep going without you">Autopilot</button></div><div id="previewHandle" class="resizer" role="separator" aria-orientation="vertical" aria-label="Resize the preview. Double-click to reset." tabindex="0" title="Drag to resize. Double-click to reset." hidden></div><div id="histPage"><div id="histDevices" aria-label="Live preview" hidden><section id="printCtl" aria-label="Printer controls" hidden></section></div><div id="histChat"><div id="histHint"></div><div id="movedBox" role="status" hidden><span id="movedText"></span><button id="movedGo" type="button" class="primary" hidden>Start a session there\u2026</button></div><div id="histBody"></div>
 <div id="histFoot"><div id="failBox" role="alert" hidden><span id="failText"></span><button id="failNow" type="button">Retry now</button><button id="failReset" type="button" class="primary"></button><button id="failCancel" type="button">Cancel retry</button><button id="failDismiss" type="button">Dismiss</button></div><pre id="screen" hidden></pre><div id="explainBox" hidden><div id="explainHead"><b>What it would do</b><select id="explainBy" aria-label="Who explains permission prompts"><option value="same">Same provider, cheapest</option><option value="auto">Any available</option><option value="claude">Claude Haiku</option><option value="copilot">GitHub Copilot</option><option value="local">Local model only</option><option value="off">Off</option></select></div><div id="explainText" role="status"></div></div><div id="keys"></div><div id="replyErr" role="alert"></div><div id="replySlow" role="status"></div><div id="replyNote"></div><div id="replyDraft" hidden><span id="replyDraftText"></span> <button id="replyDraftClear" type="button">Empty its input box</button></div><div id="queue" hidden></div>
-<div id="replyImages" aria-label="Files to send" hidden></div><form id="replyForm"><div id="cmdList" role="listbox" aria-label="Commands" hidden></div><button id="replyCamera" type="button" title="Take a photo" aria-label="Take a photo" hidden><svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="M2 4.5h3l1.2-2h3.6l1.2 2h3v9H2z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><circle cx="8" cy="8.7" r="2.5" fill="none" stroke="currentColor" stroke-width="1.5"/></svg></button><input id="replyCameraFile" type="file" accept="image/jpeg" capture="environment" hidden><button id="replyAttach" type="button" title="Add pictures or documents. You can also drop them onto the session, or paste pictures into the reply box." aria-label="Add files"><svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><rect x="2" y="3" width="12" height="10" rx="1" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M3 12l3.5-4 2.5 3 1.5-1.5L13 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><circle cx="10.5" cy="6" r="1" fill="currentColor"/></svg></button><input id="replyFile" type="file" multiple hidden><textarea id="replyText" aria-label="Reply" aria-controls="cmdList" aria-autocomplete="list" placeholder="Reply…"></textarea><button id="replySend" type="submit" class="primary">Send</button></form></div></div><div id="sideHandle" class="resizer" role="separator" aria-orientation="vertical" aria-label="Resize the side panel. Double-click to reset." tabindex="0" title="Drag to resize. Double-click to reset." hidden></div><aside id="histSide" hidden><div id="sideTabs" role="tablist" aria-label="What to show" hidden><button id="tabChat" type="button" role="tab" hidden>Chat</button><button id="tabPreview" type="button" role="tab">Preview</button><button id="tabRequests" type="button" role="tab" hidden>Requests</button><button id="tabBtw" type="button" role="tab" title="Slash commands: what they showed, side questions (/btw), and any panel open now" hidden>Commands</button><button id="tabFiles" type="button" role="tab">Files changed</button><button id="tabContext" type="button" role="tab" title="What fills this session's context window">Context</button><button id="tabReviews" type="button" role="tab" hidden>Reviews</button><button id="tabAgents" type="button" role="tab" hidden>Subagents</button></div><div id="histChanges" aria-label="Files changed"></div><div id="reqBox" aria-label="Requests" hidden></div><div id="reviewsBox" hidden></div><div id="btwBox" aria-label="Commands" hidden><section id="panelLive" aria-label="Panel open on its screen" hidden><h3 id="panelTitle"></h3><div class="reqnote">A command has this panel open on the session’s screen. Use the buttons as you would the keys. Messages wait in the queue until it closes.</div><pre id="panelText"></pre><div id="panelOpts" class="panelbtns"></div><div id="panelKeys" class="panelbtns"></div><form id="panelType"><input id="panelTypeText" aria-label="Type into the panel" placeholder="Type into it, such as to search or filter" maxlength="200" autocomplete="off"><button type="submit">Type</button></form><div id="panelErr" class="err"></div></section><div id="cmdHist"></div></div><div id="ctxBox" aria-label="Context" hidden></div><div id="startedBox" aria-label="Sessions it started" hidden></div><div id="agentList" aria-label="Subagents" hidden></div></aside></div></dialog>
+<div id="replyImages" aria-label="Files to send" hidden></div><form id="replyForm"><div id="cmdList" role="listbox" aria-label="Commands" hidden></div><button id="replyCamera" type="button" title="Take a photo" aria-label="Take a photo" hidden><svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="M2 4.5h3l1.2-2h3.6l1.2 2h3v9H2z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><circle cx="8" cy="8.7" r="2.5" fill="none" stroke="currentColor" stroke-width="1.5"/></svg></button><input id="replyCameraFile" type="file" accept="image/jpeg" capture="environment" hidden><button id="replyAttach" type="button" title="Add pictures or documents. You can also drop them onto the session, or paste pictures into the reply box." aria-label="Add files"><svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><rect x="2" y="3" width="12" height="10" rx="1" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M3 12l3.5-4 2.5 3 1.5-1.5L13 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><circle cx="10.5" cy="6" r="1" fill="currentColor"/></svg></button><input id="replyFile" type="file" multiple hidden><textarea id="replyText" aria-label="Reply" aria-controls="cmdList" aria-autocomplete="list" placeholder="Reply…"></textarea><button id="replySend" type="submit" class="primary">Send</button></form></div></div><div id="sideHandle" class="resizer" role="separator" aria-orientation="vertical" aria-label="Resize the side panel. Double-click to reset." tabindex="0" title="Drag to resize. Double-click to reset." hidden></div><aside id="histSide" hidden><div id="sideTabs" role="tablist" aria-label="What to show" hidden><button id="tabChat" type="button" role="tab" hidden>Chat</button><button id="tabPreview" type="button" role="tab">Preview</button><button id="tabTools" type="button" role="tab" title="Every tool call so far, with what it returned" hidden>Tool calls</button><button id="tabRequests" type="button" role="tab" hidden>Requests</button><button id="tabBtw" type="button" role="tab" title="Slash commands: what they showed, side questions (/btw), and any panel open now" hidden>Commands</button><button id="tabFiles" type="button" role="tab">Files changed</button><button id="tabContext" type="button" role="tab" title="What fills this session's context window">Context</button><button id="tabReviews" type="button" role="tab" hidden>Reviews</button><button id="tabAgents" type="button" role="tab" hidden>Subagents</button></div><div id="histChanges" aria-label="Files changed"></div><div id="toolsBox" aria-label="Tool calls" hidden></div><div id="reqBox" aria-label="Requests" hidden></div><div id="reviewsBox" hidden></div><div id="btwBox" aria-label="Commands" hidden><section id="panelLive" aria-label="Panel open on its screen" hidden><h3 id="panelTitle"></h3><div class="reqnote">A command has this panel open on the session’s screen. Use the buttons as you would the keys. Messages wait in the queue until it closes.</div><pre id="panelText"></pre><div id="panelOpts" class="panelbtns"></div><div id="panelKeys" class="panelbtns"></div><form id="panelType"><input id="panelTypeText" aria-label="Type into the panel" placeholder="Type into it, such as to search or filter" maxlength="200" autocomplete="off"><button type="submit">Type</button></form><div id="panelErr" class="err"></div></section><div id="cmdHist"></div></div><div id="ctxBox" aria-label="Context" hidden></div><div id="startedBox" aria-label="Sessions it started" hidden></div><div id="agentList" aria-label="Subagents" hidden></div></aside></div></dialog>
 <dialog id="devDlg" aria-labelledby="devTitle"><div class="dhead"><h2 id="devTitle">Devices</h2><button id="devClose" style="margin-left:auto">Close</button></div><div id="devEmpty">No emulators or devices found. Emulators appear here once they start, and -no-window keeps them from opening their own window.</div><div id="devGrid"></div>
 <section id="printerBox" aria-labelledby="printerTitle"><h3 id="printerTitle">3D printer cameras</h3><p class="note">For Anycubic printers with LAN mode turned on. A printer's camera shows beside sessions doing 3D printing work, and is only on while you're watching it.</p>
 <ul id="printerList"></ul><form id="printerForm"><input id="printerHost" aria-label="Printer IP address" placeholder="Printer IP address, such as 192.168.0.50" inputmode="decimal" autocomplete="off"><button type="submit">Add printer</button><button type="button" id="printerFind">Find on my network</button></form><div id="printerFound"></div><p id="printerErr" role="alert"></p>
@@ -11479,7 +11539,7 @@ async function showExplanation(s,again){
   const m=d.message;
   $('explainBy').value=m.choice;
   explainDone=m.state!=='running';
-  formatted($('explainText'),m.state==='running'?'Explaining\u2026':m.state==='off'?'':m.text+(m.by?'\n\n\u2014 '+m.by+'. A guide only: check the command itself.':''));
+  formatted($('explainText'),m.state==='running'?'Explaining\u2026':m.state==='off'?'':m.text);
  }catch(e){}finally{explainBusy=false}
 }
 $('explainBy').addEventListener('change',async()=>{
@@ -11961,9 +12021,9 @@ function renderDevices(sessions){
 // A tab only appears when it has something in it. The choice is remembered, and comes back
 // when that tab does.
 const roomyScreen=matchMedia('(min-width:1300px)');
-let reviewsRunning=false,reviewCount=0,changedCount=0,agentCount=0,requestCount=0,btwCount=0,panelShown='',lastContext=null,sideTab='preview',shownSideTab='files';
+let reviewsRunning=false,reviewCount=0,changedCount=0,agentCount=0,requestCount=0,toolCount=0,btwCount=0,panelShown='',lastContext=null,sideTab='preview',shownSideTab='files';
 try{sideTab=localStorage.getItem('sideTab')||'preview'}catch(e){}
-const SIDE_TABS={chat:'tabChat',preview:'tabPreview',requests:'tabRequests',btw:'tabBtw',reviews:'tabReviews',files:'tabFiles',context:'tabContext',agents:'tabAgents'};
+const SIDE_TABS={chat:'tabChat',preview:'tabPreview',tools:'tabTools',requests:'tabRequests',btw:'tabBtw',reviews:'tabReviews',files:'tabFiles',context:'tabContext',agents:'tabAgents'};
 function selectSideTab(tab){
  if(tab==='chat'){setFilesOpen(false,true);layoutPreview();return}
  sideTab=tab;
@@ -11979,7 +12039,7 @@ function toggleSideTab(tab){
 }
 function availableTabs(){
  const box=$('histDevices'),hasPreview=!!(box.tiles&&box.tiles.size>0);
- return {chat:singleColumn.matches,preview:hasPreview&&!roomyScreen.matches,requests:requestCount>0,btw:btwCount>0||!!panelShown,files:true,context:true,agents:agentCount>0,reviews:reviewCount>0};
+ return {chat:singleColumn.matches,preview:hasPreview&&!roomyScreen.matches,tools:toolCount>0,requests:requestCount>0,btw:btwCount>0||!!panelShown,files:true,context:true,agents:agentCount>0,reviews:reviewCount>0};
 }
 function layoutPreview(){
  const box=$('histDevices'),page=$('histPage'),side=$('histSide'),tabs=$('sideTabs');
@@ -11999,6 +12059,7 @@ function layoutPreview(){
  $('agentList').hidden=tab!=='agents';
  $('startedBox').hidden=tab!=='agents'||!startedShown;
  $('reqBox').hidden=tab!=='requests';
+ $('toolsBox').hidden=tab!=='tools';
  $('reviewsBox').hidden=tab!=='reviews';
  $('btwBox').hidden=tab!=='btw';
  $('ctxBox').hidden=tab!=='context';
@@ -12011,11 +12072,12 @@ function layoutPreview(){
  tabs.hidden=Object.values(avail).filter(Boolean).length<2;
  const files='Files changed'+(changedCount?' ('+changedCount+')':'');
  $('tabFiles').textContent=narrow?'Files'+(changedCount?' ('+changedCount+')':''):files;  // Short enough for the tabs to fit on a phone.
+ $('tabTools').textContent=(narrow?'Tools':'Tool calls')+(toolCount?' ('+toolCount+')':'');
  $('tabRequests').textContent=(narrow?'Reqs':'Requests')+(requestCount?' ('+requestCount+')':'');
  $('tabBtw').textContent=(narrow?'Cmds':'Commands')+(panelShown?' ●':btwCount?' ('+btwCount+')':'');
  $('tabContext').textContent=narrow?'Ctx':'Context';
  $('tabReviews').textContent=(reviewsRunning?'\u25cf ':'')+'Reviews'+(reviewCount?' ('+reviewCount+')':'');
- const others=['preview','requests','btw','reviews','context','agents'].filter(n=>avail[n]);
+ const others=['preview','tools','requests','btw','reviews','context','agents'].filter(n=>avail[n]);
  $('histFiles').textContent=others.length?'Side panel':files;
  sizePanes();
 }
@@ -12634,7 +12696,9 @@ function toolDetailsRow(m,open,agent){
   const count=el('span','count',summary);el('span','add',count,' +'+m.diff.added);count.append(' ');el('span','del',count,'-'+m.diff.removed);
   diffLines(el('div','diff',d),m.diff);
  }
+ el('div','tlabel in',d,'Input').hidden=!!m.diff;
  el('pre','tinput',d,m.input).hidden=!!m.diff;
+ el('div','tlabel out'+(m.error?' bad':''),d,m.error?'Output (failed)':m.pending?'Output (waiting for it)':'Output');
  el('pre','tresult',d,m.result);
  const full=toolFull.get(m.id);
  if(full)applyToolDetails(d,full);
@@ -12881,11 +12945,26 @@ function renderHistory(h){
  if(!rows.length)rows.push(el('div','note',null,'Nothing here yet.'));
  body.replaceChildren(...rows);
  shownMessages=h.messages;
+ renderTools(h.messages);
  showEcho();
  if(liveRow.isConnected||liveSummary.textContent)body.append(liveRow);  // The live row stays last.
  // Loading earlier items adds above, so stay on the same message.
  if(histScrollTo==='keep'){body.scrollTop=keep+body.scrollHeight-height;histScrollTo=null}
  else body.scrollTop=histFollow?body.scrollHeight:keep;
+}
+// Every tool call in the conversation, newest first, each opening to what it was given and what came back.
+const TOOLS_SHOWN=150;
+function renderTools(messages){
+ const box=$('toolsBox'),open=new Set([...box.querySelectorAll('details[open]')].map(d=>d.dataset.seq)),keep=box.scrollTop;
+ const calls=messages.filter(m=>m.role==='tool'&&!(m.question&&m.question.length));
+ const changed=calls.length!==toolCount;
+ toolCount=calls.length;
+ const latest=calls.slice(-TOOLS_SHOWN).reverse();
+ const rows=[el('h3','',null,'Tool calls ('+calls.length+(calls.length>TOOLS_SHOWN?', latest '+TOOLS_SHOWN:'')+')'),el('div','reqnote',null,'Newest first. Open one to see what '+who()+' gave it and what it returned.')];
+ for(const m of latest)rows.push(toolDetailsRow(m,open.has(String(m.seq))));
+ box.replaceChildren(...rows);
+ box.scrollTop=keep;
+ if(changed)layoutPreview();
 }
 // Requests a session's shell commands sent to servers on this computer, newest first.
 const REQUEST_PLACES={computer:['this computer','To a server on this computer (10.0.2.2 is this computer as seen from an Android emulator)'],network:['local network','To a private address on your network, such as a printer'],internet:['internet','To a server on the internet']};
@@ -13238,7 +13317,7 @@ function openHistory(s,fromUrl){
  setRenaming(false);
  $('histBody').replaceChildren();shownMessages=[];$('histChanges').replaceChildren();changedCount=0;
  $('histHint').textContent=s.cwd+' · pid '+s.pid+(s.hosted?' · keeps running after you close this app':'');
- $('replyErr').textContent='';$('replyText').value='';pendingImages=[];$('replySlow').textContent='';pastedTexts=[];renderPending();keysFor=null;$('keys').replaceChildren();$('screen').textContent='';delete $('screen').dataset.prompt;liveRow.remove();liveSummary.textContent='';liveRow.open=false;agentsOpen.clear();agentsSeen.clear();agentRev=null;commandList=[];commandsFor=null;closeCommands();loadCommands();$('agentList').replaceChildren();$('startedBox').replaceChildren();startedShown=0;startedSig='';$('reqBox').replaceChildren();$('reqBox').hidden=true;requestCount=0;$('cmdHist').replaceChildren();$('btwBox').hidden=true;btwCount=0;panelShown='';$('panelLive').hidden=true;$('panelLive').dataset.shown='';$('ctxBox').replaceChildren();lastContext=null;
+ $('replyErr').textContent='';$('replyText').value='';pendingImages=[];$('replySlow').textContent='';pastedTexts=[];renderPending();keysFor=null;$('keys').replaceChildren();$('screen').textContent='';delete $('screen').dataset.prompt;liveRow.remove();liveSummary.textContent='';liveRow.open=false;agentsOpen.clear();agentsSeen.clear();agentRev=null;commandList=[];commandsFor=null;closeCommands();loadCommands();$('agentList').replaceChildren();$('startedBox').replaceChildren();startedShown=0;startedSig='';$('reqBox').replaceChildren();$('reqBox').hidden=true;requestCount=0;$('toolsBox').replaceChildren();$('toolsBox').hidden=true;toolCount=0;$('cmdHist').replaceChildren();$('btwBox').hidden=true;btwCount=0;panelShown='';$('panelLive').hidden=true;$('panelLive').dataset.shown='';$('ctxBox').replaceChildren();lastContext=null;
  updateFoot(s);showUsage();
  let saved=null;try{saved=localStorage.getItem('filesOpen')}catch(e){}
  setFilesOpen(!singleColumn.matches&&(saved?saved==='1':innerWidth>=1100),false);  // On a phone, the chat comes first.
