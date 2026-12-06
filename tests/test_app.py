@@ -6873,6 +6873,55 @@ class RemovedWorktreeTests(unittest.TestCase):
         self.assertEqual(local.worktree_home(gone), "")
 
 
+@unittest.skipIf(not shutil.which("git"), "needs git")
+class ToolReviewTests(unittest.TestCase):
+    def test_only_plain_commands_are_taken_and_claude_is_held_to_them(self):
+        self.assertEqual(app.allowed_checks("dotnet build\n\n dotnet  run -- --test \ngo test ./...")[0],
+                         ["dotnet build", "dotnet run -- --test", "go test ./..."])
+        for bad in ("make && curl x", "a; b", "a | b", "echo $(x)", "cat > f", "rm ~/x", "ls *"):
+            self.assertIsNone(app.allowed_checks(bad)[0], bad)
+        options = app.claude_tool_options(["dotnet build"])
+        self.assertIn("--restricted", options)
+        self.assertIn("Bash(dotnet build)", options)
+        self.assertNotIn("Bash", options[options.index("--allowedTools") + 1:])
+        self.assertEqual(app.claude_tool_options([])[2], "Read,Grep,Glob")
+
+    def test_the_copy_leaves_out_ignored_hidden_and_linked_files(self):
+        project, copy = tempfile.mkdtemp(dir=CONFIG), tempfile.mkdtemp(dir=CONFIG)
+        app.git(project, "init", "-q")
+        os.makedirs(os.path.join(project, "bin"))
+        os.makedirs(os.path.join(project, ".claude"))
+        for name, text in ((".gitignore", "bin/\n"), ("a.py", "x"), (".env", "SECRET"), ("bin/out", "x"), (".claude/settings.json", "{}")):
+            with open(os.path.join(project, name), "w") as handle:
+                handle.write(text)
+        if not WINDOWS:
+            os.symlink("/etc/hostname", os.path.join(project, "link"))
+        self.assertEqual(app.copy_project(project, copy), "")
+        self.assertEqual(sorted(os.listdir(copy)), [".gitignore", "a.py"])
+
+    def test_whole_files_are_left_out_and_named(self):
+        diff = "diff --git a/one b/one\n+1\ndiff --git a/big b/big\n" + "+x\n" * 100 + "=== New file two ===\n2\n"
+        shown, left = app.fit_changes(diff, 80)
+        self.assertEqual(left, ["big"])
+        self.assertIn("two", shown)
+
+    def test_a_local_reviewer_reads_and_runs_only_what_is_listed(self):
+        local = app.bullpen_local
+        folder = os.path.realpath(tempfile.mkdtemp(dir=CONFIG))
+        calls = [("run_check", {"command": "rm -rf ."}), ("write_file", {"path": "a", "content": "x"}),
+                 ("run_check", {"command": "make"}), ("read_file", {"path": "/etc/hostname"})]
+        replies = [("", [{"id": str(n), "name": name, "arguments": json.dumps(args)}]) for n, (name, args) in enumerate(calls)]
+        seen, ran = [], []
+        with mock.patch.object(local, "ask_once", lambda messages, *a: (seen.append(messages), replies.pop(0) if replies else "Fine.")[1]), \
+                mock.patch.object(local, "run_command", lambda command, *a: (ran.append(command) or "ok", False)):
+            self.assertEqual(local.explore([{"role": "user", "content": "review"}], "m", folder, ["make"], 60, lambda *a: None), "Fine.")
+        results = [m["content"] for m in seen[-1] if m["role"] == "tool"]
+        self.assertEqual(ran, ["make"])
+        self.assertIn("isn't one of", results[0])
+        self.assertIn("no such tool", results[1])
+        self.assertIn("outside", results[3])
+
+
 class LocalSkillTests(unittest.TestCase):
     def test_listed_briefly_and_read_when_asked_for(self):
         local = app.bullpen_local

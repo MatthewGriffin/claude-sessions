@@ -1210,7 +1210,7 @@ def llama_options():
     return options
 
 
-def ask_once(messages, wanted="", timeout=180, progress=None):
+def ask_once(messages, wanted="", timeout=180, progress=None, tools=None):
     """One short reply from a local model, outside any session: the one wanted, else the one already loaded, else one
     on this computer, else another computer's. Raises ModelError. progress(stage, text) hears how it is going, with
     the reply so far."""
@@ -1218,8 +1218,11 @@ def ask_once(messages, wanted="", timeout=180, progress=None):
     state = read_json(SERVER_FILE, {})
     models = find_models()
     loaded = state.get("model") if fresh(state) and state.get("ready") else None
-    body = json.dumps({"messages": messages, **reply_options(), "stream": bool(progress)}).encode()
-    tell("Waiting for the model to load")
+    # With tools the reply is read whole, as (text, calls).
+    streaming = bool(progress) and tools is None
+    body = json.dumps({"messages": messages, **reply_options(), "stream": streaming, **({"tools": tools} if tools else {})}).encode()
+    if tools is None:
+        tell("Waiting for the model to load")
     lease = os.path.join(LEASES, "once-" + secrets.token_hex(8) + ".json")
     finished = threading.Event()
     try:
@@ -1264,8 +1267,15 @@ def ask_once(messages, wanted="", timeout=180, progress=None):
             response = connection.getresponse()
             if response.status != 200:
                 raise ModelError(f"The model's server answered {response.status}.")
-            tell("Reading the changes")
-            if progress:
+            tell("Reading the changes" if tools is None else "Thinking")
+            if tools is not None:
+                message = json.loads(response.read(4 * 1024 * 1024))["choices"][0]["message"]
+                calls = [{"id": c.get("id") or "call-" + secrets.token_hex(6), "name": str(c["function"]["name"]),
+                          "arguments": str(c["function"].get("arguments") or "")} for c in message.get("tool_calls") or []]
+                text = str(message.get("content") or "").strip()
+                if calls:
+                    return text, calls
+            elif progress:
                 pieces, thinking = [], False
                 for line in iter(response.readline, b""):
                     if not line.startswith(b"data:") or line[5:].strip() == b"[DONE]":
@@ -1291,6 +1301,53 @@ def ask_once(messages, wanted="", timeout=180, progress=None):
     finally:
         finished.set()
         remove(lease)
+
+
+def explore(messages, wanted, folder, commands, timeout, progress):
+    """A local model's reply after looking round folder with the reading tools, and running only the commands listed,
+    word for word. Nothing else is offered, and nothing is a session. Raises ModelError."""
+    deadline = time.time() + timeout
+    files = Files(folder, page=page_size(settings()["context"]))
+    offered = [*TOOLS]
+    if commands:
+        offered.append(tool("run_check", "Run one of the allowed commands, exactly as listed: " + " | ".join(commands), ["command"],
+                            command=("string", "One of the listed commands")))
+    seen = {}
+
+    def stop_when_late():
+        if time.time() > deadline:
+            raise ModelError("It took too long.")
+
+    for number in range(40):
+        stop_when_late()
+        last = number == 39
+        if last:
+            messages = [*messages, {"role": "user", "content": "No more tools. Give your review now."}]
+        reply = ask_once(messages, wanted, 600, progress, [] if last else offered)
+        text, calls = reply if isinstance(reply, tuple) else (reply, [])
+        if not calls:
+            return text
+        messages = [*messages, {"role": "assistant", "content": text, "tool_calls": [
+            {"id": c["id"], "type": "function", "function": {"name": c["name"], "arguments": c["arguments"]}} for c in calls]}]
+        for call in calls:
+            key = (call["name"], call["arguments"])
+            seen[key] = seen.get(key, 0) + 1
+            progress(describe_call(call["name"], call["arguments"]))
+            if seen[key] > 2:
+                result = "You have asked for exactly this twice already."
+            elif call["name"] == "run_check":
+                try:
+                    command = json.loads(call["arguments"]).get("command")
+                except (ValueError, AttributeError):
+                    command = None
+                result = (run_command(command, folder, stop_when_late)[0] if command in commands
+                          else "That isn't one of the allowed commands.")
+            elif call["name"] in READING:
+                result = run_tool(files, call["name"], call["arguments"])[0]
+            else:
+                result = "There is no such tool."
+            messages.append({"role": "tool", "tool_call_id": call["id"], "content": result})
+    raise ModelError("It used its tools too many times.")
 
 
 def share_state():
