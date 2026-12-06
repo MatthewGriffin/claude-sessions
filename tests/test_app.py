@@ -6941,6 +6941,19 @@ class ToolReviewTests(unittest.TestCase):
         self.assertIn("outside", results[3])
 
 
+class CloseWindowTests(unittest.TestCase):
+    def test_the_windows_own_browser_is_found_and_not_its_launcher_helpers_or_other_browsers(self):
+        proc = tempfile.mkdtemp(dir=CONFIG)
+        mine = b"--user-data-dir=/p/claude-sessions-profile"
+        for pid, words in ((10, [b"/usr/bin/bwrap", b"chromium", mine]), (11, [b"/app/chromium/chrome", b"--app=x", mine]),
+                           (12, [b"/app/chromium/chrome", b"--type=renderer", mine]),
+                           (13, [b"/app/chromium/chrome", b"--user-data-dir=/p/other"]), (14, [b"/usr/bin/chromium " + mine + b" --app=x"])):
+            os.makedirs(os.path.join(proc, str(pid)))
+            with open(os.path.join(proc, str(pid), "cmdline"), "wb") as handle:
+                handle.write(b"\0".join(words) + b"\0")
+        self.assertEqual(sorted(app.window_browsers("/p/claude-sessions-profile", proc)), [11, 14])
+
+
 class LocalSkillTests(unittest.TestCase):
     def test_listed_briefly_and_read_when_asked_for(self):
         local = app.bullpen_local

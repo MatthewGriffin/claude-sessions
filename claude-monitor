@@ -14189,10 +14189,34 @@ else:
         return False
 
     def close_app_windows():
-        """Close the window this app opened, while it is still our own child (so the id can't be another program's)."""
+        """Close the app's window. Its browser is found by the profile folder only this app uses: the process started
+        for it may be a launcher (Flatpak's), whose end leaves the window open."""
+        browser = app_browser()
+        found = window_browsers(browser[1]) if browser else []
         with contextlib.suppress(OSError, TypeError):
             if attached_browser_pid and os.waitpid(attached_browser_pid, os.WNOHANG) == (0, 0):
-                os.kill(attached_browser_pid, signal.SIGTERM)
+                found.append(attached_browser_pid)
+        for pid in found:
+            with contextlib.suppress(OSError):
+                os.kill(pid, signal.SIGTERM)
+
+
+def window_browsers(profile, proc="/proc"):
+    """The main process of each browser running with this profile folder, not its helpers or launchers."""
+    wanted, found = f"--user-data-dir={profile}".encode(), []
+    with contextlib.suppress(OSError):
+        for name in os.listdir(proc):
+            if not name.isdigit():
+                continue
+            with contextlib.suppress(OSError):
+                with open(os.path.join(proc, name, "cmdline"), "rb") as handle:
+                    command = handle.read().rstrip(b"\0")
+                # Chromium may join its arguments into one string once running.
+                words = command.split(b"\0") if b"\0" in command else command.split(b" ")
+                if (wanted in words and not any(w.startswith(b"--type=") for w in words)
+                        and os.path.basename(words[0]) not in (b"bwrap", b"flatpak")):
+                    found.append(int(name))
+    return found
 
 
 def stop_tray():
