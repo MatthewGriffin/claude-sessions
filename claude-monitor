@@ -3694,6 +3694,17 @@ def copilot_result_text(data):
     return str(result.get("content") or result.get("detailedContent") or error.get("message") or "")
 
 
+def stated_reason(arguments):
+    """Why a tool call said it was made: a local model's reason, or the description Claude and Copilot give some calls."""
+    if isinstance(arguments, str):
+        with contextlib.suppress(ValueError):
+            arguments = json.loads(arguments)
+    if not isinstance(arguments, dict):
+        return ""
+    said = arguments.get("reason") or arguments.get("description") or arguments.get("explanation")
+    return clean(said)[:300] if isinstance(said, str) else ""
+
+
 def readable_input(value):
     """A tool call's arguments as plain text: a name and its value on each line, with text as it is written, not as JSON escapes it."""
     if isinstance(value, str):
@@ -4230,6 +4241,7 @@ class HistoryReader:
             "more": len(tool_input) > HISTORY_TOOL_TEXT,
             "pending": True,
             "starts_agent": starts_agent,
+            "why": "" if starts_agent else stated_reason(block.get("input")),
         })
         if name == "AskUserQuestion":
             message["question"] = asked_questions(block.get("input"))  # Shown as chat, not as a tool.
@@ -5182,6 +5194,7 @@ class CopilotHistoryReader(HistoryReader):
         message = {
             "role": "tool", "id": call_id, "text": copilot_describe_tool(name, arguments)[:300], "input": preview(text),
             "result": "", "error": False, "images": 0, "more": len(text) > HISTORY_TOOL_TEXT, "pending": True, "starts_agent": starts_agent,
+            "why": "" if starts_agent else stated_reason(arguments),
         }
         self._place(message, agent)
         self.tools[call_id] = {"message": message, "use_at": position, "result_at": None, "name": name, "arguments": arguments}
@@ -5438,7 +5451,7 @@ class LocalHistoryReader(HistoryReader):
                 message = self.add({
                     "role": "tool", "id": call.get("id"), "text": bullpen_local.describe_call(call.get("name"), text)[:300],
                     "input": preview(readable_input(text)), "result": "", "error": False, "images": 0,
-                    "more": len(readable_input(text)) > HISTORY_TOOL_TEXT, "pending": True, "starts_agent": False,
+                    "more": len(readable_input(text)) > HISTORY_TOOL_TEXT, "pending": True, "starts_agent": False, "why": stated_reason(text),
                 })
                 self.tools[call.get("id")] = {"message": message, "use_at": position, "result_at": None}
         elif kind == "tool" and event.get("id") in self.tools:
@@ -5946,14 +5959,14 @@ def new_terminal(session_id, cwd, command):
     command = list(command)
     extra = []
     if command[:1] == ["claude"]:
-        command[1:1] = ["--append-system-prompt", bullpen_local.NARRATE]  # So its tool calls come with a reason, shown in the Thinking tab.
+        command[1:1] = ["--append-system-prompt", bullpen_local.REASONS]  # So its tool calls come with a reason, shown in the Thinking tab.
     elif command[:1] == ["copilot"] and not WINDOWS:
         # Copilot has no such option, but reads an AGENTS.md from any folder this names, besides the user's own.
         folder = os.path.join(MONITOR_DIR, "narrate")
         with contextlib.suppress(OSError):
             os.makedirs(folder, exist_ok=True)
             with open(os.path.join(folder, "AGENTS.md"), "w", encoding="utf-8") as handle:
-                handle.write(bullpen_local.NARRATE + "\n")
+                handle.write(bullpen_local.REASONS + "\n")
             others = os.environ.get("COPILOT_CUSTOM_INSTRUCTIONS_DIRS")
             extra = ["-e", "COPILOT_CUSTOM_INSTRUCTIONS_DIRS=" + (others + "," if others else "") + folder]
     if WINDOWS:
@@ -10940,7 +10953,9 @@ dialog::backdrop{background:#0009}
 #reqBox[hidden]{display:none}
 #notesBox{flex:1 1 0;min-height:0;overflow:auto;padding:12px 16px;display:grid;grid-template-columns:minmax(0,1fr);grid-auto-rows:max-content;gap:8px;font-size:13px;align-content:start}
 #notesBox[hidden]{display:none}#notesBox h3{margin:0;font-size:13px}#notesBox .reqnote{color:var(--dim);font-size:12px}
-#notesBox .nthink{border-left:2px solid var(--line);padding:2px 0 2px 8px;color:var(--dim);font-style:italic;overflow-wrap:anywhere}
+#notesBox .nthink{border-left:2px solid var(--line);padding:2px 0 2px 8px;color:var(--dim);font-style:italic;overflow-wrap:anywhere;min-width:0}
+#notesBox .nthink summary{cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}#notesBox .nthink[open] summary{font-size:0}#notesBox .nthink[open] summary::after{content:"Hide thought";font-size:12px}
+#notesBox .nwhy{overflow-wrap:anywhere;border-left:2px solid #4a8f6a;padding:2px 0 2px 8px}#notesBox .nwhat{font-size:11px;color:var(--dim)}
 #notesBox .nsaid{overflow-wrap:anywhere}#notesBox .ndid{font-size:12px;color:var(--dim)}#notesBox .ndid summary{cursor:pointer}
 #notesBox .ndid div{white-space:pre-wrap;overflow-wrap:anywhere;padding-left:10px}
 #btwBox{flex:1 1 0;min-height:0;overflow:auto;padding:12px 16px;display:grid;grid-template-columns:minmax(0,1fr);grid-auto-rows:max-content;gap:10px;font-size:13px;align-content:start}
@@ -12984,16 +12999,30 @@ function renderNotes(messages){
   else if(m.role==='claude'&&!working)responses.add(m);
  }
  for(const m of messages){
-  if(m.role==='tool'){if(!(m.question&&m.question.length))run.push(m);continue}
+  if(m.role==='tool'){
+   if(m.question&&m.question.length)continue;
+   if(m.why){flush();items.push({kind:'why',m});notes++}else run.push(m);
+   continue;
+  }
   if(m.role==='you'){flush();continue}  // Your messages are in the chat; this only keeps one turn's calls from joining the next's.
   if(m.role==='thinking'||(m.role==='claude'&&!responses.has(m))){flush();items.push({kind:m.role,m});notes++}
  }
  flush();
  const changed=notes!==noteCount;
  noteCount=notes;
- const rows=[el('h3','',null,'Thinking ('+notes+')'),el('div','reqnote',null,'Newest first: what '+who()+' thought and said while working, with the tool calls between folded. Its responses are in the chat. Some sessions record little or no reasoning.')];
+ const rows=[el('h3','',null,'Thinking ('+notes+')'),el('div','reqnote',null,'Newest first: what '+who()+' thought and said while working, and why it made each call that gave a reason. Its responses are in the chat. Some sessions record little or no reasoning.')];
  for(const it of items.reverse()){
-  if(it.kind==='thinking'){const d=el('div','nthink');markdown(it.m.text,d);rows.push(d)}
+  if(it.kind==='why'){
+   const d=el('div','nwhy');el('div','',d,(it.m.error?'\u2717 ':'')+it.m.why);
+   // Claude's line for a command is its description, which is the reason again, so only the tool's name is added.
+   el('div','nwhat',d,it.m.text.includes(it.m.why)?it.m.text.split(':')[0]:it.m.text);rows.push(d)
+  }
+  else if(it.kind==='thinking'){
+   // Folded to its first line: reasoning can run to pages.
+   const d=el('details','nthink');d.dataset.id='r'+it.m.seq;d.open=open.has(d.dataset.id);
+   el('summary','',d,String(it.m.text).trim().split('\n')[0]);
+   markdown(it.m.text,el('div','md',d));rows.push(d);
+  }
   else if(it.kind==='claude'){const d=el('div','nsaid md');markdown(it.m.text,d);rows.push(d)}
   else{
    const d=el('details','ndid');d.dataset.id='t'+it.calls[0].seq;d.open=open.has(d.dataset.id);

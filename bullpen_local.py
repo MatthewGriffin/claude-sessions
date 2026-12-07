@@ -1336,7 +1336,7 @@ def explore(messages, wanted, folder, commands, timeout, progress):
         messages = [*messages, {"role": "assistant", "content": text, "tool_calls": [
             {"id": c["id"], "type": "function", "function": {"name": c["name"], "arguments": c["arguments"]}} for c in calls]}]
         for call in calls:
-            key = (call["name"], call["arguments"])
+            key = (call["name"], without_reason(call["arguments"]))
             seen[key] = seen.get(key, 0) + 1
             progress(describe_call(call["name"], call["arguments"]))
             if seen[key] > 2:
@@ -2126,10 +2126,25 @@ def search_web(query, base):
             + (listed or "(nothing found)"))[:MAX_RESULT]
 
 
+# Every tool asks why it's being used, for the user to follow along even with reasoning off. First, so it's written before the rest.
+REASON = ("string", "One short sentence: why you are doing this now, and what you expect to learn or change")
+
+
 def tool(name, description, required, **properties):
+    properties = {"reason": REASON, **properties}
     return {"type": "function", "function": {"name": name, "description": description, "parameters": {
         "type": "object", "properties": {key: {"type": kind, "description": text} for key, (kind, text) in properties.items()},
-        "required": required, "additionalProperties": False}}}
+        "required": ["reason", *required], "additionalProperties": False}}}
+
+
+def without_reason(raw):
+    """A request's arguments less its reason, so the same thing asked for in other words is still seen as the same."""
+    try:
+        arguments = json.loads(raw or "{}")
+        arguments.pop("reason", None)
+    except (ValueError, TypeError, AttributeError):
+        return raw
+    return json.dumps(arguments, sort_keys=True)
 
 
 TOOLS = [
@@ -2214,9 +2229,13 @@ def read_arguments(name, raw):
     except ValueError:
         return None, f"The arguments for {name} weren't valid JSON. Send them again."
     expected = ARGUMENTS[name]
-    if not isinstance(arguments, dict) or set(arguments) - set(expected["properties"]) or set(expected["required"]) - set(arguments):
-        return None, (f"{name} takes {', '.join(expected['properties'])}"
-                      + (f", and needs {', '.join(expected['required'])}." if expected["required"] else "."))
+    # The reason is for the user to read, so a request without one is still carried out.
+    takes = [key for key in expected["properties"] if key != "reason"]
+    needs = [key for key in expected["required"] if key != "reason"]
+    if isinstance(arguments, dict):
+        arguments.pop("reason", None)
+    if not isinstance(arguments, dict) or set(arguments) - set(takes) or set(needs) - set(arguments):
+        return None, f"{name} takes {', '.join(takes)}" + (f", and needs {', '.join(needs)}." if needs else ".")
     return {key: value for key, value in arguments.items() if value is not None}, ""
 
 
@@ -2633,6 +2652,11 @@ def undo_last(folder, shown=str):
 NARRATE = ("As you work, keep the user able to follow you: before each step or group of tool calls, say in one short sentence what "
            "you are about to do and why, and after it, what you found and what that means for the next step. Skip this for trivial "
            "single actions, and keep it brief.")
+# Claude's and Copilot's tools can't be given a required field as the local ones are, so for them it has to be asked for.
+REASONS = ("The user follows your work through your reasons, so every tool call must come with one. This is required, including "
+           "for routine reads and searches. If the tool has a description field, put why you are making the call in it, not only "
+           "what it does. If it has none, first write one short sentence saying why. Calls made together may share one sentence. "
+           "After results that change your plan, say in a sentence what you found.")
 
 SYSTEM_PROMPT = """You are a coding assistant working in the project folder "{project}". A path starting with "/" or \
 a drive letter is a full path: give it to the tools exactly as the user wrote it. list_files may not show everything, so \
@@ -2690,7 +2714,7 @@ def notes_from(text):
 def plain_notes(messages):
     """Notes made without the model, when it won't write any: what the user said, and the latest of what was done."""
     said = [str(m.get("content", ""))[:600] for m in messages if m["role"] == "user"]
-    did = [f"{c['function']['name']} {c['function']['arguments'][:150]}" for m in messages for c in m.get("tool_calls") or []]
+    did = [f"{c['function']['name']} {without_reason(c['function']['arguments'])[:150]}" for m in messages for c in m.get("tool_calls") or []]
     replies = [str(m["content"])[:600] for m in messages if m["role"] == "assistant" and m.get("content")]
     return ("(The model didn't write notes, so these were put together by Bullpen.)\n\nThe user's messages:\n- "
             + "\n- ".join(said[:1] + said[1:][-5:]) + "\n\nWhat you last said:\n" + "\n".join(replies[-3:])
@@ -2701,7 +2725,7 @@ def transcript_text(messages, room):
     """The conversation as plain text, keeping its start and its latest part when it's too long."""
     lines = []
     for message in messages:
-        calls = "".join(f"\n[used {c['function']['name']} {c['function']['arguments'][:200]}]" for c in message.get("tool_calls") or [])
+        calls = "".join(f"\n[used {c['function']['name']} {without_reason(c['function']['arguments'])[:200]}]" for c in message.get("tool_calls") or [])
         lines.append(f"{message['role']}: {str(message.get('content') or '')[:1500]}{calls}")
     text = "\n\n".join(lines)
     return text if len(text) <= room else text[:room // 4] + "\n\n(...)\n\n" + text[-(room - room // 4):]
@@ -3481,7 +3505,7 @@ class Agent:
                     return
                 for call in calls:
                     self.check_stop()
-                    key = (call["name"], call["arguments"])
+                    key = (call["name"], without_reason(call["arguments"]))
                     asked[key] = asked.get(key, 0) + 1
                     if asked[key] > 2:
                         repeats += 1
