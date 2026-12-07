@@ -841,14 +841,14 @@ def memory_problem(path):
 
 # ---------------------------------------------------------------- llama.cpp
 
-ENGINE_TAG = "b12894"
+ENGINE_TAG = "b13045"
 ENGINE_URL = f"https://github.com/ggml-org/llama.cpp/releases/download/{ENGINE_TAG}/"
 # Each file's SHA-256, as GitHub reported it for that release. A download that doesn't match is thrown away.
 ENGINES = {
-    "windows-cuda": [("llama-b12894-bin-win-cuda-12.4-x64.zip", "3b97efb36193cfc0b20862f2db9c0666c1cbec3054ad7224496281a9fda404ef", 375046282),
+    "windows-cuda": [("llama-b13045-bin-win-cuda-12.4-x64.zip", "4bb811559913f73c3168fd011d33eaee2ce6ffae953c373c8f39b6908cf651f2", 376353226),
                      ("cudart-llama-bin-win-cuda-12.4-x64.zip", "8c79a9b226de4b3cacfd1f83d24f962d0773be79f1e7b75c6af4ded7e32ae1d6", 391443627)],
-    "windows-vulkan": [("llama-b12894-bin-win-vulkan-x64.zip", "75aaf4026c986f011687850d93659129a26c8febdd7a3d3d4f47ca4ff4db648b", 40122984)],
-    "linux-vulkan": [("llama-b12894-bin-ubuntu-vulkan-x64.tar.gz", "eb0e8070c52f943ddaea83cf7a4e4d29f12552d28157056dc6f771e8a55f1629", 38168185)],
+    "windows-vulkan": [("llama-b13045-bin-win-vulkan-x64.zip", "23aa569bf57261b23feeb1f921d437e812c26136181fbecfe57ba709f5f8be31", 38685391)],
+    "linux-vulkan": [("llama-b13045-bin-ubuntu-vulkan-x64.tar.gz", "932e6d23b2cc574e335cbe4767bcd25e37123d13072cf80992b938d279d1f500", 36596272)],
 }
 SERVER_NAME = "llama-server.exe" if WINDOWS else "llama-server"
 
