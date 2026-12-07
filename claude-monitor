@@ -121,6 +121,8 @@ MAX_HIDDEN_SESSIONS = 5000  # Copilot sessions forgotten. Well over a month of t
 GIT_STATE_SECONDS = 5
 GIT_TIMEOUT_SECONDS = 3
 MAX_GIT_FILES = 200
+MAX_ALL_DIFF_LINES = 8000  # Across all the files listed.
+MAX_NEW_FILE_BYTES = 200_000
 GIT_STATUS_NAMES = {
     "M": "modified", "A": "added", "D": "deleted", "R": "renamed", "C": "copied",
     "T": "type changed", "U": "conflict", "?": "new",
@@ -223,7 +225,9 @@ SKILL_LINE = re.compile(r"^- ([\w.:-]+): (.*)$")
 MENU_NUMBERED = re.compile(r"^\s*(?:❯\s*)?(\d{1,2})\.\s+(?:\[(.)\]\s+)?(\S.*?)\s*$")
 MENU_HIGHLIGHT = re.compile(r"^(\s*)❯\s+(\S.*?)\s*$")
 MENU_DIVIDER = re.compile(r"^[\s─╌━-]*$")
-TYPE_SOMETHING = re.compile(r"^(?:Type something\b|Other \(type your answer)")  # Claude Code's wording, then Copilot's.
+# Claude Code's wording, then Copilot's two: the last is on its plan review, where Enter does nothing until something is typed.
+TYPE_SOMETHING = re.compile(r"^(?:Type something\b|Other \(type your answer|Suggest changes$)")
+MAX_PLAN = 40_000  # Characters of a plan shown for review.
 TYPE_SUFFIX = re.compile(r"\s*\(type your answer[^)]*\)\s*$")  # Copilot adds "below" to it once it is highlighted.
 
 
@@ -1430,7 +1434,7 @@ class Monitor:
         if not wanted:
             return None
         return {"kind": wanted["kind"], "message": wanted["message"], "at": wanted["at"], "ago": int(time.time() - wanted["at"]) if wanted["at"] else 0,
-                "detail": wanted.get("detail", ""), "diff": wanted.get("diff")}
+                "detail": wanted.get("detail", ""), "diff": wanted.get("diff"), "plan": wanted.get("plan", "")}
 
     def background_state(self, session, transcript):
         open_tasks = open_background_tasks()
@@ -1539,6 +1543,10 @@ class Monitor:
         if cached and time.monotonic() - cached["at"] < GIT_STATE_SECONDS:
             return cached["state"]
         state = git_uncommitted(cwd)
+        if state:
+            # The diffs are only worked out again when something has changed.
+            before = (cached or {}).get("state")
+            state["shown"] = before["shown"] if before and before["rev"] == state["rev"] else git_changes(state)
         with self.lock:
             self.git_states[cwd] = {"at": time.monotonic(), "state": state}
         return state
@@ -1587,7 +1595,9 @@ class Monitor:
                 if not reader:
                     # A session that has only just started has no transcript yet.
                     if any(s["sessionId"] == session_id for s in self.sessions):
-                        return {"rev": "empty." + btw_revision, "messages": [], "omitted": 0, "changes": None, "btw": btw,
+                        revision = f"empty.{git_state['rev'] if git_state else ''}.{btw_revision}"
+                        changes = with_git_changes({"files": []}, git_state) if git_state else None
+                        return {"rev": revision, "messages": [], "omitted": 0, "changes": changes, "btw": btw,
                                 "context": context}
                     return None
                 # Git's answer is part of the revision: files can change with nothing added to the transcript.
@@ -1596,8 +1606,7 @@ class Monitor:
                 if revision == since:
                     return {"rev": revision, "unchanged": True}
                 messages = reader.messages[-limit:]
-                changes = reader.changes()
-                changes["git"] = other_uncommitted(git_state, changes["files"])
+                changes = with_git_changes(reader.changes(), git_state)
                 return {
                     "rev": revision,
                     "messages": messages,
@@ -3549,6 +3558,7 @@ def read_attention(session):
         "message": clean(state.get("message", ""))[:MAX_TEXT],
         "at": state.get("at"),
         "ago": int(time.time() - state.get("at", time.time())),
+        **({"plan": history_text(state["plan"], MAX_PLAN)} if state.get("plan") else {}),
     }
 
 
@@ -3877,20 +3887,22 @@ def edit_diff(result, most=None):
 
 
 def git_uncommitted(cwd):
-    """Everything git sees as uncommitted in the repository holding `cwd`, or None if there's no answer."""
+    """Everything git sees as uncommitted in the repository holding `cwd`, newest first, or None if there's no answer."""
     # This repeats while a session page is open, beside sessions that may be running git themselves.
     # No optional locks, so it can't make their commands fail on index.lock. No fsmonitor, which runs a command.
     git = ["git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-C", cwd]
     try:
         root, status = (
-            subprocess.run([*git, *args], capture_output=True, text=True, errors="replace", timeout=GIT_TIMEOUT_SECONDS)
-            for args in (["rev-parse", "--show-toplevel"], ["status", "--porcelain=v1", "-z"])
+            subprocess.run([*git, *args], capture_output=True, text=True, encoding="utf-8", errors="replace",
+                           timeout=GIT_TIMEOUT_SECONDS, creationflags=0x08000000 if WINDOWS else 0)
+            for args in (["rev-parse", "--show-toplevel"], ["status", "--porcelain=v1", "-z", "--untracked-files=all"])
         )
     except (OSError, subprocess.SubprocessError):
         return None
     if root.returncode or status.returncode:
         return None
-    files = []
+    top = root.stdout.rstrip("\n")
+    files, stamps = [], []
     fields = iter(status.stdout.split("\0"))
     for field in fields:
         if len(field) < 4:
@@ -3900,23 +3912,114 @@ def git_uncommitted(cwd):
             next(fields, None)  # A rename's old name comes next, as a field of its own.
         conflict = "U" in code or code in ("AA", "DD")
         letter = "U" if conflict else code[1] if code[1] != " " else code[0]
-        files.append({"path": field[3:], "status": GIT_STATUS_NAMES.get(letter, "changed")})
-    return {"rev": hash(status.stdout), "root": root.stdout.rstrip("\n"), "cwd": os.path.realpath(cwd), "files": files}
+        try:
+            found = os.lstat(os.path.join(top, field[3:]))
+            modified, size = found.st_mtime_ns, found.st_size
+        except OSError:
+            modified, size = 0, 0  # Deleted.
+        files.append({"path": field[3:], "status": GIT_STATUS_NAMES.get(letter, "changed"), "mtime": modified})
+        stamps.append((field[3:], modified, size))
+    files.sort(key=lambda item: -item["mtime"])
+    # The files' times and sizes too: editing a file that's already listed leaves git's answer as it was.
+    return {"rev": hash((status.stdout, tuple(stamps))), "root": top, "cwd": os.path.realpath(cwd), "files": files}
 
 
-def other_uncommitted(state, listed):
-    """Git's files, minus those already shown from the transcript, named relative to the session's folder."""
+def parse_git_diff(text):
+    """{path: (hunks, binary)} from `git diff`'s output."""
+    found = {}
+    for block in ("\n" + text).split("\ndiff --git ")[1:]:
+        lines = block.split("\n")
+        same = re.match(r"a/(.*) b/\1$", lines[0])  # All there is to go by for a binary file.
+        name, hunks, binary = same.group(1) if same else None, [], False
+        for line in lines[1:]:
+            place = re.match(r"@@ -(\d+)(?:,\d+)? \+(\d+)", line)
+            if place:
+                hunks.append({"oldStart": int(place.group(1)), "newStart": int(place.group(2)), "lines": []})
+            elif hunks:
+                if line.startswith(("+", "-", " ")):
+                    hunks[-1]["lines"].append(line)
+            elif line.startswith(("--- a/", "+++ b/")):
+                name = line[6:].rstrip("\t")
+            elif line.startswith("rename to "):
+                name = line[10:]
+            elif line.startswith("Binary files "):
+                binary = True
+        if name:
+            found[name] = (hunks, binary)
+    return found
+
+
+def new_file_hunks(path):
+    """(hunks, why not) for a file git has nothing to compare with: all of it is new."""
+    if os.path.islink(path) or not os.path.isfile(path):
+        return [], "Not an ordinary file, so it isn't shown."
+    try:
+        with open(path, "rb") as handle:
+            data = handle.read(MAX_NEW_FILE_BYTES + 1)
+    except OSError:
+        return [], "It couldn't be read."
+    if b"\0" in data:
+        return [], "A binary file."
+    if len(data) > MAX_NEW_FILE_BYTES:
+        return [], "Too big to show."
+    lines = data.decode("utf-8", "replace").splitlines()
+    return ([{"oldStart": 0, "newStart": 1, "lines": ["+" + line for line in lines]}] if lines else []), ""
+
+
+def git_changes(state):
+    """git_uncommitted's files with what changed in each, as the Files changed tab shows them."""
     if not state:
-        return None
-    shown = {os.path.realpath(change["path"]) for change in listed}
-    files = []
-    for item in state["files"]:
-        path = os.path.join(state["root"], item["path"])
-        if os.path.normpath(path) not in shown:
-            # Git collapses a wholly untracked folder to one entry, marked by a trailing slash.
-            slash = "/" if item["path"].endswith("/") else ""
-            files.append({"path": os.path.relpath(path, state["cwd"]) + slash, "status": item["status"]})
-    return {"files": files[:MAX_GIT_FILES], "total": len(files)}
+        return []
+    done, text = git(state["root"], "--no-optional-locks", "-c", "core.quotepath=false", "diff", "--no-color", "--no-ext-diff",
+                     "--no-textconv", "-M", "--src-prefix=a/", "--dst-prefix=b/", "HEAD", "--")
+    diffs = parse_git_diff(text) if done else {}  # Not before the first commit.
+    shown, room = [], MAX_ALL_DIFF_LINES
+    for item in state["files"][:MAX_GIT_FILES]:
+        path = os.path.normpath(os.path.join(state["root"], item["path"]))
+        note = ""
+        if item["path"] in diffs:
+            hunks, binary = diffs[item["path"]]
+            note = "A binary file." if binary else "" if hunks else "Nothing in it changed, only its name or mode."
+        elif item["status"] == "deleted":
+            hunks = []
+        else:
+            hunks, note = new_file_hunks(path)
+        change = {"path": path, "name": os.path.relpath(path, state["cwd"]).replace("\\", "/"), "status": item["status"],
+                  "mtime": item["mtime"], "added": 0, "removed": 0, "hunks": [], "omittedLines": 0, "note": note}
+        most = min(MAX_DIFF_LINES_PER_FILE, room)
+        for hunk in hunks:
+            lines = hunk["lines"]
+            change["added"] += sum(line.startswith("+") for line in lines)
+            change["removed"] += sum(line.startswith("-") for line in lines)
+            kept = [HISTORY_CONTROL_CHARS.sub(" ", line)[:500] for line in lines[:max(0, most)]]
+            change["omittedLines"] += len(lines) - len(kept)
+            if kept:
+                change["hunks"].append({**hunk, "lines": kept})
+            most -= len(kept)
+            room -= len(kept)
+        shown.append(change)
+    return shown
+
+
+def with_git_changes(changes, state):
+    """What the Files changed tab lists: everything git sees as uncommitted, newest first, then the session's own edits
+    that git doesn't (ignored, outside the project, or committed since). Without git, the session's last turn."""
+    def modified(path):
+        try:
+            return os.stat(path).st_mtime_ns
+        except OSError:
+            return 0
+
+    files = [{**change, "mtime": modified(change["path"])} for change in changes["files"]]
+    total = len(files)
+    if state:
+        listed = {os.path.normcase(change["path"]) for change in state["shown"]}
+        others = [{**change, "status": "not in git status"} for change in files
+                  if os.path.normcase(os.path.realpath(change["path"])) not in listed]
+        files = sorted([*state["shown"], *others], key=lambda change: -change["mtime"])
+        total = len(state["files"]) + len(others)
+    latest = max(reversed(files), key=lambda change: change["mtime"], default=None)
+    return {**changes, "files": files, "git": bool(state), "total": total, "latestPath": latest["path"] if latest else ""}
 
 
 class HistoryReader:
@@ -4837,6 +4940,7 @@ class CopilotTranscript:
         self.permission_diffs = {}  # Request id -> the lines a file edit would change.
         self.done_at = 0  # When it last gave its answer, until it's given something else to do.
         self.questions = {}  # ask_user tool call id -> the question, until answered.
+        self.plans = {}  # exit_plan_mode call id -> its summary, shown if the plan's file can't be read.
         self.waiting_at = 0  # When the prompt now waiting was raised.
         self.agents = {}  # Subagent id -> what it is and is doing.
         self.calls = {}  # Tool call id -> (tool, arguments), so its result can be understood.
@@ -4867,6 +4971,15 @@ class CopilotTranscript:
                 "tokens_in": count("input", "cache_read", "cache_write"), "tokens_out": count("output"),
                 "added": int(changes.get("linesAdded") or 0), "removed": int(changes.get("linesRemoved") or 0)}
 
+    def plan_text(self, summary):
+        """The whole plan, which Copilot saves beside the session's log. Its question only carries a summary."""
+        try:
+            with open(os.path.join(os.path.dirname(self.path), "plan.md"), encoding="utf-8", errors="replace") as handle:
+                plan = handle.read(MAX_PLAN * 2)
+        except OSError:
+            plan = ""
+        return history_text(plan if plan.strip() else summary, MAX_PLAN)
+
     def attention(self):
         """What the session is waiting on, in the shape read_attention gives for Claude: {kind, message} or None."""
         if self.permissions:
@@ -4875,7 +4988,9 @@ class CopilotTranscript:
                     **({"diff": self.permission_diffs[request]} if self.permission_diffs.get(request) else {}),
                     "at": self.waiting_at}
         if self.questions:
-            return {"kind": "question", "message": list(self.questions.values())[-1], "at": self.waiting_at}
+            call, message = list(self.questions.items())[-1]
+            plan = self.plan_text(self.plans[call]) if call in self.plans else ""
+            return {"kind": "question", "message": message, "at": self.waiting_at, **({"plan": plan} if plan else {})}
         # Finished: shown until it's given something else to do, so it's still there to be seen on coming back.
         if not self.turn_open and self.done_at:
             return {"kind": "done", "message": self.text[:MAX_TEXT] or "Ready for your reply", "at": self.done_at}
@@ -4995,6 +5110,7 @@ class CopilotTranscript:
                 self.questions[data.get("toolCallId")] = clean(str(arguments.get("message") or arguments.get("question") or "Has a question"))[:MAX_TEXT]
             elif name == "exit_plan_mode":  # Plan mode ends by asking whether to go ahead, and the log records no other question.
                 self.waiting_at = at
+                self.plans[data.get("toolCallId")] = str(arguments.get("summary", "")) if isinstance(arguments, dict) else ""
                 summary = str(arguments.get("summary", "")).strip().split("\n")[0].lstrip("-• ") if isinstance(arguments, dict) else ""
                 self.questions[data.get("toolCallId")] = clean("Plan ready for review" + (": " + summary if summary else ""))[:MAX_TEXT]
         elif kind == "tool.execution_complete":
@@ -6604,7 +6720,8 @@ def choose_answer(target, answer, text=None, by_number=True, press=True):
     same = lambda option: option["key"] == answer["key"] and same_label(option["label"], answer["label"])
     if answer["key"] and text is None and by_number:
         return send(answer["key"])
-    if answer["key"] and answer["checked"] is None and text is not None:
+    # Not when it's there already: its number would then be typed into the answer.
+    if answer["key"] and answer["checked"] is None and text is not None and not answer.get("highlighted"):
         send(answer["key"])  # This only moves the highlight onto "Type something". On tick boxes it would tick it.
     for _ in range(MENU_STEPS):
         time.sleep(0.15)
@@ -9991,12 +10108,13 @@ def close_notification(notification):
         pass
 
 
-def write_attention(session_id, kind, message, notification):
+def write_attention(session_id, kind, message, notification, plan=""):
     os.makedirs(ATTENTION_DIR, exist_ok=True)
     target = os.path.join(ATTENTION_DIR, session_id + ".json")
     temporary = f"{target}.{os.getpid()}"
     with open(temporary, "w") as handle:
-        json.dump({"kind": kind, "message": message, "at": time.time(), "notification": notification}, handle)
+        json.dump({"kind": kind, "message": message, "at": time.time(), "notification": notification,
+                   **({"plan": plan} if plan else {})}, handle)
     os.replace(temporary, target)
 
 
@@ -10444,7 +10562,8 @@ def run_hook():
             # A subagent's request has agent_id and agent_type. Its prompt shows on this session's own screen.
             who = f"subagent ({clean(payload.get('agent_type') or 'agent')[:40]}) " if payload.get("agent_id") else ""
             kind, title = ("question", who + "has a question") if is_question else ("permission", who + "needs permission")
-            message = "Waiting for your answer" if is_question else describe_tool(tool, payload.get("tool_input"))
+            message = ("Waiting for your answer" if is_question else "Plan ready for review" if tool == "ExitPlanMode"
+                       else describe_tool(tool, payload.get("tool_input")))
             ping = not previous or time.time() - previous.get("at", 0) > REPEAT_PING_SECONDS
             urgent = True
         elif event == "Notification":
@@ -10463,7 +10582,9 @@ def run_hook():
         # Still recorded below, so the app shows it needs you, just without a ping.
         if ping and not hook_session_is_started():
             notification = desktop_notify(f"{name} {title}", message, urgent, notification) or notification
-        write_attention(session_id, kind, message, notification)
+        # Claude Code asks to leave plan mode with the plan itself, which is kept to be read on the session's page.
+        asked = payload.get("tool_input") if event == "PermissionRequest" and payload.get("tool_name") == "ExitPlanMode" else None
+        write_attention(session_id, kind, message, notification, str((asked or {}).get("plan") or "")[:MAX_PLAN])
     except (OSError, ValueError, TypeError, AttributeError):
         pass
     return 0
@@ -10651,12 +10772,13 @@ def open_on_computer(path):
 
 
 def open_changed_file(monitor, request):
-    """Open one of the files a session changed. Only a path in that list is taken."""
+    """Open one of the files a session changed, or git lists. Only a path in that list is taken."""
     session_id, path = str(request.get("id", "")), str(request.get("path", ""))
+    git_state = monitor._git_state(session_id) if hasattr(monitor, "_git_state") else None
     with monitor.history_lock:
         reader = monitor._history_reader(session_id)
         listed = bool(reader) and any(f.get("path") == path for f in reader.changes()["files"])
-    if not listed:
+    if not listed and not any(change["path"] == path for change in (git_state or {}).get("shown", [])):
         return False, "That file isn't in this session's changed files any more."
     if not os.path.isfile(path):
         return False, "That file no longer exists."
@@ -11204,7 +11326,7 @@ html:has(#hist[open]){overflow:hidden}
 .fchange .count{white-space:nowrap;font-size:12px;margin-left:8px}
 .fchange .openfile{float:right;padding:1px 9px;font-size:11px;margin-left:8px}
 .add{color:var(--busy)}.del{color:var(--bad)}.newfile{color:var(--warn);font-size:12px;margin-left:8px}
-.gitfile{display:flex;justify-content:space-between;gap:10px;font-size:13px;overflow-wrap:anywhere}
+.fstatus{margin-left:8px}
 .gitstatus{color:var(--dim);font-size:12px;white-space:nowrap}
 .tool .diff{max-height:50vh;overflow:auto}
 .tool.full pre,.tool.full .diff{max-height:none!important}
@@ -11243,6 +11365,7 @@ details.detail pre{margin:4px 0 0;white-space:pre-wrap;overflow-wrap:anywhere;fo
 .trunning{color:var(--busy);margin-left:8px}
 #screen{margin:0;white-space:pre-wrap;overflow-wrap:anywhere;background:#14161f;border:1px solid var(--warn);border-radius:4px;padding:8px;max-height:40vh;overflow:auto;font-size:12px}
 #keys{display:flex;flex-wrap:wrap;gap:8px}
+.planview{flex:1 1 100%;min-width:0;overflow-wrap:anywhere;max-height:50vh;overflow:auto;border:1px solid var(--warn);border-radius:4px;padding:10px 14px;line-height:1.45}#keys .break{flex:1 1 100%;height:0}
 button.deny{color:var(--bad)}
 #replyForm{display:flex;gap:8px;align-items:stretch;position:relative}
 #cmdList{position:absolute;left:0;right:0;bottom:100%;margin-bottom:6px;z-index:2;max-height:min(50vh,340px);overflow:auto;background:var(--card);border:1px solid var(--line);border-radius:6px;padding:4px;display:grid;box-shadow:0 6px 20px #0008}
@@ -12625,6 +12748,8 @@ async function act(path,body){
 }
 // "Type something": a box to write the answer in, sent in place of picking one of the others.
 let answerFor=null;  // The question the reply box answers right now, if any.
+const PLAN_CHANGES='Suggest changes',TYPE_OWN=/^(?:Type something\b|Other \(type your answer|Suggest changes$)/;
+let planTerminal=null;  // The plan review whose terminal was asked for.
 // Text in the session's own input box in the terminal (such as a message Claude Code put back after an
 // interrupt) shows in the reply box, as it would in Claude Code, and what's sent replaces it there.
 let draftSeen=null,replyDraft=null;
@@ -12793,28 +12918,40 @@ function updateFoot(s){
  $('histRefresh').disabled=refreshing.length>0&&!refreshing.some(i=>i.error);
  $('histRefresh').textContent=refreshing.some(i=>i.error)?'Try Fresh start again':refreshing.length?'Starting fresh…':'Fresh start';
  $('replyForm').hidden=!s.hosted;
- $('screen').hidden=!(s.hosted&&waiting);
+ const plan=s.status==='waiting'&&a.plan||'';
+ // The plan is what's being decided, so the terminal's copy of it is only shown when asked for.
+ $('screen').hidden=!(s.hosted&&waiting)||(!!plan&&planTerminal!==a.at);
  const options=waiting&&menuOptions.at===String(a.at)?menuOptions.list:[];
  // A question that takes its own answer is answered from the reply box, not a box of its own.
- const own=s.hosted&&options.find(o=>/^(?:Type something\b|Other \(type your answer)/.test(o.label));
+ const own=s.hosted&&options.find(o=>TYPE_OWN.test(o.label));
  answerFor=own?{prompt:a.at,key:own.key,label:own.label}:null;
  const sendsNow=s.status==='idle'&&!(s.queue&&s.queue.length)&&!s.panel;
- $('replySend').textContent=answerFor?'Answer':sendsNow?'Send':'Queue';
+ const changes=!!answerFor&&answerFor.label===PLAN_CHANGES;
+ $('replySend').textContent=changes?'Send changes':answerFor?'Answer':sendsNow?'Send':'Queue';
  // Kept short, as a narrow box cuts a long one off. The rest is in the tooltip.
  const held=s.panel&&!waiting&&!answerFor;
- $('replyText').placeholder=held?'Held until the panel closes…':answerFor?'Type your own answer…':sendsNow?'Reply…':waiting?'Queue until you answer…':'Queue a message…';
+ $('replyText').placeholder=held?'Held until the panel closes…':changes?'Type the changes you want…':answerFor?'Type your own answer…':sendsNow?'Reply…':waiting?'Queue until you answer…':'Queue a message…';
  $('replyText').title=(held?'A command’s panel is open on its screen (see Commands). Messages wait until it closes. ':'')+
   'Enter to '+(answerFor?'answer':sendsNow?'send':'queue')+', Shift+Enter for a new line';
  syncDraft(s);
  $('replyNote').textContent=s.hosted?'':s.job?'Started outside this app. To reply, use Open in terminal.':s.inBackground?'This session is running in the background of another one in the same terminal. Switch to it there to reply.':s.provider==='copilot'?'A GitHub Copilot session started in its own terminal, so it is read-only here. Reply there, or use Move into app.':'Started in its own terminal. Reply there.';
  const want=!s.hosted?'':waiting&&options.length?'menu:'+a.at+':'+JSON.stringify(options):permission?'perm:'+a.at:waiting?'wait':s.status==='busy'?'busy':'';
- const shown=permission?want+'|'+a.at+'|'+(a.message||'')+'|'+(a.diff?1:0):want;
+ const shown=(permission?want+'|'+a.at+'|'+(a.message||'')+'|'+(a.diff?1:0):want)+(plan?'|plan:'+plan.length+':'+(planTerminal===a.at):'');
  if(shown===keysFor)return;
  keysFor=shown;$('keys').replaceChildren();
  if(permission){
   el('div','askline',$('keys'),(s.hosted?'Asking permission: ':'Asking permission in its own terminal: ')+(a.message||''));
   if(a.diff)diffLines(el('div','diff askdetail',$('keys')),a.diff);
   else if(a.detail&&a.detail!==a.message)el('pre','askdetail',$('keys'),a.detail);
+ }
+ if(plan){
+  const box=el('div','md planview',$('keys'));box.setAttribute('role','region');box.setAttribute('aria-label','Plan');
+  markdown(plan,box);
+  if(s.hosted){
+   const t=el('button','',$('keys'),planTerminal===a.at?'Hide terminal':'Show terminal');t.type='button';
+   t.addEventListener('click',()=>{planTerminal=planTerminal===a.at?null:a.at;updateFoot(s)});
+   el('span','break',$('keys'));
+  }
  }
  if(!s.hosted)return;  // Nothing typed here would reach it.
  // A button for each answer on the session's menu, for permissions and questions alike.
@@ -12824,7 +12961,12 @@ function updateFoot(s){
    const [label,...more]=o.label.split(' · '),no=/^No\b/.test(label);
    const body={prompt:a.at,key:o.key,label:o.label};
    // Typed in the reply box instead. A tick on its own adds an empty answer, so it only shows to take one off.
-   if(/^(?:Type something\b|Other \(type your answer)/.test(o.label)&&!o.checked)continue;
+   if(o.label===PLAN_CHANGES){
+    const b=el('button','',$('keys'),label);b.type='button';b.title='Type them in the box below, then Send changes';
+    b.addEventListener('click',()=>$('replyText').focus());
+    continue;
+   }
+   if(TYPE_OWN.test(o.label)&&!o.checked)continue;
    const tick=o.checked===null?'':o.checked?'☑ ':'☐ ';
    const strong=permission?o.key==='1':/^Submit/.test(label);
    const b=keyButton(tick+label,strong?'primary':no||/^Cancel$/.test(label)?'deny':'',{action:'choose',...body});
@@ -13371,28 +13513,29 @@ function renderContext(c){
  box.replaceChildren(...rows);
 }
 function relativePath(p){return histCwd&&p.startsWith(histCwd+'/')?p.slice(histCwd.length+1):p}
+const changeFolds=new Map();  // Files the user has opened or closed themselves.
 function renderChanges(c){
  lastChanges=c;
- const box=$('histChanges'),n=c?c.files.length:0;
+ const box=$('histChanges'),n=c?c.total:0,git=c&&c.git;
  changedCount=n;layoutPreview();
- const open=new Set([...box.querySelectorAll('.fchange[open]')].map(d=>d.dataset.path));
- const known=new Set([...box.querySelectorAll('.fchange')].map(d=>d.dataset.path));
  const keep=box.scrollTop;
  box.replaceChildren();
- el('h3','',box,n?n+' file'+(n>1?'s':'')+' changed in the last turn':'No files changed yet');
- if(c&&!c.latest)el('div','turnnote',box,'The latest turn hasn’t changed any files, so this is the turn before it.');
- if(c&&c.prompt)el('div','turnprompt',box,'Turn started with: '+c.prompt);
- const git=c&&c.git;
- if(c&&c.shell)el('div','note',box,c.shell+' shell command'+(c.shell>1?'s':'')+' also ran in this turn. '+(!git?'Any files they changed aren’t listed.':git.total?'Files they changed are in git’s list below, unless git ignores them or they’re already committed.':'Git shows no other uncommitted files, though it can’t see ignored or already committed ones.'));
+ el('h3','',box,!n?(git?'Nothing uncommitted':'No files changed yet'):n+' file'+(n>1?'s':'')+(git?' changed':' changed in the last turn'));
+ if(git&&n)el('div','note',box,'Everything git sees as uncommitted or untracked, newest first. It can include earlier turns, other sessions and your own edits.');
+ if(c&&!git&&c.latest===false)el('div','turnnote',box,'The latest turn hasn’t changed any files, so this is the turn before it.');
+ if(c&&!git&&c.prompt)el('div','turnprompt',box,'Turn started with: '+c.prompt);
+ if(c&&!git&&c.shell)el('div','note',box,c.shell+' shell command'+(c.shell>1?'s':'')+' also ran in this turn. Any files they changed aren’t listed.');
  for(const f of c?c.files:[]){
   const d=el('details','fchange',box);d.dataset.path=f.path;
-  // New arrivals start open when there are only a few to read.
-  d.open=open.has(f.path)||(!known.has(f.path)&&n<=5);
+  // Only the file changed last starts open.
+  d.open=changeFolds.has(f.path)?changeFolds.get(f.path):f.path===c.latestPath;
   const s=el('summary','',d);
-  s.append(relativePath(f.path));
-  if(f.created)el('span','newfile',s,'new');
+  s.addEventListener('click',()=>changeFolds.set(f.path,!d.open));
+  s.append(f.name||relativePath(f.path));
+  const status=f.status||(f.created?'new':'');
+  if(status)el('span',status==='new'?'newfile':'gitstatus fstatus',s,status);
   const id=histSession;
-  if(!onPhoneLink){
+  if(!onPhoneLink&&f.status!=='deleted'){
    const open=el('button','openfile',s,'Open');open.type='button';open.title='Open '+f.path+' on this computer';
    open.addEventListener('click',async e=>{
     e.preventDefault();e.stopPropagation();  // Not the heading's own folding.
@@ -13402,21 +13545,14 @@ function renderChanges(c){
   }
   const count=el('span','count',s);el('span','add',count,'+'+f.added);count.append(' ');el('span','del',count,'-'+f.removed);
   const diff=el('div','diff',d);
+  if(f.note)el('div','l-hunk',diff,f.note);
   for(const h of f.hunks){
    el('div','l-hunk',diff,'@@ line '+h.newStart+' @@');
    for(const line of h.lines)el('div',line[0]==='+'?'l-add':line[0]==='-'?'l-del':'',diff,line);
   }
   if(f.omittedLines)el('div','l-hunk',diff,f.omittedLines+' more lines not shown');
  }
- if(git&&git.total){
-  el('h3','',box,'Other uncommitted files ('+git.total+')');
-  el('div','note',box,'From git, so this can include earlier turns, other sessions and your own edits.');
-  for(const f of git.files){
-   const row=el('div','gitfile',box);
-   el('span','',row,f.path);el('span','gitstatus',row,f.status);
-  }
-  if(git.total>git.files.length)el('div','note',box,(git.total-git.files.length)+' more not shown');
- }
+ if(c&&c.total>c.files.length)el('div','note',box,(c.total-c.files.length)+' more not shown');
  box.scrollTop=keep;
 }
 let agentRev=null,menuOptions={at:null,list:[]};
@@ -13556,7 +13692,7 @@ function openHistory(s,fromUrl){
  if(!fromUrl){history.pushState(null,'',pageHash(s.id));pagePushed=true}
  histSession=s.id;histPid=s.pid;histRev=null;draftSeen=null;replyDraft=null;histFollow=true;histLimit=400;histScrollTo=null;histCwd=s.cwd;toolFull=new Map();toolPictures=new Map();
  setRenaming(false);
- $('histBody').replaceChildren();shownMessages=[];$('histChanges').replaceChildren();changedCount=0;
+ $('histBody').replaceChildren();shownMessages=[];$('histChanges').replaceChildren();changeFolds.clear();changedCount=0;
  $('histHint').textContent=s.cwd+' · pid '+s.pid+(s.hosted?' · keeps running after you close this app':'');
  $('replyErr').textContent='';$('replyText').value='';pendingImages=[];$('replySlow').textContent='';pastedTexts=[];renderPending();keysFor=null;$('keys').replaceChildren();$('screen').textContent='';delete $('screen').dataset.prompt;liveRow.remove();liveSummary.textContent='';liveRow.open=false;agentsOpen.clear();agentsSeen.clear();agentRev=null;commandList=[];commandsFor=null;closeCommands();loadCommands();$('agentList').replaceChildren();$('startedBox').replaceChildren();startedShown=0;startedSig='';$('reqBox').replaceChildren();$('reqBox').hidden=true;requestCount=0;$('notesBox').replaceChildren();$('notesBox').hidden=true;noteCount=0;$('cmdHist').replaceChildren();$('btwBox').hidden=true;btwCount=0;panelShown='';$('panelLive').hidden=true;$('panelLive').dataset.shown='';$('ctxBox').replaceChildren();lastContext=null;
  updateFoot(s);showUsage();

@@ -262,7 +262,7 @@ the model, `/compact` and `/clear` wait until it's idle.
   anything in `.git`.
 - **A command you allow is not confined:** it runs as you, and can do anything you can, including using the network.
   Read it before allowing it. It's stopped after 10 minutes, or when you press **Interrupt**.
-- Files it changes are listed in the **Files** tab. Windows opened by its commands show in the live view.
+- The **Files** tab lists everything git sees as changed or untracked in the project (without git, the files it changed). Windows opened by its commands show in the live view.
 - **Pictures** can be attached when the model can see: put its vision file (`mmproj`) beside it, named after it, such
   as `mmproj-Qwen3.8-27B-F16.gguf` for `Qwen3.8-27B-UD-Q4_K_M.gguf`. It's used from the next time the model loads and
   needs that much more memory. The latest 3 pictures are given to the model; each takes context, and a summary doesn't

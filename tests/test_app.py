@@ -4521,7 +4521,7 @@ class CopilotTypedAnswerTests(unittest.TestCase):
         self.assertEqual(self.sent, [])
 
     def test_the_page_offers_the_box_for_copilot_too(self):
-        self.assertEqual(app.PAGE.count(r"Other \(type your answer)"), 2)
+        self.assertIn(r"TYPE_OWN=/^(?:Type something\b|Other \(type your answer|Suggest changes$)/", app.PAGE)
 
 
 class CopilotPreviousSessionTests(unittest.TestCase):
@@ -5987,16 +5987,20 @@ class AnswerButtonPageTests(unittest.TestCase):
         page = app.PAGE
         start = page.index(" const want=!s.hosted?", page.index("function updateFoot("))
         body = page[start:page.index("\n}\n", start)]
+        constants = next(line for line in page.split("\n") if line.startswith("const PLAN_CHANGES="))
         script = """
-let keysFor=null;const made=[];const $=()=>({replaceChildren(){}});
+let keysFor=null;const made=[];const $=()=>({replaceChildren(){},focus(){}});
 const keyButton=(label,cls,send)=>{made.push([label,send.action]);return {}};
-function draw(s,waiting,permission,options,a){%s}
+const el=(tag,cls,parent,label)=>{made.push([label,'type in the box']);return {addEventListener(){}}};
+%s
+function draw(s,waiting,permission,options,a){const plan='';%s}
 draw({hosted:true,provider:'copilot',status:'waiting'},true,false,
- ['Apply as shown','Do not apply yet','Other (type your answer)'].map(label=>({key:'',label,checked:null})),{at:1});
-console.log(JSON.stringify(made))""" % body
+ ['Apply as shown','Do not apply yet','Other (type your answer)','Suggest changes'].map(label=>({key:'',label,checked:null})),{at:1});
+console.log(JSON.stringify(made))""" % (constants, body)
         result = subprocess.run(["node", "-e", script], capture_output=True, text=True, encoding="utf-8", timeout=30)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(json.loads(result.stdout), [["Apply as shown", "choose"], ["Do not apply yet", "choose"], ["Cancel (Esc)", "escape"]])
+        self.assertEqual(json.loads(result.stdout), [["Apply as shown", "choose"], ["Do not apply yet", "choose"],
+                                                     ["Suggest changes", "type in the box"], ["Cancel (Esc)", "escape"]])
 
 
 class AppNameTests(unittest.TestCase):
@@ -6575,6 +6579,88 @@ class ToolPictureTests(unittest.TestCase):
         self.assertEqual([m["role"] for m in messages], ["user", "assistant", "tool", "tool", "user"])
         sent = self.local.with_pictures(messages, True)[-1]["content"]
         self.assertEqual([part["type"] for part in sent], ["text", "image_url"])
+
+
+class PlanReviewTests(unittest.TestCase):
+    """A plan up for review is shown whole, and "Suggest changes" takes what's typed."""
+
+    def test_copilot_plan_comes_from_its_file(self):
+        folder = tempfile.mkdtemp(dir=CONFIG)
+        self.addCleanup(shutil.rmtree, folder, True)
+        transcript = app.CopilotTranscript("s", os.path.join(folder, "events.jsonl"))
+        transcript.questions["p"], transcript.plans["p"] = "Plan ready for review", "- short"
+        self.assertEqual(transcript.attention()["plan"], "- short")
+        with open(os.path.join(folder, "plan.md"), "w", encoding="utf-8") as handle:
+            handle.write("# The plan\n\n- all of it")
+        self.assertIn("all of it", transcript.attention()["plan"])
+        transcript.questions["q"] = "Which one?"
+        self.assertNotIn("plan", transcript.attention())
+
+    def test_changes_are_typed_into_the_line_without_its_number(self):
+        for highlighted, keys in ((True, ["Enter"]), (False, ["4", "Enter"])):
+            answer = {"key": "4", "label": "Suggest changes", "checked": None, "highlighted": highlighted}
+            sent, typed = [], []
+            now = {**answer, "highlighted": True}
+            with mock.patch.object(app, "send_keys", lambda target, *k: sent.extend(k) or True), \
+                    mock.patch.object(app, "send_text", lambda target, text: typed.append(text) or True), \
+                    mock.patch.object(app, "session_screen", lambda target: ""), \
+                    mock.patch.object(app, "menu_options", lambda screen: [now]):
+                self.assertTrue(app.choose_answer("t", answer, "use a splitter", by_number=False))
+            self.assertEqual((sent, typed), (keys, ["use a splitter"]))
+        self.assertTrue(app.TYPE_SOMETHING.match("Suggest changes"))
+
+
+class ClaudePlanHookTests(unittest.TestCase):
+    def test_the_hook_keeps_the_plan_it_is_asked_about(self):
+        payload = {"session_id": "plan-123", "hook_event_name": "PermissionRequest", "cwd": CONFIG,
+                   "tool_name": "ExitPlanMode", "tool_input": {"plan": "# Do this, then that"}}
+        stdin = io.TextIOWrapper(io.BytesIO(json.dumps(payload).encode()), encoding="utf-8")
+        with mock.patch.object(sys, "stdin", stdin), mock.patch.object(app, "desktop_notify", lambda *a: None):
+            app.run_hook()
+        found = app.read_attention({"sessionId": "plan-123", "status": "waiting"})
+        self.assertEqual((found["message"], found["plan"]), ("Plan ready for review", payload["tool_input"]["plan"]))
+
+
+class GitChangesTests(unittest.TestCase):
+    """The Files changed tab lists everything git sees, each with its diff."""
+
+    def setUp(self):
+        self.folder = os.path.realpath(tempfile.mkdtemp(prefix="claude-sessions-git-"))
+        self.addCleanup(shutil.rmtree, self.folder, ignore_errors=True)
+        self.git("init", "-q")
+        self.put("kept.txt", "one\ntwo\n", 100)
+        self.put("gone.txt", "bye\n", 100)
+        self.git("add", "-A")
+        self.git("-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "first")
+
+    def git(self, *arguments):
+        subprocess.run(["git", "-C", self.folder, *arguments], check=True, capture_output=True)
+
+    def put(self, name, text, when):
+        path = os.path.join(self.folder, name)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(text)
+        os.utime(path, (when, when))
+        return path
+
+    def test_modified_deleted_and_untracked_files_newest_first(self):
+        self.put("kept.txt", "one\nTWO\n", 2000)
+        os.remove(os.path.join(self.folder, "gone.txt"))
+        latest = self.put("new folder/added.txt", "fresh\n", 3000)
+        state = app.git_uncommitted(self.folder)
+        state["shown"] = app.git_changes(state)
+        found = app.with_git_changes({"files": []}, state)
+        self.assertEqual([(f["name"], f["status"], f["added"], f["removed"]) for f in found["files"]],
+                         [("new folder/added.txt", "new", 1, 0), ("kept.txt", "modified", 1, 1), ("gone.txt", "deleted", 0, 1)])
+        self.assertEqual((found["latestPath"], found["total"]), (os.path.normpath(latest), 3))
+        self.assertIn("+TWO", found["files"][1]["hunks"][0]["lines"])
+
+    def test_editing_a_listed_file_again_is_noticed(self):
+        self.put("kept.txt", "changed\n", 2000)
+        before = app.git_uncommitted(self.folder)["rev"]
+        self.put("kept.txt", "changed again\n", 3000)
+        self.assertNotEqual(app.git_uncommitted(self.folder)["rev"], before)
 
 
 class LocalTestRunTests(unittest.TestCase):
