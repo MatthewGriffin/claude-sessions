@@ -576,8 +576,31 @@ def save_new(folder, name, data):
             number += 1
 
 
-def fit_result(text, files, folder, limit):
-    """What to tell the model: the answer, where its files are, and where the rest is if it's too long."""
+PICTURE_BYTES = 12 * 1024 * 1024  # A bigger one isn't put in front of a model.
+
+
+def is_picture(path):
+    """Whether it really is a picture a model can be given: a file that only says so would make every request fail."""
+    try:
+        if os.path.getsize(path) > PICTURE_BYTES:
+            return False
+        with open(path, "rb") as handle:
+            start = handle.read(12)
+    except OSError:
+        return False
+    ending = os.path.splitext(path)[1].lower()
+    if ending == ".png":
+        return start.startswith(b"\x89PNG\r\n\x1a\n")
+    if ending in (".jpg", ".jpeg"):
+        return start.startswith(b"\xff\xd8\xff")
+    if ending == ".gif":
+        return start.startswith((b"GIF87a", b"GIF89a"))
+    return ending == ".webp" and start[:4] == b"RIFF" and start[8:] == b"WEBP"
+
+
+def fit_result(text, files, folder, limit, show=None, most=0):
+    """What to tell the model: the answer, where its files are, and where the rest is if it's too long.
+    show: a list to put the pictures in that the model is to be shown, at most `most`; None if it can't see."""
     value, files = None, list(files)
     if text.lstrip().startswith(("{", "[")):
         with contextlib.suppress(ValueError, RecursionError):
@@ -595,7 +618,13 @@ def fit_result(text, files, folder, limit):
         try:
             path = save_new(folder, name, data)
             note = f"- {path} ({kind or 'unknown kind'}, {len(data)} bytes)"
-            if kind.startswith("image/"):
+            if is_picture(path) and show is not None:
+                if len(show) < most:
+                    show.append(path)
+                    note += " (a picture: it is shown to you after this)"
+                else:
+                    note += " (a picture: look at it with read_file)"
+            elif kind.startswith("image/") or is_picture(path):
                 note += " (a picture: you can't see it, so tell the user where it is)"
             elif os.path.splitext(path)[1].lower() in OFFICE:
                 words = office_text(path)

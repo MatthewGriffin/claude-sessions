@@ -6531,6 +6531,52 @@ class LocalMemoryTests(unittest.TestCase):
         self.assertEqual(self.asked, [])
 
 
+class ToolPictureTests(unittest.TestCase):
+    """Pictures a tool returns, or read_file opens, reach a model that can see."""
+
+    PNG = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhWpuRQAAAABJRU5ErkJggg==")
+
+    def setUp(self):
+        self.local = app.bullpen_local
+        self.folder = os.path.realpath(tempfile.mkdtemp(dir=CONFIG))
+        self.addCleanup(shutil.rmtree, self.folder, True)
+
+    def put(self, name, data):
+        path = os.path.join(self.folder, name)
+        with open(path, "wb") as handle:
+            handle.write(data)
+        return path
+
+    def test_only_a_real_picture_is_shown_and_only_so_many(self):
+        tools = self.local.bullpen_tools
+        files = [(f"{n}.png", "image/png", self.PNG) for n in range(4)] + [("no.png", "image/png", b"not one")]
+        show = []
+        told = tools.fit_result("done", files, os.path.join(self.folder, "got"), 6000, show, 3)
+        self.assertEqual(len(show), 3)
+        self.assertIn("look at it with read_file", told)
+        self.assertIn("you can't see it", told)
+        self.assertIn("you can't see it", tools.fit_result("done", files[:1], os.path.join(self.folder, "blind"), 6000))
+
+    def test_read_file_looks_at_a_picture_only_for_a_model_that_sees(self):
+        self.put("a.png", self.PNG)
+        files = self.local.Files(self.folder)
+        with self.assertRaises(self.local.Refused):
+            files.read_file("a.png")
+        files.sees = True
+        files.read_file("a.png")
+        self.assertEqual(files.looked, [os.path.join(self.folder, "a.png")])
+
+    def test_pictures_follow_once_every_request_is_answered(self):
+        path = self.put("a.png", self.PNG)
+        calls = [{"id": i, "name": "x", "arguments": "{}"} for i in ("1", "2")]
+        messages = self.local.conversation([
+            {"type": "user", "text": "look"}, {"type": "assistant", "text": "", "calls": calls},
+            {"type": "tool", "id": "1", "result": "one", "pictures": [path]}, {"type": "tool", "id": "2", "result": "two"}])
+        self.assertEqual([m["role"] for m in messages], ["user", "assistant", "tool", "tool", "user"])
+        sent = self.local.with_pictures(messages, True)[-1]["content"]
+        self.assertEqual([part["type"] for part in sent], ["text", "image_url"])
+
+
 class LocalTestRunTests(unittest.TestCase):
     """/tests: after changes the command is run, and failures go back to the model a limited number of times."""
 

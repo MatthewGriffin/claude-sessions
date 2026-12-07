@@ -325,8 +325,9 @@ For a **local model**, each tool takes up part of a small context, so switch on 
   `"oauth": {"clientId": "…", "callbackPort": 12345}` on the server. Claude Code and Copilot sign in themselves.
 - **Copilot extensions** need Node.js, not Copilot. Their tools work; hooks, slash commands and canvases don't.
 - **What tools return:** files, such as attachments, are saved in a temporary folder the model can read, with a
-  text copy of Word, Excel and PowerPoint ones. It can't see pictures or read PDFs. A long answer is saved whole,
-  and the model reads on through it.
+  text copy of Word, Excel and PowerPoint ones. A model that can see is shown the pictures (the first 3 of a
+  result, and it opens others with `read_file`, which works on any picture it may read). It can't read PDFs that
+  tools return. A long answer is saved whole, and the model reads on through it.
 - **Asking:** every MCP or extension tool is asked about first, unless the session allows everything or the
   extension marks the tool as needing no permission. Plan only offers just those marked tools.
 
