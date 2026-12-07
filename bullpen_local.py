@@ -3436,6 +3436,7 @@ class Agent:
         asked = {}
         failures = {}  # Error line -> how many results have had it since a file last changed.
         repeats = 0
+        emptied = False  # Whether the last reply held nothing, so it's being asked once more.
         untested, changed_tests, test_runs = False, set(), 0
         most = rounds = tool_rounds()
         self.wanting_since = time.time()
@@ -3470,6 +3471,9 @@ class Agent:
                 system["content"] = base_system + (f"\n\nThe user's goal for this session, to keep in view: {goal}" if goal else "")
                 try:
                     messages = [system, *conversation(read_events(events_path(self.id)))]
+                    if emptied:
+                        messages.append({"role": "user", "content": "(Note from Bullpen: your last reply held no answer and no tool "
+                                         "request. Either call a tool now, outside your thinking, or give your answer.)"})
                     if repeats >= MAX_REPEATS:
                         messages.append({"role": "user", "content": "(Note from Bullpen: you kept repeating a request that had been "
                                          "refused, or kept meeting the same error, so your tools are off for this reply. Say what you found, what didn't work, and "
@@ -3491,7 +3495,13 @@ class Agent:
                 self.context = int(usage.get("prompt_tokens", 0)) + int(usage.get("completion_tokens", 0)) or self.context
                 remove(os.path.join(self.folder, "live.json"))
                 if not text and not calls:
-                    raise ModelError("The model sent back an empty reply.")
+                    # What it was thinking is kept for the user: it's the only sign of what went wrong.
+                    append_event(self.id, "empty", thinking="".join(self.thought).strip()[-20000:], again=not emptied)
+                    if emptied:
+                        raise ModelError("The model sent back an empty reply, twice running.")
+                    emptied = True
+                    continue
+                emptied = False
                 append_event(self.id, "assistant", text=text, calls=calls, model=model_label(self.about["model"]),
                              context=self.context, contextLimit=self.context_limit,
                              **({"thinking": "".join(self.thought).strip()[-20000:]} if "".join(self.thought).strip() else {}))

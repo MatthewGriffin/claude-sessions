@@ -2618,6 +2618,21 @@ class LocalSessionTests(unittest.TestCase):
         self.assertTrue(events, local.read_events(local.events_path(session_id)))
         return events
 
+    def test_an_empty_reply_is_asked_for_again_and_its_thinking_kept(self):
+        session_id = self.start("mumble")
+        events = self.ended_with(session_id, "assistant")
+        self.assertEqual([e["type"] for e in events], ["session", "user", "empty", "assistant"])
+        self.assertEqual((events[2]["thinking"], events[2]["again"]), ("hmm", True))
+        self.assertTrue(self.monitor.current(session_id))
+        roles = [m["role"] for m in self.monitor.history(session_id)["messages"]]
+        self.assertIn("thinking", roles)
+
+    def test_two_empty_replies_running_are_an_error(self):
+        session_id = self.start("mute")
+        events = self.ended_with(session_id, "error")
+        self.assertEqual([e["type"] for e in events], ["session", "user", "empty", "empty", "error"])
+        self.assertIn("twice running", events[-1]["message"])
+
     def test_it_reads_a_file_answers_and_shows_in_the_app(self):
         session_id = self.start("read settings.py")
         events = self.ended_with(session_id, "assistant")

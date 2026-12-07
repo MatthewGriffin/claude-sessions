@@ -5478,6 +5478,10 @@ class LocalHistoryReader(HistoryReader):
             if event.get("changedTests"):
                 self.add({"role": "system", "text": history_text(
                     "Check these: the model changed existing tests: " + ", ".join(map(str, event["changedTests"])), HISTORY_TEXT)})
+        elif kind == "empty":
+            if str(event.get("thinking", "")).strip():
+                self.add({"role": "thinking", "text": history_text(event["thinking"], HISTORY_TEXT)})
+            self._add_note("The model replied with nothing" + (", so it was asked again." if event.get("again") else "."))
         elif kind == "btw":
             self.add({"role": "system", "text": history_text(f"/btw {event.get('question', '')}\n\n{event.get('answer', '')}", HISTORY_TEXT)})
         elif kind == "undo":
