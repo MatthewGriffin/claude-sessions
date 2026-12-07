@@ -10909,7 +10909,9 @@ def run_hook():
             message = clean(payload.get("message", "")) or "Waiting for you"
             ping, urgent = True, True
         elif event == "Stop":
-            kind, title = "done", "finished"
+            # Newer Claude Code lists what is still running; otherwise, on Linux, its open output files show it.
+            running = payload.get("background_tasks") or (open_background_tasks() or {}).get(session_id)
+            kind, title = "done", "is waiting on background tasks" if running else "finished"
             message = clean(payload.get("last_assistant_message", "")) or "Ready for your reply"
             ping, urgent = not previous or previous.get("kind") != "done", False
         else:
@@ -11603,7 +11605,7 @@ dialog::backdrop{background:#0009}
 .btw{min-width:0;border-left:3px solid var(--line);padding-left:10px}
 .btw summary{overflow-wrap:anywhere;font-weight:600}
 .btw .btwtime{font-weight:400;color:var(--dim);font-size:11px;margin-left:6px}
-.btw .btwanswer{margin-top:4px;white-space:pre-wrap;overflow-wrap:anywhere}
+.btw .btwanswer{margin-top:4px;overflow-wrap:anywhere}.btw .btwanswer.md table,.btw .cmdout.md table{overflow-wrap:normal}
 .btw .btwwait{margin-top:4px;color:var(--dim)}
 #reqBox .reqnote{color:var(--dim)}
 .reqwhere{display:inline-block;margin-right:6px;padding:0 5px;border-radius:3px;font-size:11px;background:#2b2e40;color:var(--dim)}
@@ -12499,7 +12501,9 @@ function update(c,s){
  c.need.hidden=!s.attention;
  if(s.attention){
   c.need.className='need'+(needs?'':' done');
-  c.need.textContent=(LABELS[s.attention.kind]||'Needs you')+': '+s.attention.message;
+  // The end of a turn isn't the end of the work while something it started is still going.
+  const going=s.attention.kind==='done'&&((s.background||[]).length>0||s.subagents.some(a=>a.state==='working'));
+  c.need.textContent=(going?'Still working in the background':LABELS[s.attention.kind]||'Needs you')+': '+s.attention.message;
  }
  c.fail.hidden=!s.failure;
  if(s.failure)c.fail.textContent='Message failed: '+s.failure.message+(s.retryAt?' · retrying at '+clockText(s.retryAt):'');
@@ -13806,6 +13810,35 @@ function renderRequests(list){
  box.scrollTop=keep;
  layoutPreview();
 }
+// A side answer is read off the terminal, where its tables are already drawn with lines. Turned back into
+// Markdown tables, so they're laid out to fit the panel. Anything not a whole table is left as it is.
+function screenTables(text){
+ const lines=String(text).split('\n'),out=[];
+ const top=/^\s*┌[─┬]+┐\s*$/,between=/^\s*├[─┼]+┤\s*$/,bottom=/^\s*└[─┴]+┘\s*$/,row=/^\s*│.*│\s*$/;
+ for(let i=0;i<lines.length;i++){
+  if(!top.test(lines[i])){out.push(lines[i]);continue}
+  const rows=[];let cells=null,end=i+1;
+  for(;end<lines.length&&(row.test(lines[end])||between.test(lines[end]));end++){
+   if(between.test(lines[end])){if(cells)rows.push(cells);cells=null;continue}
+   const parts=lines[end].trim().slice(1,-1).split('│').map(c=>c.trim());
+   // A cell too long for its column carries on over the next line.
+   cells=cells?cells.map((c,k)=>[c,parts[k]||''].filter(Boolean).join(' ')):parts;
+  }
+  if(cells)rows.push(cells);
+  if(end>=lines.length||!bottom.test(lines[end])||!rows.length){out.push(lines[i]);continue}
+  const line=r=>'| '+r.map(c=>c.replace(/\|/g,'\\|')).join(' | ')+' |';
+  out.push('',line(rows[0]),'|'+rows[0].map(()=>'---').join('|')+'|',...rows.slice(1).map(line),'');
+  i=end;
+ }
+ return out.join('\n');
+}
+// What a command printed is often plain columns, which Markdown would pull apart, so only output that is
+// plainly Markdown (a heading, a table, a code block or bold text) is laid out as it.
+const LOOKS_MARKDOWN=/^(#{1,6} \S|```|\s*\|.*\|\s*$|\s*┌[─┬]+┐)|\*\*[^\s*][^\n]*?\*\*/m;
+function commandOutput(parent,text){
+ if(LOOKS_MARKDOWN.test(text))markdown(screenTables(text),el('div','cmdout md',parent));
+ else el('pre','cmdout',parent,text);
+}
 // The Commands tab: slash commands run and what they printed, side questions (/btw) with their
 // answers, and what a command's panel showed before it closed. All of these stay out of the main chat.
 function renderBtw(list,commands){
@@ -13827,7 +13860,7 @@ function renderBtw(list,commands){
   el('span','btwtime',s,when(q.at));
   if(q.kind==='btw'){
    d.open=!shut.has(q.id);
-   if(q.state==='answered')el('div','btwanswer',d,q.answer||'(No answer text.)');
+   if(q.state==='answered')markdown(screenTables(q.answer||'(No answer text.)'),el('div','btwanswer md',d));
    else el('div','btwwait',d,q.state==='lost'?'The answer couldn’t be read from the session’s screen. Look in its terminal.':'Answering…');
   }else if(q.kind==='panel'){
    d.open=false;
@@ -13835,7 +13868,7 @@ function renderBtw(list,commands){
    el('pre','cmdout screen',d,q.text);
   }else{
    d.open=!!(q.output||q.panel)&&!shut.has(q.id);
-   if(q.output||!q.panel)el('pre','cmdout',d,q.output||'Nothing printed. If it opens a panel, that shows above while it’s open, and here once it closes.');
+   if(q.output||!q.panel)commandOutput(d,q.output||'Nothing printed. If it opens a panel, that shows above while it’s open, and here once it closes.');
    if(q.panel){el('div','reqnote',d,'What its panel showed when it closed:');el('pre','cmdout screen',d,q.panel)}
   }
   rows.push(d);
