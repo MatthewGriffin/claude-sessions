@@ -53,7 +53,8 @@ PROTOCOL = "2025-06-18"
 
 LOCAL_BUILTINS = [("list_files", "List files"), ("search", "Find text in files"), ("read_file", "Read a file"),
                   ("write_file", "Create or replace a file"), ("edit_file", "Change part of a file"),
-                  ("run_command", "Run a command"), ("fetch_url", "Read a web page")]
+                  ("run_command", "Run a command"), ("fetch_url", "Read a web page"), ("web_search", "Search the web"),
+                  ("ask_user", "Stop and ask you a question"), ("remember", "Keep a fact for later sessions")]
 # Used when Claude Code's own list of its tools can't be had.
 CLAUDE_BUILTINS = ["Agent", "Bash", "Edit", "Glob", "Grep", "NotebookEdit", "PowerShell", "Read", "Skill", "WebFetch",
                    "WebSearch", "Write"]
@@ -209,6 +210,7 @@ def skill_folders(cwd):
     home = os.path.expanduser("~")
     project = [os.path.join(cwd, *parts) for parts in ((".claude", "skills"), (".github", "skills"), (".agents", "skills"))] if cwd else []
     yield from ((folder, True) for folder in project)
+    yield os.path.join(BASE, "local", "skills"), False  # Bullpen's own, which local models have had on all along.
     for folder in (os.path.join(CLAUDE_DIR, "skills"), *glob.glob(os.path.join(glob.escape(CLAUDE_DIR), "skills", "synced", "*")),
                    os.path.join(COPILOT_DIR, "skills"), os.path.join(home, ".agents", "skills")):
         yield folder, False
@@ -227,7 +229,8 @@ def find_skills(cwd=""):
             name = fields.get("name") or os.path.basename(os.path.dirname(path))
             if re.match(r"^[\w.:-]{1,80}$", name) and name not in found:
                 found[name] = {"name": name, "description": " ".join(fields.get("description", "").split())[:300],
-                               "file": path, "folder": os.path.dirname(path), "project": project}
+                               "file": path, "folder": os.path.dirname(path), "project": project,
+                               "own": folder == os.path.join(BASE, "local", "skills")}
     return found
 
 
@@ -1082,7 +1085,7 @@ def catalog(provider, cwd, choices, report=None):
     elif local:
         groups.append({"title": "Skills", "items": [
             item("skill:" + ("./" if s["project"] else "") + name, name + (" (this project)" if s["project"] else ""),
-                 s["description"], default=False, tokens=(len(name) + len(s["description"])) // 4 + 4)
+                 s["description"], default=s["own"], tokens=(len(name) + len(s["description"])) // 4 + 4)
             for name, s in sorted(skills.items())]})
     if provider != "claude":
         groups.append({"title": "Copilot extensions", "items": [

@@ -60,11 +60,10 @@ Windows has no tmux, so sessions started from the app run in a small background 
 It exits on its own once it has no sessions left. On Windows, **Open in terminal** ends the copy in
 the app and resumes the session by id in a console window. Desktop notifications aren't built yet.
 
-**Notification area icon:** on Windows the app keeps an icon beside the clock. Click it to open the window (or
-bring the open one forward); right-click for **Open** and **Quit**. Its tooltip says how many sessions are live
-and how many need you. Closing the window doesn't end the app: it carries on in the background, delivering
-queued messages, until you choose **Quit**. That is also the way to be sure an update has taken effect: Quit,
-then open it again. If there is no notification area, the window is the app, as before.
+**Tray icon:** the app keeps an icon in the tray (the notification area on Windows). Click it to open the window;
+right-click for **Open**, **Restart** and **Quit**. Closing the window doesn't end the app: it carries on in the
+background, delivering queued messages, until you choose **Quit**. On Linux the icon needs a desktop with a tray,
+such as KDE Plasma, and PyGObject. Without a tray, the window is the app, as before.
 
 **Terminal to app:** `--setup` adds a `/to-app` skill. Typed in a terminal session, it runs
 `claude-monitor --adopt`, which waits for the turn to end, closes the terminal copy and resumes the
@@ -79,6 +78,62 @@ installing: you see what each one is doing, when it is waiting for a permission,
 its model, context and mode, the conversation, the files it changed, its subagents, and any command it left
 running in the background. `copilot` must be on your PATH to start or resume sessions from the app. Copilot's
 log format and screen are internal, so fields may go blank after an update.
+
+**Use one computer's model from another** (say, a desktop's model from a work laptop). In **New session**, with
+**Local model** chosen, open **Models over your network**. On the computer with the model, press **Share this computer's
+models**. On the other, press **Find computers sharing models** and **Connect**. A request then appears at the top of
+the sharing computer's window with a 6-digit code: check it matches and press **Allow**. No key to copy. If it isn't
+found (another network or a VPN), pair by its address instead.
+Only the model runs on the sharing computer: the session, its files and its commands stay where you started it.
+What is sent, including file contents the model reads, **isn't encrypted**, so use it only on a network you trust. Off
+until you turn it on; the sharing computer must have Bullpen running, and allow port 8790 through its firewall.
+
+**Permission prompts are explained.** Under a prompt Bullpen shows, **What it would do** says what the action is
+trying to do, in a line, and adds a warning only for something to be careful of. By default it's written by a **second, fresh
+instance from the same provider**: that provider's cheapest model for Claude (Haiku) or Copilot, or the same model for
+a local session. It hasn't seen the asking session's reasoning; if it can't
+be had, by a local model, never by another subscription. A local session's explanation needs the model's one slot, so
+its next reply may have to read the conversation again. Or choose there: **Any available** (Claude
+Haiku, then GitHub Copilot, then a local model, whichever is available first), one of those first with the others as
+fallbacks, **Local model only** (the command never leaves your computer or your own network), or **Off**. Claude and
+Copilot use your allowance and are sent the command or change being asked about, including a local session's. It's a
+guide, not a check: it can be wrong, and **Allow** and **Deny** never wait for it.
+
+**A review gives a verdict**, shown as **Pass** or **Fail**: for a fail, what would need to change to pass, with
+examples; then minor points that don't block it (unused code, simpler or newer ways of writing things), and what it
+checked. The verdict is the reviewer's opinion.
+
+**Copilot's model** is picked in New session: your saved default, Auto (or its efficiency, balance or intelligence
+tier), any model GitHub lists for the CLI, or an id you type; and an effort level. For **Copilot Fusion**, type `/model`
+in the session and pick it there, as GitHub documents no way to ask for it when starting.
+
+**Search past conversations** with the box by **Previous sessions**: it looks through what was said in Claude,
+Copilot and local sessions on this computer (not tools' output), newest first. Results in that list can be resumed.
+
+**A task in its own worktree:** tick **In its own git worktree** in New session, and the session works on a new branch
+`bullpen/<name>` in a folder beside the project, so two sessions don't overwrite each other. Bullpen never removes
+it: merge the branch, then `git worktree remove` it. Once it's removed, Bullpen offers to start a session in the
+project's own folder, for Claude, Copilot and local sessions alike, and ends the old one once the new one starts.
+
+**Second opinion:** **Review** on an open session has Claude, Copilot or a local model look over that folder's
+changes, as a pull request would show them: everything committed on the branch since it left the main branch, and
+what isn't committed yet (on the main branch itself, what isn't pushed). You see which files would be sent first. The reviewer also gets the names in the project's top
+folder, how git treats each (tracked, untracked or ignored) and the `.gitignore`, but no other file's contents. Claude and Copilot reviews send them off the computer and
+use your allowance; nothing is changed, and nothing runs unless you press it. You pick the model (and Claude's effort
+level), or which local model. Reviews are listed in the session's **Reviews** tab, where **Send to this session** passes
+one back for it to work on, after you confirm. Every reviewer reads the
+project itself, and may run only the build and test commands listed in the Review window (remembered per project).
+Copilot's limits go by program and subcommand (`dotnet run` with any arguments), and it isn't given `python`, `node`
+or shell commands.
+It works in a throwaway copy without ignored or hidden files, so your project isn't changed, but those
+commands run the code under review as you, which the copy doesn't confine. Long changes are left out file by file, and
+you're told which; the review's words never approve a change or a command there. Each
+review folds away. A later review is given the earlier ones, says which of their points are now fixed, and compares
+from the same commit as the first, so fixes you've committed since are still seen.
+**Send its reply to the reviewer** puts the session's answer (which you can edit first) back to the same reviewer, which
+says for each disputed point whether it drops it or still sees a problem. Each step happens only when you press it, and
+neither is offered while the session is working or waiting for you. Only the latest review offers a step, and only its
+next one: send it, then send the reply back.
 
 **Usage** is shown in the session you have open, not in the bar at the top: a Claude session shows the
 account's 5-hour and 7-day limits, and a Copilot session shows what it has used itself (AI credits, requests,
@@ -146,20 +201,79 @@ Listing the folder (`dir`, `ls`) never asks.
 **llama.cpp settings** are in the New session window under Local model, or `/llama` in a session: context size,
 layers on the graphics card (`-ngl`), mixture-of-experts layers kept in main memory (`--n-cpu-moe`), threads (`-t`)
 and how long a model stays loaded. Empty or `auto` leaves it to llama.cpp. They apply to every local model, from
-the next time one loads.
+the next time one loads. **Temperature** (0 to 2, 0.2 if not set) and **reasoning** (off if
+not set; `on`, or `low`, `medium` or `high` for models that take a level) apply from the next message. A model that
+can't reason ignores that setting; what one does reason shows folded in the chat. All of these are saved, so new
+sessions use them too, e.g. `/llama temperature 0.7`. **Longest reply** (`/llama reply_tokens 8192`,
+2048 if not set) also applies from the next message. A reply shares the context with the conversation, so a long
+limit may need a larger context.
 
 **Commands** change a running session. Type `/` in the reply box for the list: `/permissions`, `/plan`,
 `/allow-all`, `/model`, `/rename`, `/compact`, `/clear` and `/help`. Permissions can be changed while it's working;
 the model, `/compact` and `/clear` wait until it's idle.
 
+- **Project instructions:** if the session's folder has an `AGENTS.md` (or else a `CLAUDE.md`), the model is given
+  it (up to 4,000 characters). It can't allow anything you'd be asked about, and the model changing it is always
+  shown to you first, in every permission level.
+- **Edits** still need the old text to be in the file exactly once, but curly quotes, long dashes, unusual spaces and
+  trailing spaces are forgiven. Indentation isn't.
+- **Reading** a long file gives about a tenth of the context at a time.
+- **Memory:** the model can offer to remember a short fact. You're always asked first, in every permission level,
+  and shown the exact words and where they'll apply: **this project only**, or **every project** (such as how to
+  switch GitHub accounts). The notes are plain text you can edit or delete, in `~/.claude/monitor/local/memory.md`
+  (every project) and `~/.claude/monitor/local/memory/` (one file a project); `/memory` shows both.
+- **Skills:** instructions you write for particular tasks, each in `~/.claude/monitor/local/skills/<name>/SKILL.md`
+  (a `description:` line at the top says what it's for). The model is told their names and descriptions, and reads
+  one only when a task calls for it. Nothing is downloaded; `/skills` lists them. Up to 20.
+- **Tests:** `/tests YOUR TEST COMMAND` (off until you set it; `/tests off` stops it) runs that command after the
+  model changes files, and sends failures back to it, up to twice for a message. You're asked to allow it exactly as
+  for any command. Existing test files it changed with its editing tools are pointed out; changes made by commands
+  it runs aren't detected.
+- **No web:** `/web off` stops every local session opening pages or searching (`/web on` allows it again). Without it,
+  a session can open an address it has, asking first as its permission level says. A command you allow can still use
+  the network either way.
+- **Web search:** off until you give it your own [SearXNG](https://docs.searxng.org) server, with
+  `/websearch http://ADDRESS:PORT` (`/websearch off` stops it; it's `search_url` in
+  `~/.claude/monitor/local/settings.json`). The server must allow the `json` format. Your queries go to it, and from
+  it to the search engines it uses. A session asks before its first search, and opening a result asks as any website does.
+- **Scheduled check-ins:** `/schedule 2h WHAT TO CHECK` (`30m`, `2h`, `1d`; at least 15 minutes) runs that task on a
+  timer, with this session's folder and model. `/schedule` lists them and `/schedule off NUMBER` removes one. Each
+  run is a new **Plan only** session, and anything needing your approval waits for you. A run is skipped if a local
+  session is working or waiting, or the graphics card is busy (read on Linux for AMD cards, and from `nvidia-smi`;
+  other cards aren't checked). They run only while Bullpen is running. Only you can add one.
+- **Settings are kept:** what you set with `/llama` and `/rounds` is saved and applies to every local session, now
+  and later. `/reset` puts them back to their defaults, and so does llama.cpp crashing (the message says what they
+  were). Model folders, web, search and sharing settings are left as they are.
+- **Tool limit:** a message can use tools up to 100 times, then it stops; send "continue" to carry on. `/rounds 200`
+  changes it (10 to 1000, or `auto`).
+- **Same error, different tries:** if commands that differ keep giving the same error (even with a pipe making them
+  report success), the model is told after 3, and loses its tools after 5. Changing a file starts the count again.
+- **Loops:** a model that goes on repeating a request after being refused three times loses its tools for that reply,
+  and has to answer with what it has.
+- **Questions:** when what you want is unclear, it can stop and ask, with likely answers as buttons. Type your own in
+  the reply box. An answer never approves a change or a command.
+- **Undo:** **Undo last changes** (or `/undo`) puts back the files that the last message's edits changed, and can be
+  repeated for earlier ones (up to 20). A file changed since is left alone. What commands changed isn't undone.
+- **Side questions:** `/btw QUESTION` is answered from the conversation so far, without tools, and neither it nor the
+  answer becomes part of it. While it's working, it's answered between steps.
+- **Goal:** `/goal TEXT` keeps one objective in the model's instructions, so it survives summaries. `/goal off` clears
+  it. A goal never approves a change or a command.
 - Its file tools can't leave the folders you've allowed, including through links that point out of them, or change
   anything in `.git`.
 - **A command you allow is not confined:** it runs as you, and can do anything you can, including using the network.
   Read it before allowing it. It's stopped after 10 minutes, or when you press **Interrupt**.
 - Files it changes are listed in the **Files** tab. Windows opened by its commands show in the live view.
-- **Plain text files** can be attached (up to 20,000 characters a message). Pictures, PDFs and Office documents
-  can't. Attached text never approves anything.
-- A message sent while it's busy **waits its turn**, and can be removed until then.
+- **Pictures** can be attached when the model can see: put its vision file (`mmproj`) beside it, named after it, such
+  as `mmproj-Qwen3.8-27B-F16.gguf` for `Qwen3.8-27B-UD-Q4_K_M.gguf`. It's used from the next time the model loads and
+  needs that much more memory. The latest 3 pictures are given to the model; each takes context, and a summary doesn't
+  keep them.
+- **Documents and text files** can be attached: code and other plain text, PDF, Word, Excel, PowerPoint and
+  OpenDocument. Their text is taken out on your computer (no macros run, nothing is uploaded elsewhere). Long ones
+  send only their start, and the model reads on from a saved copy. PDFs need `pdftotext` (Poppler), which Windows
+  doesn't come with; a PDF of scanned pages sends its first 3 pages as pictures, if the model can see. Audio and video
+  can't be sent. When the context fills, pictures the model has already replied about are dropped first.
+- A message sent while it's busy **steers it**: it's handed over after the current step's tools finish, or starts
+  the next turn if there are none. It can be removed until then.
 
 - **The model** is a `.gguf` file you already have. Bullpen lists those in LM Studio's download folders, in
   `~/.claude/monitor/local/models`, and in any folders listed as `model_folders` in
@@ -169,7 +283,7 @@ the model, `/compact` and `/clear` wait until it's idle.
   and checks each file against a known checksum: the CUDA build on Windows with an NVIDIA GPU (about 0.7 GB),
   otherwise the Vulkan build (about 40 MB). Only the computer running Bullpen can start that download. To use
   your own, set `llama_server` in `settings.json` to its path.
-- **Memory:** sessions share one loaded model, one at a time. Bullpen checks there's enough free memory before
+- **Memory:** sessions share one loaded model, one at a time. Bullpen checks there's enough free memory (main memory and graphics card together) before
   loading it, and unloads it 5 minutes after the last request finishes (including while a session waits for your
   approval), so a message after that loads it again. `keep_loaded_seconds` in `settings.json` changes how long. The server listens on `127.0.0.1` only, with a new key
   each time.

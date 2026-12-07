@@ -9,6 +9,8 @@ same key and streams replies the same way. What it replies depends on the last m
   "loop"                       asks to list the files again and again
   "call NAME JSON"             asks for that tool with those arguments
   "offered"                    names the tools it was offered
+  "mute"                       only ever reasons, and replies with nothing
+  "mumble"                     does that once, then answers when told
   anything else                "You said: ..."
 """
 import http.server
@@ -56,6 +58,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send({"content": "Thinking it over "})
             time.sleep(60)
             return
+        told = str(last.get("content", "")).startswith("(Note from Bullpen: your last reply held no answer")
+        if asked == "mute" or told and any(m.get("content") == "mute" for m in request["messages"]) or asked == "mumble":
+            self.send({"reasoning_content": "hmm"})
+            return self.finish("stop")
         if asked == "loop":
             self.call("list_files", {})
         elif asked.startswith(("write ", "w ")) and last["role"] == "user":

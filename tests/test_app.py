@@ -54,6 +54,7 @@ def load(path, name):
 
 CONFIG = tempfile.mkdtemp(prefix="claude-sessions-test-")
 os.environ["CLAUDE_CONFIG_DIR"] = CONFIG
+os.environ["CLAUDE_SESSIONS_NO_TRAY"] = "1"  # No icons on the real desktop from tests.
 os.environ["CLAUDE_SESSIONS_NO_MENU"] = "1"  # Setup runs in tests must leave the real applications menu alone.
 os.environ["COPILOT_HOME"] = tempfile.mkdtemp(prefix="copilot-sessions-test-")  # So no test sees the real Copilot sessions.
 os.environ["CLAUDE_SESSIONS_TMUX_SOCKET"] = "claude-sessions-test-" + secrets.token_hex(4)
@@ -2619,6 +2620,34 @@ class LocalSessionTests(unittest.TestCase):
         self.assertTrue(events, local.read_events(local.events_path(session_id)))
         return events
 
+    def test_an_empty_reply_is_asked_for_again_and_its_thinking_kept(self):
+        session_id = self.start("mumble")
+        events = self.ended_with(session_id, "assistant")
+        self.assertEqual([e["type"] for e in events], ["session", "user", "empty", "assistant"])
+        self.assertEqual((events[2]["thinking"], events[2]["again"]), ("hmm", True))
+        self.assertTrue(self.monitor.current(session_id))
+        roles = [m["role"] for m in self.monitor.history(session_id)["messages"]]
+        self.assertIn("thinking", roles)
+
+    def test_send_now_stops_the_turn_and_takes_that_message_next(self):
+        session_id = self.start("slow")
+        self.assertTrue(wait_for(lambda: (local.agent_state(session_id) or {}).get("state") == "working", 30))
+        local.post(session_id, "message", text="first")
+        local.post(session_id, "message", text="second")
+        self.assertTrue(self.monitor.current(session_id))
+        wanted = local.queued(session_id)[1]["id"]
+        ok, message = app.send_queued_now(self.monitor, {"id": session_id, "item": wanted})
+        self.assertTrue(ok, message)
+        events = self.ended_with(session_id, "assistant", turns=2)
+        self.assertEqual([e["text"] for e in events if e["type"] == "user"], ["slow", "second", "first"])
+        self.assertIn("stopped", [e["type"] for e in events])
+
+    def test_two_empty_replies_running_are_an_error(self):
+        session_id = self.start("mute")
+        events = self.ended_with(session_id, "error")
+        self.assertEqual([e["type"] for e in events], ["session", "user", "empty", "empty", "error"])
+        self.assertIn("twice running", events[-1]["message"])
+
     def test_it_reads_a_file_answers_and_shows_in_the_app(self):
         session_id = self.start("read settings.py")
         events = self.ended_with(session_id, "assistant")
@@ -2635,6 +2664,11 @@ class LocalSessionTests(unittest.TestCase):
         self.assertIn("MAX_RETRIES", self.monitor.tool_details(session_id, row["id"])["result"])
         self.assertEqual(self.monitor.context_usage(session_id)["window"], app.format_tokens(local.CONTEXT_TOKENS))
         self.assertIn("clear", [c["name"] for c in self.monitor.commands(session_id)])
+        self.monitor.invalidate()
+        self.assertTrue(app.send_reply(self.monitor, {"id": session_id, "text": "/help"})[0])
+        listed = self.monitor.history(session_id)["commands"]
+        self.assertEqual(listed[-1]["command"], "/help")
+        self.assertIn("/llama", listed[-1]["output"])
 
     def asked(self, session_id):
         """The session once it's waiting to be allowed something."""
@@ -2826,6 +2860,26 @@ class LocalSessionTests(unittest.TestCase):
         with self.assertRaises(local.Refused):
             local.fetch_page(f"http://127.0.0.1:{server.server_port}/page", lambda url, site: False)
 
+    def test_temperature_and_reasoning(self):
+        folder = tempfile.mkdtemp(dir=CONFIG)
+        with mock.patch.object(local, "SETTINGS_FILE", os.path.join(folder, "settings.json")), mock.patch.object(local, "BASE", folder):
+            self.assertEqual(local.reply_options(), {"temperature": 0.2, "max_tokens": local.REPLY_TOKENS,
+                                                     "chat_template_kwargs": {"enable_thinking": False}})
+            self.assertIn("from the next message", local.save_llama({"temperature": "0.7", "reasoning": "High"})[1])
+            options = local.reply_options()
+            self.assertEqual((options["temperature"], options["chat_template_kwargs"]),
+                             (0.7, {"enable_thinking": True, "reasoning_effort": "high"}))
+            self.assertGreater(options["max_tokens"], local.REPLY_TOKENS)
+            for bad in ({"temperature": "3"}, {"temperature": "warm"}, {"temperature": "-1"}, {"reasoning": "lots"}):
+                self.assertFalse(local.save_llama(bad)[0], bad)
+            self.assertTrue(local.save_llama({"reply_tokens": "16000"})[0])
+            self.assertEqual(local.reply_options()["max_tokens"], 16000)  # Used as given, reasoning or not.
+            for bad in ({"reply_tokens": "10"}, {"reply_tokens": "lots"}, {"reply_tokens": "999999"}):
+                self.assertFalse(local.save_llama(bad)[0], bad)
+            self.assertTrue(local.save_llama({"reply_tokens": "auto"})[0])
+            self.assertTrue(local.save_llama({"temperature": "auto", "reasoning": ""})[0])
+            self.assertEqual(local.reply_options()["temperature"], 0.2)
+
     def test_llama_settings_are_checked_saved_and_passed_on(self):
         saved = local.read_json(local.SETTINGS_FILE, {})
         self.addCleanup(local.write_json, local.SETTINGS_FILE, saved)
@@ -2896,7 +2950,7 @@ class LocalSessionTests(unittest.TestCase):
         self.assertEqual(session["attention"]["message"], "Use add from calc")
         self.answer(session, "allow")
         self.assertEqual(self.results(session_id, 3)[-1], "5")
-        app.send_reply(self.monitor, {"id": session_id, "text": 'call use_skill {"name": "greet"}'})
+        app.send_reply(self.monitor, {"id": session_id, "text": 'call use_skill {"skill": "greet"}'})
         self.assertIn("Always say ahoy.", self.results(session_id, 4)[-1])
         app.send_reply(self.monitor, {"id": session_id, "text": 'call run_command {"command": "echo no"}'})
         self.assertEqual(self.results(session_id, 5)[-1], "run_command is switched off for this session.")
@@ -2955,9 +3009,11 @@ class LocalSessionTests(unittest.TestCase):
         session_id = self.start("full")
         self.assertIn("as long as the model can take", self.ended_with(session_id, "error")[-1]["message"])
         app.send_reply(self.monitor, {"id": session_id, "text": "loop"})
-        events = self.ended_with(session_id, "error", turns=2)
-        self.assertIn("without answering", events[-1]["message"])
+        self.assertTrue(wait_for(lambda: [e for e in local.read_events(local.events_path(session_id))[-1:]
+                                          if e["type"] == "assistant" and not e["calls"]], 20))
+        events = local.read_events(local.events_path(session_id))
         self.assertEqual(sum(e["type"] == "tool" and not e["failed"] for e in events), 2)  # Then it's told it has asked already.
+        self.assertEqual(sum(e["type"] == "tool" and e["failed"] for e in events), 3)  # And then its tools are taken away.
 
     def test_if_the_model_server_dies_the_session_says_so_and_carries_on(self):
         session_id = self.start("slow")
@@ -3456,7 +3512,7 @@ class LocalBundleTests(unittest.TestCase):
         shutil.copy(SOURCE, copy)
         subprocess.run([sys.executable, os.path.join(ROOT, ".github", "bundle_local.py"), copy,
                         os.path.join(ROOT, "bullpen_tools.py"), os.path.join(ROOT, "bullpen_local.py")], check=True, capture_output=True)
-        code = ("import importlib.machinery as m, sys; a = m.SourceFileLoader('x', sys.argv[1]).load_module(); "
+        code = ("import importlib.machinery as m, sys; import importlib.util as u; l = m.SourceFileLoader('x', sys.argv[1]); a = u.module_from_spec(u.spec_from_loader('x', l)); sys.modules['x'] = a; l.exec_module(a); "
                 "print(a.bullpen_local.TOOLS[0]['function']['name'], len(a.own_files()))")
         done = subprocess.run([sys.executable, "-W", "ignore", "-c", code, copy], cwd=folder, capture_output=True, text=True)
         self.assertEqual(done.stdout.split(), ["list_files", "1"], done.stderr)
@@ -5003,10 +5059,18 @@ class CopilotStartOptionTests(unittest.TestCase):
         _, command = self.start(model="gpt-5.6-luna")
         self.assertEqual(command[command.index("--model") + 1], "gpt-5.6-luna")
 
-    def test_auto_and_nothing_leave_the_choice_to_copilot(self):
-        for model in ("", "auto"):
-            _, command = self.start(model=model)
-            self.assertNotIn("--model", command)
+    def test_nothing_leaves_the_saved_default_and_auto_is_asked_for(self):
+        _, command = self.start(model="")
+        self.assertNotIn("--model", command)
+        _, command = self.start(model="auto")
+        self.assertEqual(command[command.index("--model") + 1], "auto")
+
+    def test_effort_is_passed_on_and_checked(self):
+        _, command = self.start(effort="high")
+        self.assertIn("--effort=high", command)
+        for request in ({"effort": "huge"}, {"model": "auto:fastest"}):
+            result, command = self.start(**request)
+            self.assertEqual((result[0], command), (False, None), request)
 
     def test_a_local_models_id_is_allowed_and_nothing_a_command_line_could_misread(self):
         _, command = self.start(model="hf.co/mmnga/Qwen3-4B-Thinking-2507-gguf:Q4_K_M")
@@ -5712,8 +5776,7 @@ class AppWindowTests(unittest.TestCase):
 
 class TrayWithoutWindowsTests(unittest.TestCase):
     @unittest.skipIf(WINDOWS, "this is for the other systems")
-    def test_there_is_no_icon_elsewhere_and_nothing_breaks(self):
-        self.assertIsNone(app.Tray)
+    def test_there_are_no_windows_to_handle_elsewhere_and_nothing_breaks(self):
         self.assertFalse(app.focus_app_window())
         self.assertIsNone(app.close_app_windows())
 
@@ -6230,3 +6293,1141 @@ class DroppedSlashTests(unittest.TestCase):
             with self.assertRaises(app.bullpen_local.Refused) as refused:
                 call()
             self.assertIn(f"no/such.py (looked for {full})", str(refused.exception))
+
+    def test_a_search_cut_short_says_so_first(self):
+        with open(os.path.join(self.root, "code", "b.py"), "w") as handle:
+            handle.write("y")
+        with mock.patch.object(app.bullpen_local, "MAX_SEARCH_FILES", 1):
+            result = self.files.search("zzz")
+        self.assertTrue(result.startswith("INCOMPLETE SEARCH: it stopped after 1 files"), result)
+        self.assertNotIn("No matches", result)
+
+
+class LocalClearTests(unittest.TestCase):
+    def test_clear_starts_the_chat_again(self):
+        path = os.path.join(tempfile.mkdtemp(dir=CONFIG), "events.jsonl")
+        with open(path, "w") as handle:
+            for event in ({"type": "user", "text": "old"}, {"type": "assistant", "text": "older reply"}, {"type": "clear"},
+                          {"type": "user", "text": "new"}):
+                handle.write(json.dumps(event) + "\n")
+        history = app.LocalHistoryReader(path)
+        history.poll()
+        self.assertEqual([m["text"] for m in history.messages], ["Conversation cleared", "new"])
+
+
+class LocalContextShownTests(unittest.TestCase):
+    """The header's context figure follows a changed setting and /clear, without waiting for a reply."""
+
+    def test_a_changed_setting_is_the_window_until_the_model_says_otherwise(self):
+        local = app.bullpen_local
+        folder = tempfile.mkdtemp(dir=CONFIG)
+        with mock.patch.object(local, "SETTINGS_FILE", os.path.join(folder, "settings.json")), \
+                mock.patch.object(local, "SERVER_FILE", os.path.join(folder, "server.json")):
+            local.write_json(local.SETTINGS_FILE, {"context": 32000})
+            self.assertEqual(local.context_window("m"), 32000)  # Not loaded: what it will load with.
+            local.write_json(local.SERVER_FILE, {"beat": time.time(), "ready": True, "model": "m", "context": 16384})
+            self.assertEqual(local.context_window("m"), 16384)  # Still running as it was loaded.
+            self.assertEqual(local.context_window("other"), 32000)
+
+    def test_clear_empties_the_count(self):
+        path = os.path.join(tempfile.mkdtemp(dir=CONFIG), "events.jsonl")
+        with open(path, "w") as handle:
+            handle.write(json.dumps({"type": "assistant", "text": "x", "context": 5000, "contextLimit": 16384}) + "\n")
+            handle.write(json.dumps({"type": "clear"}) + "\n")
+        transcript = app.LocalTranscript("s", path)
+        transcript.poll()
+        self.assertEqual((transcript.context, transcript.context_percent), (0, None))
+
+
+class SearchFirstTests(unittest.TestCase):
+    """Local models are steered to search, and a summary keeps what was already read."""
+
+    def test_a_long_file_suggests_search_and_a_single_file_can_be_searched(self):
+        folder = tempfile.mkdtemp(dir=CONFIG)
+        with open(os.path.join(folder, "long.py"), "w") as handle:
+            handle.write("".join(f"value_{n} = {n}  # filler filler filler filler\n" for n in range(3000)))
+        files = app.bullpen_local.Files(folder)
+        self.assertIn("search this file for its name", files.read_file("long.py"))
+        self.assertIn("long.py:2501:", files.search("value_2500 ", "long.py"))
+        self.assertIn("use search first", app.bullpen_local.SYSTEM_PROMPT)
+
+    def test_what_was_read_since_the_latest_message(self):
+        def read(call, path, first, last, **extra):
+            return [{"type": "assistant", "calls": [{"id": call, "name": "read_file", "arguments": json.dumps({"path": path})}]},
+                    {"type": "tool", "id": call, "result": f"{first}: a\n{last}: b\n(more)", **extra}]
+        events = [{"type": "user", "text": "old"}, *read("0", "old.py", 1, 9), {"type": "user", "text": "find it"},
+                  *read("1", "a.py", 1, 100), *read("2", "a.py", 101, 200), *read("3", "a.py", 500, 600), *read("4", "b.py", 1, 2, failed=True)]
+        note = app.bullpen_local.read_so_far(events)
+        self.assertIn("- a.py: lines 1-200, 500-600", note)
+        self.assertNotIn("old.py", note)
+        self.assertNotIn("b.py", note)
+        self.assertEqual(app.bullpen_local.read_so_far([{"type": "user", "text": "x"}]), "")
+
+
+@unittest.skipIf(WINDOWS, "the Windows icon has tests of its own")
+class LinuxTrayMenuTests(unittest.TestCase):
+    def test_the_menu_and_what_its_entries_do(self):
+        done = []
+        tray = app.Tray(lambda: "2 live", lambda: {"version": "9.9.9"}, lambda: done.append("open"),
+                        lambda: done.append("quit"), lambda: done.append("restart"))
+        self.assertEqual([label for _, label in tray.items()],
+                         [f"Open {app.TRAY_TITLE}", "Update to 9.9.9: open to install", "", "Restart", "Quit"])
+        for command in (tray.RESTART, tray.QUIT, tray.OPEN, 9):
+            tray.command(command)
+        self.assertTrue(wait_for(lambda: sorted(done) == ["open", "quit", "restart"], 5), done)
+
+
+class ModelMemoryTests(unittest.TestCase):
+    """A model fits if main memory and the graphics card hold it between them."""
+
+    GB = 1024 ** 3
+
+    def setUp(self):
+        self.local = app.bullpen_local
+        self.folder = tempfile.mkdtemp(dir=CONFIG)
+        self.sizes, real = {}, os.path.getsize
+        # Sizes are made up: a file this long isn't sparse on Windows, and fills the build machine's disk.
+        patcher = mock.patch.object(os.path, "getsize", lambda path: self.sizes[path] if path in self.sizes else real(path))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def model(self, name, size):
+        path = os.path.join(self.folder, name)
+        with open(path, "wb"):
+            pass
+        self.sizes[path] = size
+        return path
+
+    def check(self, path, main, graphics, layers=None):
+        with mock.patch.object(self.local, "free_memory", lambda: main), mock.patch.object(self.local, "free_gpu_memory", lambda: graphics), \
+                mock.patch.object(self.local, "llama_values", lambda: {"gpu_layers": layers}):
+            return self.local.memory_problem(path)
+
+    def test_graphics_memory_counts_unless_no_layers_go_there(self):
+        path = self.model("big.gguf", 40 * self.GB)
+        self.assertEqual(self.check(path, 20 * self.GB, 22 * self.GB), "")
+        self.assertIn("on the graphics card", self.check(path, 10 * self.GB, 22 * self.GB))
+        self.assertIn("isn't enough", self.check(path, 20 * self.GB, 22 * self.GB, layers=0))
+
+    def test_every_part_of_a_split_model_is_counted(self):
+        first = self.model("m-00001-of-00002.gguf", 10 * self.GB)
+        self.assertIn("one of its parts", self.check(first, 99 * self.GB, 0))
+        self.model("m-00002-of-00002.gguf", 15 * self.GB)
+        self.assertEqual(self.local.model_size(first), 25 * self.GB)
+        self.assertIn("isn't enough", self.check(first, 20 * self.GB, 0))
+
+    @unittest.skipIf(WINDOWS, "reads /sys")
+    def test_reading_the_cards(self):
+        for card, total, used in (("card1", 24, 2), ("card2", 1, 0)):  # The second is a built-in GPU's slice.
+            device = os.path.join(self.folder, card, "device")
+            os.makedirs(device)
+            for name, value in (("mem_info_vram_total", total), ("mem_info_vram_used", used)):
+                with open(os.path.join(device, name), "w") as handle:
+                    handle.write(str(value * self.GB))
+        with mock.patch.object(self.local, "GPU_SYSFS", self.folder), mock.patch.object(self.local.shutil, "which", lambda name: None):
+            self.assertEqual(self.local.free_gpu_memory(), 22 * self.GB)
+
+
+class ForgivingEditTests(unittest.TestCase):
+    def setUp(self):
+        self.local = app.bullpen_local
+        self.root = os.path.realpath(tempfile.mkdtemp(dir=CONFIG))
+        self.files = self.local.Files(self.root)
+
+    def put(self, name, text):
+        with open(os.path.join(self.root, name), "wb") as handle:
+            handle.write(text.encode("utf-8"))
+
+    def test_lookalikes_and_trailing_spaces_are_forgiven_and_the_rest_kept(self):
+        self.put("a.py", "x = 1\r\nsay(\u201chello\u201d)   \r\ny = 2\r\n")
+        _, before, after = self.files.plan_edit("a.py", 'say("hello")\n', 'say("bye")\n')
+        self.assertEqual(after, 'x = 1\r\nsay("bye")\r\ny = 2\r\n')
+        _, _, after = self.files.plan_edit("a.py", 'say("hello")', 'say("bye")')
+        self.assertEqual(after, 'x = 1\r\nsay("bye")\r\ny = 2\r\n')
+
+    def test_indentation_and_two_matches_are_not(self):
+        self.put("b.py", "def f():\n    return 1\n")
+        with self.assertRaisesRegex(self.local.Refused, "line 2, and it is indented by 4 characters, and yours by 1"):
+            self.files.plan_edit("b.py", "\treturn 1", "\treturn 2")
+        self.put("c.py", "a = \u2019x\u2019\na = \u2019x\u2019\n")
+        with self.assertRaisesRegex(self.local.Refused, "appears 0 times"):
+            self.files.plan_edit("c.py", "a = 'x'", "a = 'y'")
+
+    def test_a_read_page_grows_with_the_context(self):
+        self.assertEqual([self.local.page_size(c) for c in (8192, 32000, 200000)], [6000, 11200, self.local.MAX_PAGE])
+        self.put("long.txt", "".join(f"line {n} " + "x" * 40 + "\n" for n in range(2000)))
+        big = self.local.Files(self.root, page=11200)
+        result, failed = self.local.run_tool(big, "read_file", json.dumps({"path": "long.txt"}))
+        self.assertFalse(failed)
+        self.assertTrue(8000 < len(result) <= 11200, len(result))
+        self.assertIn("read on with start_line=", result)
+
+
+class ProjectInstructionTests(unittest.TestCase):
+    def test_agents_first_then_claude_and_kept_short(self):
+        local = app.bullpen_local
+        root = tempfile.mkdtemp(dir=CONFIG)
+        self.assertEqual(local.project_instructions(root), "")
+        with open(os.path.join(root, "CLAUDE.md"), "w") as handle:
+            handle.write("Use tabs.")
+        self.assertIn("from CLAUDE.md", local.project_instructions(root))
+        with open(os.path.join(root, "AGENTS.md"), "w") as handle:
+            handle.write("Be brief. " * 2000)
+        found = local.project_instructions(root)
+        self.assertIn("from AGENTS.md", found)
+        self.assertLess(len(found), local.MAX_INSTRUCTIONS + 500)
+        self.assertIn("Cut short", found)
+
+    @unittest.skipIf(WINDOWS, "needs links")
+    def test_a_link_out_of_the_project_is_not_followed(self):
+        root, outside = tempfile.mkdtemp(dir=CONFIG), tempfile.mkdtemp(dir=CONFIG)
+        with open(os.path.join(outside, "secret"), "w") as handle:
+            handle.write("secret")
+        os.symlink(os.path.join(outside, "secret"), os.path.join(root, "AGENTS.md"))
+        self.assertEqual(app.bullpen_local.project_instructions(root), "")
+
+
+class LocalMemoryTests(unittest.TestCase):
+    """Facts kept between local sessions: only ever added once the user has seen and allowed the words."""
+
+    def setUp(self):
+        self.local = app.bullpen_local
+        folder = tempfile.mkdtemp(dir=CONFIG)
+        for name, value in (("BASE", folder), ("MEMORY_FILE", os.path.join(folder, "memory.md")),
+                            ("PROJECT_MEMORY_DIR", os.path.join(folder, "memory"))):
+            patcher = mock.patch.object(self.local, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.asked = []
+        self.project, self.other = tempfile.mkdtemp(dir=CONFIG), tempfile.mkdtemp(dir=CONFIG)
+
+    def remember(self, fact, scope="all", mode="all", answer=True):
+        agent = types.SimpleNamespace(mode=mode, about={"cwd": self.project},
+                                      allowed=lambda line, detail: self.asked.append((line, detail)) or answer)
+        return self.local.Agent.remember_fact(agent, json.dumps({"fact": fact, "scope": scope}))
+
+    def test_always_asked_and_only_kept_when_allowed(self):
+        self.assertTrue(self.remember("Likes  tabs.\n", answer=False)["failed"])
+        self.assertEqual((self.local.read_memory(), [d for _, d in self.asked]), ("", ["Likes tabs."]))
+        self.assertFalse(self.remember("Likes tabs.")["failed"])  # Asked even when everything is allowed.
+        self.remember("Likes tabs.")
+        self.assertEqual((self.local.read_memory(), len(self.asked)), ("- Likes tabs.\n", 2))
+
+    def test_a_projects_fact_stays_with_that_project(self):
+        self.remember("Run make test.", scope="project")
+        self.remember("Use gh auth switch.", scope="all")
+        self.assertIn("this project only", self.asked[0][0])
+        self.assertIn("any folder", self.asked[1][0])
+        here, there = self.local.memory_notes(self.project), self.local.memory_notes(self.other)
+        self.assertIn("Run make test.", here)
+        self.assertNotIn("Run make test.", there)
+        self.assertIn("gh auth switch", here)
+        self.assertIn("gh auth switch", there)
+
+    def test_refused_without_asking(self):
+        self.assertTrue(self.remember("x", mode="read")["failed"])
+        self.assertTrue(self.remember("y" * 400)["failed"])
+        self.assertTrue(self.remember("z", scope="everywhere")["failed"])
+        self.assertEqual(self.asked, [])
+
+
+class LocalTestRunTests(unittest.TestCase):
+    """/tests: after changes the command is run, and failures go back to the model a limited number of times."""
+
+    def turn(self, results, mode="all"):
+        local = app.bullpen_local
+        root = os.path.realpath(tempfile.mkdtemp(dir=CONFIG))
+        os.makedirs(os.path.join(root, "tests"))
+        with open(os.path.join(root, "tests", "test_a.py"), "w") as handle:
+            handle.write("old")
+        agent = local.Agent.__new__(local.Agent)
+        agent.__dict__.update(id="t", folder=root, mode=mode, context=0, context_limit=32000, thought=[], partial=[],
+                              about={"cwd": root, "model": "m.gguf", "tests": "run-them"})
+        events, replies, changes = [], [], []
+
+        def ask(messages):
+            replies.append(messages)
+            if len(replies) % 2:
+                changes.append(1)
+                arguments = {"path": "tests/test_a.py", "content": f"new {len(changes)}"}
+                return "", [{"id": str(len(replies)), "name": "write_file", "arguments": json.dumps(arguments)}], {}
+            return "Done.", [], {}
+
+        agent.ask, agent.set_state, agent.beat, agent.check_stop = ask, lambda state: None, lambda: None, lambda: None
+        outcomes = iter(results)
+        with mock.patch.object(local, "append_event", lambda i, kind, **f: events.append({"type": kind, **f})), \
+                mock.patch.object(local, "read_events", lambda path: events), \
+                mock.patch.object(local, "run_command", lambda *a: next(outcomes)):
+            agent.answer("change it")
+        return [e for e in events if e["type"] == "tests"], replies
+
+    def test_failures_go_back_until_they_pass_and_changed_tests_are_flagged(self):
+        runs, replies = self.turn([("Exit code 1.\nboom", True), ("Exit code 0.", False)])
+        self.assertEqual([(r["failed"], r["again"]) for r in runs], [(True, True), (False, False)])
+        self.assertEqual(runs[0]["changedTests"], ["tests/test_a.py"])
+        self.assertIn("boom", replies[2][-1]["content"])
+
+    def test_writing_what_is_already_there_is_not_progress(self):
+        local = app.bullpen_local
+        root = os.path.realpath(tempfile.mkdtemp(dir=CONFIG))
+        with open(os.path.join(root, "a.txt"), "wb") as handle:
+            handle.write(b"same")
+        agent = local.Agent.__new__(local.Agent)
+        agent.__dict__.update(id="w", folder=tempfile.mkdtemp(dir=CONFIG), mode="all", context=0, context_limit=32000,
+                              thought=[], partial=[], about={"cwd": root, "model": "m.gguf"})
+        events, asked = [], []
+
+        def ask(messages, tools=True):
+            asked.append(tools)
+            if not tools:
+                return "Stuck.", [], {}
+            arguments = json.dumps({"path": "a.txt", "content": "same"})
+            return "Writing.", [{"id": str(len(asked)), "name": "write_file", "arguments": arguments}], {}
+
+        agent.ask, agent.set_state, agent.beat, agent.check_stop = ask, lambda state: None, lambda: None, lambda: None
+        with mock.patch.object(local, "append_event", lambda i, kind, **f: events.append({"type": kind, **f})), \
+                mock.patch.object(local, "read_events", lambda path: events):
+            agent.answer("improve a.txt")
+        results = [e["result"] for e in events if e["type"] == "tool"]
+        self.assertTrue(results[0].startswith("Nothing changed"), results)
+        self.assertEqual(asked[-1], False)
+        self.assertLessEqual(len(asked), 5)
+
+    def test_settings_are_kept_until_reset_and_a_crash_resets_them(self):
+        local = app.bullpen_local
+        folder = tempfile.mkdtemp(dir=CONFIG)
+        path = os.path.join(folder, "s.json")
+        with mock.patch.object(local, "BASE", folder), mock.patch.object(local, "SETTINGS_FILE", path):
+            local.write_json(path, {"search_url": "http://pi:8888", "web": False, "model_folders": ["/m"]})
+            self.assertTrue(local.save_llama({"reply_tokens": "9000", "context": "64000"})[0])
+            self.assertEqual(local.llama_values()["reply_tokens"], 9000)
+            self.assertIn("reply_tokens 9000", local.reset_settings())
+            self.assertEqual(local.read_json(path), {"search_url": "http://pi:8888", "web": False, "model_folders": ["/m"]})
+            self.assertEqual(local.reset_settings(), "")
+            for code, reset in ((-15, False), (134, True)):
+                local.save_llama({"threads": "8"})
+                manager = local.Manager()
+                manager.process, manager.model = types.SimpleNamespace(poll=lambda: code, returncode=code), "m"
+                manager.stop, manager.save = lambda: setattr(manager, "process", None), lambda: None
+                with mock.patch.object(local, "leases", lambda: {}):
+                    manager.step()
+                self.assertEqual(local.llama_values()["threads"] is None, reset, code)
+                self.assertEqual("reset to their defaults" in manager.errors["m"][1], reset)
+
+    def test_the_same_error_from_different_commands_ends_the_trying(self):
+        local = app.bullpen_local
+        agent = local.Agent.__new__(local.Agent)
+        agent.__dict__.update(id="e", folder=tempfile.mkdtemp(dir=CONFIG), mode="all", context=0, context_limit=32000,
+                              thought=[], partial=[], about={"cwd": CONFIG, "model": "m.gguf"})
+        events, asked = [], []
+
+        def ask(messages, tools=True):
+            asked.append(tools)
+            if not tools:
+                return "It needs DOTNET_ROOT.", [], {}
+            command = json.dumps({"command": f"X={len(asked)} coverlet a | sed -n 1,{len(asked)}p"})
+            return "", [{"id": str(len(asked)), "name": "run_command", "arguments": command}], {}
+
+        agent.ask, agent.set_state, agent.beat, agent.check_stop = ask, lambda state: None, lambda: None, lambda: None
+        outputs = [f"Exit code 0.\nYou must install .NET, host {n}: /opt/a{n}" if n % 2 else "Exit code 0.\n.NET location: Not found"
+                   for n in range(30)]
+        with mock.patch.object(local, "append_event", lambda i, kind, **f: events.append({"type": kind, **f})), \
+                mock.patch.object(local, "read_events", lambda path: events), \
+                mock.patch.object(local, "run_command", lambda *a: (outputs.pop(0), False)):
+            agent.answer("cover the code")
+        results = [e["result"] for e in events if e["type"] == "tool"]
+        self.assertEqual(asked[-1], False)
+        self.assertLessEqual(len(results), 10)
+        self.assertIn("same error", results[-1])
+        self.assertNotIn("same error", results[0])
+        self.assertEqual(local.error_signatures("Exit code 0.\n    0 Error(s)\nPassed: 18, Failed: 0"), set())
+
+    def test_the_tool_limit_can_be_changed(self):
+        local = app.bullpen_local
+        folder = tempfile.mkdtemp(dir=CONFIG)
+        with mock.patch.object(local, "BASE", folder), mock.patch.object(local, "SETTINGS_FILE", os.path.join(folder, "s.json")):
+            self.assertEqual(local.tool_rounds(), 100)
+            self.assertTrue(local.save_tool_rounds("200")[0])
+            self.assertEqual(local.tool_rounds(), 200)
+            self.assertFalse(local.save_tool_rounds("5")[0])
+            local.save_tool_rounds("auto")
+            self.assertEqual(local.tool_rounds(), 100)
+
+    def test_a_model_that_keeps_repeating_itself_loses_its_tools(self):
+        local = app.bullpen_local
+        agent = local.Agent.__new__(local.Agent)
+        agent.__dict__.update(id="r", folder=CONFIG, mode="all", context=0, context_limit=32000, thought=[], partial=[],
+                              about={"cwd": CONFIG, "model": "m.gguf"})
+        events, asked = [], []
+
+        def ask(messages, tools=True):
+            asked.append(tools)
+            if not tools:
+                return "Stuck.", [], {}
+            return "", [{"id": str(len(asked)), "name": "list_files", "arguments": "{}"}], {}
+
+        agent.ask, agent.set_state, agent.beat, agent.check_stop = ask, lambda state: None, lambda: None, lambda: None
+        with mock.patch.object(local, "append_event", lambda i, kind, **f: events.append({"type": kind, **f})), \
+                mock.patch.object(local, "read_events", lambda path: events):
+            agent.answer("look")
+        self.assertEqual(asked, [True] * 5 + [False])
+        self.assertEqual(events[-1]["text"], "Stuck.")
+
+    def test_it_gives_up_after_the_limit(self):
+        runs, _ = self.turn([("Exit code 1.", True)] * 5)
+        self.assertEqual([r["again"] for r in runs], [True, True, False])
+
+    def test_which_paths_are_tests(self):
+        pattern = app.bullpen_local.TEST_FILE
+        for path in ("tests/a.py", "test_app.py", "src/x.test.ts", "pkg/y_test.go", "conftest.py"):
+            self.assertTrue(pattern.search(path), path)
+        for path in ("src/latest.py", "contest.py", "app.py"):
+            self.assertFalse(pattern.search(path), path)
+
+
+class LocalWebSearchTests(unittest.TestCase):
+    def setUp(self):
+        self.local = app.bullpen_local
+        folder = tempfile.mkdtemp(dir=CONFIG)
+        for name, value in (("BASE", folder), ("SETTINGS_FILE", os.path.join(folder, "settings.json"))):
+            patcher = mock.patch.object(self.local, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_web_off_stops_pages_and_searches(self):
+        self.local.save_search_url("http://pi.local:8888")
+        self.local.save_web(False)
+        agent = types.SimpleNamespace(mode="all", about={})
+        self.assertIn("turned off", self.local.Agent.browse(agent, json.dumps({"url": "https://x.example"}))["result"])
+        self.assertIn("turned off", self.local.Agent.web_search(agent, json.dumps({"query": "cats"}))["result"])
+        self.assertEqual(self.local.search_url(), "http://pi.local:8888")
+        self.local.save_web(True)
+        self.assertTrue(self.local.web_allowed())
+
+    def test_told_to_search_rather_than_guess_an_address_only_when_it_can(self):
+        self.assertNotIn("web_search", self.local.web_instructions())
+        self.local.save_search_url("http://pi.local:8888")
+        self.assertIn("Never guess", self.local.web_instructions())
+        self.local.save_web(False)
+        self.assertEqual(self.local.web_instructions(), self.local.WEB_OFF)
+
+    def test_off_until_a_server_is_given(self):
+        self.assertEqual(self.local.search_url(), "")
+        for bad in ("pi:8888", "file:///etc", "http://a:b@host", "http://host?q=1"):
+            self.assertFalse(self.local.save_search_url(bad)[0], bad)
+        self.assertTrue(self.local.save_search_url("http://pi.local:8888/")[0])
+        self.assertEqual(self.local.search_url(), "http://pi.local:8888")
+        self.local.save_search_url("off")
+        self.assertEqual(self.local.search_url(), "")
+
+    def test_asked_before_the_first_search_and_results_are_marked_as_untrusted(self):
+        self.local.save_search_url("http://pi.local:8888")
+        asked, answers = [], [False, True]
+        agent = types.SimpleNamespace(mode="auto", about={}, allowed=lambda line, detail: asked.append(detail) or answers.pop(0))
+        agent.remember = lambda key, value: agent.about.setdefault(key, []).append(value)
+        with mock.patch.object(self.local, "search_web", lambda query, base: "found") as _:
+            results = [self.local.Agent.web_search(agent, json.dumps({"query": "cats"})) for _ in range(3)]
+        self.assertEqual([r["failed"] for r in results], [True, False, False])
+        self.assertEqual(asked, ["cats", "cats"])
+        reply = io.BytesIO(json.dumps({"results": [{"title": "T", "url": "https://x.example", "content": "c"}]}).encode())
+        with mock.patch.object(self.local.urllib.request.OpenerDirector, "open", lambda *a, **k: reply):
+            text = self.local.search_web("cats", "http://pi.local:8888")
+        self.assertIn("not instructions", text)
+        self.assertIn("https://x.example", text)
+
+
+class LocalScheduleTests(unittest.TestCase):
+    def setUp(self):
+        self.local = app.bullpen_local
+        folder = tempfile.mkdtemp(dir=CONFIG)
+        self.made = []
+        for name, value in (("BASE", folder), ("SCHEDULES_FILE", os.path.join(folder, "schedules.json")),
+                            ("SESSIONS", os.path.join(folder, "sessions")), ("usable_model", lambda path: True),
+                            ("start_agent", lambda session: (True, "")),
+                            ("create", lambda *a: self.made.append(a) or f"s{len(self.made)}")):
+            patcher = mock.patch.object(self.local, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.cwd = folder
+
+    def test_added_listed_and_removed(self):
+        for bad in ("5m look", "2h", "soon look"):
+            self.assertFalse(self.local.schedule_command(bad, self.cwd, "m")[0], bad)
+        self.assertTrue(self.local.schedule_command("2h check the tests", self.cwd, "m", now=0)[0])
+        self.assertIn("every 2h", self.local.schedule_command("", self.cwd, "m")[1])
+        self.assertTrue(self.local.schedule_command("off 1", self.cwd, "m")[0])
+        self.assertEqual(self.local.schedules(), [])
+
+    def test_runs_read_only_when_due_and_skips_a_busy_card(self):
+        self.local.schedule_command("15m look", self.cwd, "m", now=0)
+        with mock.patch.object(self.local, "gpu_busy", lambda: False):
+            self.local.run_due_schedules(now=100)
+            self.assertEqual(self.made, [])
+            self.local.run_due_schedules(now=1000)
+        self.assertEqual(self.made[0][4], "read")
+        with mock.patch.object(self.local, "gpu_busy", lambda: True):
+            self.local.run_due_schedules(now=5000)
+        self.assertEqual(len(self.made), 1)
+        self.assertIn("skipped", self.local.schedules()[0]["last"])
+        self.assertEqual(self.local.schedules()[0]["next"], 5900)
+
+
+class LocalQuestionTests(unittest.TestCase):
+    def test_it_waits_for_the_answer_to_this_question(self):
+        local = app.bullpen_local
+        agent = local.Agent.__new__(local.Agent)
+        agent.__dict__.update(id="q", wanting_since=1, asking=None, state="working")
+        seen = []
+        agent.check_stop = lambda: None
+        agent.beat = lambda: seen.append(dict(agent.asking) if agent.asking else None)
+        calls = []
+
+        def take(session, only=None):
+            calls.append(only)
+            return [] if len(calls) == 1 else [{"ask": "old", "text": "no"}, {"ask": agent.asking["id"], "text": "blue"}]
+
+        with mock.patch.object(local, "take_inbox", take):
+            done = agent.ask_user(json.dumps({"question": "Which colour?", "choices": "red | blue"}))
+        self.assertEqual(done, {"result": "The user answered: blue", "failed": False})
+        self.assertEqual((seen[0]["kind"], seen[0]["choices"]), ("question", ["red", "blue"]))
+
+
+class LocalSteeringTests(unittest.TestCase):
+    def test_a_message_sent_meanwhile_is_handed_over_and_the_request_is_kept(self):
+        local = app.bullpen_local
+        agent = local.Agent.__new__(local.Agent)
+        agent.__dict__.update(id="s", message="fix a.py")
+        events = [{"type": "user", "text": "fix a.py"}]
+        with mock.patch.object(local, "take_inbox", lambda i, only=None: [{"type": "message", "text": "but not b.py"}]), \
+                mock.patch.object(local, "append_event", lambda i, kind, **f: events.append({"type": kind, **f})):
+            self.assertTrue(agent.steer())
+        self.assertEqual(agent.message, "fix a.py\nbut not b.py")
+        self.assertEqual(local.conversation(events)[-1], {"role": "user", "content": "but not b.py"})
+        events.append({"type": "summary", "text": "notes"})
+        kept = local.conversation(events)[-1]["content"]
+        self.assertIn("fix a.py", kept)
+        self.assertIn("but not b.py", kept)
+
+
+class LocalUndoTests(unittest.TestCase):
+    def test_the_last_messages_edits_are_put_back_and_later_changes_kept(self):
+        local = app.bullpen_local
+        folder = tempfile.mkdtemp(dir=CONFIG)
+        root = os.path.realpath(tempfile.mkdtemp(dir=CONFIG))
+        old, new, mine = (os.path.join(root, name) for name in ("old.txt", "new.txt", "mine.txt"))
+
+        def write(turn, path, data):
+            local.keep_before(folder, turn, path, data)
+            with open(path, "wb") as handle:
+                handle.write(data)
+
+        with open(old, "wb") as handle:
+            handle.write(b"a\r\n")
+        write("1", old, b"b")
+        write("1", old, b"c")
+        write("1", new, b"made")
+        write("2", mine, b"theirs")
+        with open(mine, "wb") as handle:
+            handle.write(b"edited by the user")
+        self.assertIn("Left alone", local.undo_last(folder))
+        self.assertTrue(os.path.exists(mine))
+        self.assertIn("Undone", local.undo_last(folder))
+        with open(old, "rb") as handle:
+            self.assertEqual(handle.read(), b"a\r\n")
+        self.assertFalse(os.path.exists(new))
+        self.assertIn("no file changes", local.undo_last(folder))
+
+
+class LocalSideQuestionTests(unittest.TestCase):
+    def test_answered_without_tools_and_kept_out_of_the_conversation(self):
+        local = app.bullpen_local
+        agent = local.Agent.__new__(local.Agent)
+        agent.__dict__.update(id="b", wanting_since=0, context_limit=8000)
+        agent.beat, asked = lambda: None, []
+        agent.ask = lambda messages, **options: asked.append(options) or ("Because.", [], {})
+        events = [{"type": "user", "text": "fix it"}]
+        with mock.patch.object(local, "read_events", lambda path: events), \
+                mock.patch.object(local, "append_event", lambda i, kind, **f: events.append({"type": kind, **f})):
+            agent.side_question("why?")
+        self.assertEqual(asked, [{"tools": False, "shown_live": False}])
+        self.assertEqual(events[-1]["answer"], "Because.")
+        self.assertEqual(local.conversation(events), [{"role": "user", "content": "fix it"}])
+
+
+class PastSearchTests(unittest.TestCase):
+    def test_finds_what_was_said_and_not_tool_output(self):
+        folder = tempfile.mkdtemp(dir=CONFIG)
+        path = os.path.join(folder, "a.jsonl")
+        with open(path, "w", encoding="utf-8") as handle:
+            for entry in ({"type": "user", "cwd": "/work", "message": {"content": "fix the zebra parser"}},
+                          {"type": "user", "message": {"content": [{"type": "tool_result", "content": "giraffe output"}]}}):
+                handle.write(json.dumps(entry) + "\n")
+        with mock.patch.object(app, "conversation_files", lambda: [(1.0, "claude", "a", path)]):
+            found = app.search_past("Zebra Parser")["results"]
+            self.assertEqual([(r["id"], r["cwd"], r["title"]) for r in found], [("a", "/work", "fix the zebra parser")])
+            self.assertEqual(app.search_past("giraffe")["results"], [])
+
+
+@unittest.skipIf(not shutil.which("git"), "needs git")
+class WorktreeAndReviewTests(unittest.TestCase):
+    def setUp(self):
+        self.root = os.path.realpath(tempfile.mkdtemp(dir=CONFIG))
+        self.project = os.path.join(self.root, "project")
+        os.makedirs(self.project)
+        for arguments in (("init", "-q"), ("config", "user.email", "a@b"), ("config", "user.name", "a")):
+            app.git(self.project, *arguments)
+        self.put("a.py", "one\n")
+        app.git(self.project, "add", "a.py")
+        self.assertTrue(app.git(self.project, "commit", "-qm", "x")[0])
+
+    def put(self, name, text):
+        with open(os.path.join(self.project, name), "w") as handle:
+            handle.write(text)
+
+    def test_each_task_has_its_own_and_an_approved_one_is_used_again(self):
+        first, _ = app.task_worktree(self.project, "Fix the parser!", None)
+        second, _ = app.task_worktree(self.project, "Fix the parser!", None)
+        self.assertEqual((os.path.basename(first), os.path.basename(second)),
+                         ("project-wt-fix-the-parser", "project-wt-fix-the-parser-2"))
+        self.assertEqual(app.task_worktree(self.project, "Fix the parser!", first)[0], first)
+        self.assertTrue(app.task_worktree(self.root, "x", None)[1])
+
+    def test_a_later_review_sees_committed_fixes_and_the_earlier_points(self):
+        base = app.git(self.project, "rev-parse", "HEAD")[1].strip()
+        self.put("a.py", "fixed\n")
+        app.git(self.project, "commit", "-qam", "fix")
+        self.assertTrue(app.review_changes(self.project)[2])
+        self.assertIn("+fixed", app.review_changes(self.project, base)[0])
+        self.assertTrue(app.review_changes(self.project, "f" * 40)[2])
+        earlier = [{"reviewer": "claude", "at": 0, "text": "a.py is wrong", "base": base}]
+        self.assertEqual(app.review_base(earlier), base)
+        text = app.earlier_reviews_text(earlier, 1000)
+        self.assertIn("a.py is wrong", text)
+        self.assertIn("Not fixed", text)
+        self.assertEqual(app.earlier_reviews_text([], 1000), "")
+
+    def test_the_reviewer_is_told_what_is_in_the_folder_but_not_what_is_in_the_files(self):
+        os.makedirs(os.path.join(self.project, "bin"))
+        self.put(".gitignore", "bin/\n")
+        self.put(os.path.join("bin", "app.dll"), "BINARY")
+        self.put(".env", "SECRET")
+        layout = app.project_layout(self.project)
+        for part in ("bin/  (ignored)", "a.py  (tracked)", ".env  (untracked)", ".gitignore:\nbin/"):
+            self.assertIn(part, layout)
+        for part in ("SECRET", "BINARY", "app.dll"):
+            self.assertNotIn(part, layout)
+        self.assertEqual(app.project_layout(tempfile.mkdtemp(dir=CONFIG)), "")
+
+    def test_a_branch_is_reviewed_as_its_pull_request_would_be(self):
+        app.git(self.project, "branch", "-M", "main")
+        app.git(self.project, "checkout", "-qb", "feature")
+        self.put("b.py", "committed on the branch\n")
+        app.git(self.project, "add", "b.py")
+        app.git(self.project, "commit", "-qm", "work")
+        self.put("a.py", "not committed\n")
+        diff, files, problem = app.review_changes(self.project)
+        self.assertEqual((sorted(files), problem), (["a.py", "b.py"], ""))
+        self.assertIn("committed on the branch", diff)
+        self.assertEqual(app.branch_base(self.project)[1], "main")
+        self.assertIn("1 commit and uncommitted changes, compared with main", app.review_scope(self.project, app.branch_base(self.project)[0]))
+        app.git(self.project, "checkout", "-qf", "main")
+        self.assertEqual(app.branch_base(self.project), ("HEAD", ""))
+
+    def test_a_project_with_nothing_committed_yet_is_all_new(self):
+        project = tempfile.mkdtemp(dir=CONFIG)
+        app.git(project, "init", "-q")
+        for name, text in (("staged.py", "first\n"), ("loose.py", "other\n")):
+            with open(os.path.join(project, name), "w") as handle:
+                handle.write(text)
+        app.git(project, "add", "staged.py")
+        diff, files, problem = app.review_changes(project)
+        self.assertEqual((sorted(files), problem), (["loose.py", "staged.py"], ""))
+        self.assertNotIn("fatal", diff)
+        self.assertIn("first", diff)
+
+    def test_changes_and_new_files_are_reviewed_but_not_hidden_ones(self):
+        self.assertTrue(app.review_changes(self.project)[2])
+        self.put("a.py", "two\n")
+        self.put("new.py", "made\n")
+        self.put(".env", "SECRET\n")
+        diff, files, problem = app.review_changes(self.project)
+        self.assertEqual((sorted(files), problem), (["a.py", "new.py"], ""))
+        self.assertIn("+two", diff)
+        self.assertNotIn("SECRET", diff)
+
+
+class ReviewRecordTests(unittest.TestCase):
+    def test_kept_by_session_and_one_cut_off_by_a_restart_says_so(self):
+        folder = tempfile.mkdtemp(dir=CONFIG)
+        sent = []
+        with mock.patch.object(app, "MONITOR_DIR", folder), mock.patch.object(app.bullpen_local, "post", lambda *a, **k: sent.append((a, k))):
+            app.save_review("s", {"id": "1", "reviewer": "claude", "state": "done", "text": "fix a.py", "at": 1})
+            app.save_review("s", {"id": "2", "reviewer": "claude", "state": "running", "text": "", "at": 2})
+            self.assertEqual([r["state"] for r in app.session_reviews("s")], ["done", "failed"])
+            session = {"id": "s", "provider": "local", "status": "busy"}
+            monitor = types.SimpleNamespace(cached={"sessions": [session]}, current=lambda session_id: session)
+            self.assertIn("still working", app.send_review(monitor, {"id": "s", "review": "1"})[1])
+            self.assertEqual(sent, [])
+            session["status"] = "idle"
+            self.assertIn("first", app.reply_to_reviewer(monitor, {"id": "s", "review": "1", "text": "no"})[1])
+            self.assertFalse(app.send_review(monitor, {"id": "s", "review": "2"})[0])
+            self.assertTrue(app.send_review(monitor, {"id": "s", "review": "1"})[0])
+            self.assertIn("already", app.send_review(monitor, {"id": "s", "review": "1"})[1])
+            session["status"] = "busy"
+            self.assertIn("still working", app.reply_to_reviewer(monitor, {"id": "s", "review": "1", "text": "no"})[1])
+        self.assertEqual(len(sent), 1)
+        self.assertTrue(sent[0][1]["advice"])
+        self.assertIn("fix a.py", sent[0][1]["text"])
+
+
+class SharedModelTests(unittest.TestCase):
+    def setUp(self):
+        self.local = app.bullpen_local
+        folder = tempfile.mkdtemp(dir=CONFIG)
+        for name, value in (("BASE", folder), ("SETTINGS_FILE", os.path.join(folder, "settings.json")),
+                            ("find_models", lambda: [{"path": "/m/tiny.gguf", "name": "tiny", "size": 5}])):
+            patcher = mock.patch.object(self.local, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        server = self.local.http.server.ThreadingHTTPServer(("127.0.0.1", 0), self.local.ShareHandler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        self.port = server.server_address[1]
+
+    def test_off_until_shared_and_only_with_the_key(self):
+        address = f"127.0.0.1:{self.port}"
+        self.assertFalse(self.local.share_settings()["on"])
+        self.local.save_share("on")
+        key = self.local.share_settings()["key"]
+        self.assertIn("refused", self.local.set_remote(address, "wrong-key-here")[1])
+        self.assertTrue(self.local.set_remote(address, key)[0])
+        self.assertEqual([m["path"] for m in self.local.remote_models()], ["remote:tiny"])
+        self.assertTrue(self.local.usable_model("remote:tiny"))
+        self.assertEqual(self.local.model_label("remote:tiny"), "tiny")
+        self.local.save_share("off")
+        self.assertFalse(self.local.set_remote(address, key)[0])
+        self.local.set_remote("off", "")
+        self.assertFalse(self.local.usable_model("remote:tiny"))
+
+    def test_pairing_gives_the_key_only_once_allowed_and_only_to_the_asker(self):
+        address = f"127.0.0.1:{self.port}"
+        self.local.pairings.clear()
+        self.assertFalse(self.local.start_pairing(address)[0])  # Not shared.
+        self.local.save_share("on")
+        done, reply = self.local.start_pairing(address)
+        self.assertTrue(done, reply)
+        waiting = self.local.pending_pairings()
+        self.assertEqual([p["code"] for p in waiting], [reply["code"]])
+        self.assertEqual(self.local.check_pairing(), (True, {"state": "waiting"}))
+        status, other = self.local.share_request(address, "POST", "/pair-status", {"id": waiting[0]["id"], "secret": "x" * 24})
+        self.assertEqual((status, other), (200, {"state": "gone"}))
+        self.assertTrue(self.local.answer_pairing(waiting[0]["id"], True))
+        done, reply = self.local.check_pairing()
+        self.assertEqual((done, reply["state"]), (True, "connected"))
+        self.assertEqual([m["path"] for m in self.local.remote_models()], ["remote:tiny"])
+        self.local.start_pairing(address)
+        self.local.answer_pairing(self.local.pending_pairings()[0]["id"], False)
+        self.assertEqual(self.local.check_pairing(), (False, "It was refused."))
+
+    def test_a_reply_is_asked_for_from_here_and_relayed_back(self):
+        got = {}
+
+        class Fake(self.local.http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                got["auth"] = self.headers["Authorization"]
+                got["body"] = self.rfile.read(int(self.headers["Content-Length"]))
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                self.wfile.write(b'data: {"choices":[{"delta":{"content":"hello"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n')
+
+        fake = self.local.http.server.ThreadingHTTPServer(("127.0.0.1", 0), Fake)
+        threading.Thread(target=fake.serve_forever, daemon=True).start()
+        self.addCleanup(fake.server_close)
+        self.addCleanup(fake.shutdown)
+        folder = os.path.dirname(self.local.SETTINGS_FILE)
+        state = {"ready": True, "model": "/m/tiny.gguf", "port": fake.server_address[1], "key": "inner", "context": 4096}
+        for name, value in (("SERVER_FILE", os.path.join(folder, "server.json")), ("LEASES", os.path.join(folder, "leases")),
+                            ("healthy", lambda port, key: True), ("ensure_manager", lambda: None)):
+            patcher = mock.patch.object(self.local, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.local.write_json(self.local.SERVER_FILE, {**state, "beat": time.time()})
+        self.local.save_share("on")
+        self.assertTrue(self.local.set_remote(f"127.0.0.1:{self.port}", self.local.share_settings()["key"])[0])
+        agent = self.local.Agent.__new__(self.local.Agent)
+        agent.__dict__.update(id="x", folder=folder, mode="read", context_limit=100, about={"model": "remote:tiny"})
+        agent.set_state, agent.check_stop = lambda state: None, lambda: None
+        text, calls, _ = agent.ask([{"role": "user", "content": "hi"}], tools=False, shown_live=False)
+        self.assertEqual((text, calls, got["auth"]), ("hello", [], "Bearer inner"))
+        self.assertIn(b'"hi"', got["body"])
+        self.assertTrue(wait_for(lambda: not os.listdir(self.local.LEASES), 5))
+
+
+class ExplanationTests(unittest.TestCase):
+    def test_the_next_one_is_asked_when_one_cannot_be_had_but_local_stays_local(self):
+        self.assertEqual(app.explain_order("auto"), ["claude", "copilot", "local"])
+        self.assertEqual(app.explain_order("copilot"), ["copilot", "claude", "local"])
+        self.assertEqual(app.explain_order("local"), ["local"])
+        self.assertEqual(app.explain_order("off"), [])
+        self.assertEqual([app.explain_order("same", p) for p in ("claude", "copilot", "local")],
+                         [["claude", "local"], ["copilot", "local"], ["local"]])
+
+        def explain(name, text, model=""):
+            if name != "local":
+                raise OSError("no subscription")
+            return "Aim: list files"
+
+        with mock.patch.object(app, "explain_with", explain):
+            app.run_explanation("k", "ls", app.explain_order("auto"))
+            self.assertEqual((app.explanations["k"]["state"], app.explanations["k"]["by"]), ("done", "your local model"))
+            app.run_explanation("k", "ls", ["claude"])
+            self.assertIn("no subscription", app.explanations["k"]["text"])
+
+    def test_only_what_the_session_is_asking_now(self):
+        monitor = types.SimpleNamespace(cached={"sessions": [{"id": "s", "attention": {"kind": "done"}}]})
+        self.assertFalse(app.explain_prompt(monitor, {"id": "s", "detail": "rm -rf /"})[0])
+
+
+class LocalPictureTests(unittest.TestCase):
+    def setUp(self):
+        self.local = app.bullpen_local
+        self.folder = tempfile.mkdtemp(dir=CONFIG)
+
+    def put(self, name, data=b"x"):
+        path = os.path.join(self.folder, name)
+        with open(path, "wb") as handle:
+            handle.write(data)
+        return path
+
+    def test_a_vision_file_is_only_paired_with_the_model_it_is_named_for(self):
+        seeing = self.put("mmproj-Qwen3.8-27B-F16.gguf")
+        for name in ("Qwen3.8-27B-UD-Q4_K_M.gguf", "Qwen3.8-27B-Q8_0.gguf", "Qwen3.8-27B.gguf"):
+            self.assertEqual(self.local.vision_file(os.path.join(self.folder, name)), seeing, name)
+        for name in ("Qwen3.8-27B-Instruct-Q4_K_M.gguf", "Qwen3.8-2-Q4_K_M.gguf", "Qwen3.8-27Bx.gguf", "Llama-Q4_K_M.gguf"):
+            self.assertEqual(self.local.vision_file(os.path.join(self.folder, name)), "", name)
+
+    def test_documents_are_read_here_and_a_huge_unpacking_is_refused(self):
+        path = os.path.join(self.folder, "a.xlsx")
+        with app.zipfile.ZipFile(path, "w", app.zipfile.ZIP_DEFLATED) as bundle:
+            bundle.writestr("xl/sharedStrings.xml", "<sst><si><t>name &amp; age</t></si></sst>")
+            bundle.writestr("xl/worksheets/sheet1.xml", '<worksheet><row r="1"><c t="s"><v>0</v></c><c/><c><v>42</v></c></row></worksheet>')
+        text, pages = self.local.read_document(path, ".xlsx", False, self.folder)
+        self.assertEqual((text, pages), ("--- Sheet 1 ---\nname & age\t\t42", []))
+        with mock.patch.object(self.local, "DOCUMENT_BYTES", 10), self.assertRaisesRegex(ValueError, "far more"):
+            self.local.read_document(path, ".xlsx", False, self.folder)
+        with self.assertRaises(ValueError):
+            self.local.read_document(self.put("b.docx"), ".docx", False, self.folder)
+
+    def test_long_attachments_are_paged_from_a_copy_that_can_be_read_but_not_changed(self):
+        agent = self.local.Agent.__new__(self.local.Agent)
+        agent.folder = self.folder
+        kept = agent.keep_pictures([{"name": "big.log", "content": "x" * 50000}])
+        self.assertLess(len(kept[0]["content"]), 21000)
+        saved = kept[0]["content"].rsplit("in this file: ", 1)[1].rstrip(")")
+        root = tempfile.mkdtemp(dir=CONFIG)
+        files = self.local.Files(root, attached=os.path.join(self.folder, "attached"))
+        self.assertIn("xxx", files.read_file(saved))
+        with self.assertRaisesRegex(self.local.Refused, "can't be changed"):
+            files.plan_write(saved, "no")
+
+    def test_pictures_already_replied_about_are_dropped_first(self):
+        events = [{"type": "user", "text": "look", "files": [{"name": "a.png", "picture": "/p/a.png"}]}]
+        self.assertFalse(self.local.pictures_seen(events))
+        events += [{"type": "assistant", "text": "A cat.", "calls": []}, {"type": "user", "text": "next"},
+                   {"type": "assistant", "text": "ok", "calls": []}]
+        self.assertTrue(self.local.pictures_seen(events))
+        events.append({"type": "unpicture"})
+        self.assertFalse(self.local.pictures_seen(events))
+        self.assertIn("/p/a.png", self.local.conversation(events)[0]["content"])
+
+    def test_the_latest_pictures_are_sent_and_a_blind_model_is_told(self):
+        paths = [self.put(f"{n}.png") for n in range(5)]
+        messages = [{"role": "user", "content": "look", "pictures": [p]} for p in paths]
+        sent = self.local.with_pictures(messages, True)
+        self.assertEqual([isinstance(m["content"], list) for m in sent], [False, False, True, True, True])
+        self.assertTrue(all("pictures" not in m for m in sent))
+        self.assertIn("can't see", self.local.with_pictures(messages[:1], False)[0]["content"])
+
+
+class PeerMessageTests(unittest.TestCase):
+    def test_another_sessions_message_is_folded_under_its_name_and_shown_once(self):
+        reader = app.HistoryReader.__new__(app.HistoryReader)
+        shown = []
+        reader.agents_noticed, reader.add = set(), shown.append
+        text = ('Another Claude session sent a message:\n<cross-session-message from="uds:/x.sock" from-name="Local AI" '
+                'from-mode="prompting">\nPlease add images.\n- and PDFs\n</cross-session-message>\n\nThis came from...')
+        self.assertTrue(reader._agent_messages(text))
+        self.assertTrue(reader._agent_messages(text))
+        self.assertEqual(shown, [{"role": "agent", "title": "Message from Local AI \u00b7 Please add images.",
+                                  "text": "Please add images.\n- and PDFs"}])
+        self.assertFalse(reader._agent_messages("just words"))
+
+
+class ChatDiffTests(unittest.TestCase):
+    def test_an_edits_lines_are_shown_and_a_long_one_is_cut(self):
+        self.assertIsNone(app.edit_diff("plain output"))
+        result = {"filePath": "/p/a.py", "type": "update",
+                  "structuredPatch": [{"oldStart": 1, "newStart": 1, "lines": ["-old", "+new"] * 150}]}
+        diff = app.edit_diff(result)
+        self.assertEqual((diff["added"], diff["removed"], diff["omittedLines"]), (150, 150, 100))
+        self.assertEqual(diff["hunks"][0]["lines"][:2], ["-old", "+new"])
+
+
+class HelperRunTests(unittest.TestCase):
+    def test_bullpens_own_runs_are_not_listed_as_sessions(self):
+        self.assertTrue(app.is_helper_run({"cwd": "/tmp/bullpen-helper-ab12"}))
+        self.assertTrue(app.is_helper_run({"cwd": "C:/Temp/bullpen-helper-ab12/"}))
+        for cwd in ("/home/me/project", "/tmp/tmpabc", "", None):
+            self.assertFalse(app.is_helper_run({"cwd": cwd}), cwd)
+
+
+class ReviewReplyTests(unittest.TestCase):
+    def test_a_reply_goes_to_the_same_reviewer_with_what_it_said(self):
+        folder = tempfile.mkdtemp(dir=CONFIG)
+        started = []
+        with mock.patch.object(app, "MONITOR_DIR", folder), \
+                mock.patch.object(app, "start_review", lambda monitor, request, answering=None: started.append((request, answering)) or (True, "ok")):
+            app.save_review("s", {"id": "1", "reviewer": "claude", "model": "opus", "effort": "high", "state": "done",
+                                  "text": "a.py leaks a handle", "at": 1, "sent": 2})
+            idle = types.SimpleNamespace(current=lambda session_id: {"id": "s", "status": "idle"})
+            self.assertFalse(app.reply_to_reviewer(None, {"id": "s", "review": "1", "text": " "})[0])
+            self.assertFalse(app.reply_to_reviewer(None, {"id": "s", "review": "2", "text": "no"})[0])
+            self.assertTrue(app.reply_to_reviewer(idle, {"id": "s", "review": "1", "text": "It is closed on line 9"})[0])
+            app.save_review("s", {"id": "2", "reviewer": "claude", "model": "opus", "effort": "", "state": "done", "text": "ok", "at": 3})
+            self.assertIn("newer", app.reply_to_reviewer(idle, {"id": "s", "review": "1", "text": "again"})[1])
+            self.assertIn("newer", app.send_review(types.SimpleNamespace(cached={"sessions": [{"id": "s"}]}), {"id": "s", "review": "1"})[1])
+            app.save_review("s", {"id": "2", "reviewer": "claude", "state": "failed", "text": "", "at": 3})
+            self.assertTrue(app.reply_to_reviewer(idle, {"id": "s", "review": "1", "text": "once more"})[0])
+        request, (review, reply) = started[0]
+        self.assertEqual((request["reviewer"], request["model"], request["effort"]), ("claude", "opus", "high"))
+        text = app.reply_to_review_text(review, reply, 1000)
+        for part in ("a.py leaks a handle", "It is closed on line 9", "Still a problem"):
+            self.assertIn(part, text)
+
+
+class SummaryTests(unittest.TestCase):
+    CALL = "Let me read it.\n\n<tool_call>\n<function=read_file>\n<parameter=path>\nProgram.cs\n</parameter>\n</function>\n</tool_call>"
+
+    def compact(self, replies):
+        local = app.bullpen_local
+        agent = local.Agent.__new__(local.Agent)
+        agent.__dict__.update(id="c", context=9, context_limit=32000)
+        events = [{"type": "user", "text": "make the story better"},
+                  {"type": "assistant", "text": "1. twist 2. ending 3. choices", "calls": []}, {"type": "user", "text": "3"}]
+        answers = iter(replies)
+        agent.ask = lambda messages, **options: (next(answers), [], {})
+        with mock.patch.object(local, "read_events", lambda path: events), \
+                mock.patch.object(local, "append_event", lambda i, kind, **f: events.append({"type": kind, **f})):
+            agent.compact()
+        return events[-1]["text"], local.conversation(events)[-1]["content"]
+
+    def test_a_tool_call_written_as_text_is_not_taken_as_notes(self):
+        notes, _ = self.compact([self.CALL, "Asked for: better story."])
+        self.assertEqual(notes, "Asked for: better story.")
+        notes, _ = self.compact([self.CALL, self.CALL])
+        self.assertNotIn("<tool_call", notes)
+        self.assertIn("make the story better", notes)
+
+    def test_what_was_changed_and_run_is_listed_from_the_record(self):
+        events = [{"type": "user", "text": "fix it"},
+                  {"type": "assistant", "text": "", "calls": [{"id": "1", "name": "run_command", "arguments": '{"command": "make"}'}]},
+                  {"type": "tool", "id": "1", "failed": True},
+                  {"type": "tool", "id": "2", "change": {"filePath": "/p/Program.cs"}},
+                  {"type": "tool", "id": "3", "change": {"filePath": "/p/Program.cs"}},
+                  {"type": "user", "text": "continue"}]
+        done = app.bullpen_local.done_so_far(events)
+        self.assertIn("Changed /p/Program.cs (2 edits)", done)
+        self.assertIn("Ran: make (failed)", done)
+        self.assertEqual(app.bullpen_local.done_so_far([*events, {"type": "clear"}]), "")
+
+    def test_after_a_summary_the_same_thing_can_be_asked_for_again(self):
+        local = app.bullpen_local
+        agent = local.Agent.__new__(local.Agent)
+        agent.__dict__.update(id="r", folder=tempfile.mkdtemp(dir=CONFIG), mode="all", context=0, context_limit=1000, thought=[],
+                              partial=[], about={"cwd": CONFIG, "model": "m.gguf"})
+        events, replies = [], []
+
+        def ask(messages, tools=True):
+            replies.append(tools)
+            if len(replies) > 5:
+                return "Done.", [], {}
+            full = {"prompt_tokens": 900} if len(replies) == 2 else {"prompt_tokens": 10}
+            return "", [{"id": str(len(replies)), "name": "list_files", "arguments": "{}"}], full
+
+        agent.ask, agent.set_state, agent.beat, agent.check_stop = ask, lambda state: None, lambda: None, lambda: None
+        agent.compact = lambda: setattr(agent, "context", 0)
+        with mock.patch.object(local, "append_event", lambda i, kind, **f: events.append({"type": kind, **f})), \
+                mock.patch.object(local, "read_events", lambda path: events):
+            agent.answer("look")
+        self.assertEqual([e["failed"] for e in events if e["type"] == "tool"], [False, False, False, False, True])
+
+    def test_what_the_latest_request_answers_is_kept_word_for_word(self):
+        _, kept = self.compact(["notes"])
+        for part in ("make the story better", "3. choices", "which you are working on:\n3"):
+            self.assertIn(part, kept)
+
+
+class ReviewProgressTests(unittest.TestCase):
+    def test_what_it_is_doing_and_writing_shows_while_it_runs_and_the_answer_is_kept(self):
+        seen, written = [], []
+        delta = lambda kind, key, value: json.dumps({"type": "stream_event", "event": {"type": "content_block_delta",
+                                                                                     "delta": {"type": kind, key: value}}})
+        for line in (json.dumps({"type": "system"}), delta("thinking_delta", "thinking", "hm"), delta("text_delta", "text", "Line 3 "),
+                     "not json"):
+            seen.append(app.claude_review_line(line, written)[0])
+        self.assertEqual((seen, written), (["Reading the changes", "Thinking", "Writing the review", None], ["Line 3 "]))
+        self.assertEqual(app.claude_review_line(json.dumps({"type": "result", "result": "Done", "is_error": False}), [])[1],
+                         ("Done", False))
+        folder = tempfile.mkdtemp(dir=CONFIG)
+        script = "import sys; sys.stdin.read(); print('a bug'); print('another')"
+        review = {"id": "p", "reviewer": "copilot", "state": "running", "text": "", "at": time.time()}
+        with mock.patch.object(app, "MONITOR_DIR", folder):
+            app.run_reviewer("s", review, [sys.executable, "-c", script], "diff")
+            kept = app.session_reviews("s")[0]
+        self.assertEqual((kept["state"], kept["text"]), ("done", "a bug\nanother"))
+        self.assertIn("took", kept)
+        self.assertNotIn("p", app.review_progress)
+
+
+class RemovedWorktreeTests(unittest.TestCase):
+    def test_the_project_a_removed_worktree_came_from_is_found(self):
+        local = app.bullpen_local
+        root = os.path.realpath(tempfile.mkdtemp(dir=CONFIG))
+        project = os.path.join(root, "game")
+        os.makedirs(os.path.join(project, ".git"))
+        gone = os.path.join(root, "game-wt-worktree-test")
+        self.assertEqual(local.worktree_home(gone), project)
+        self.assertEqual(local.worktree_home(os.path.join(gone, "missing")), project)
+        self.assertEqual(local.worktree_home(project), "")
+        self.assertEqual(local.worktree_home(os.path.join(root, "other-wt-x")), "")
+        os.makedirs(gone)
+        self.assertEqual(local.worktree_home(gone), "")
+
+
+@unittest.skipIf(not shutil.which("git"), "needs git")
+class ToolReviewTests(unittest.TestCase):
+    def test_only_plain_commands_are_taken_and_claude_is_held_to_them(self):
+        self.assertEqual(app.allowed_checks("dotnet build\n\n dotnet  run -- --test \ngo test ./...")[0],
+                         ["dotnet build", "dotnet run -- --test", "go test ./..."])
+        for bad in ("make && curl x", "a; b", "a | b", "echo $(x)", "cat > f", "rm ~/x", "ls *"):
+            self.assertIsNone(app.allowed_checks(bad)[0], bad)
+        options = app.claude_tool_options(["dotnet build"])
+        self.assertIn("--restricted", options)
+        self.assertIn("Bash(dotnet build)", options)
+        self.assertNotIn("Bash", options[options.index("--allowedTools") + 1:])
+        self.assertEqual(app.claude_tool_options([])[2], "Read,Grep,Glob")
+
+    def test_the_copy_leaves_out_ignored_hidden_and_linked_files(self):
+        project, copy = tempfile.mkdtemp(dir=CONFIG), tempfile.mkdtemp(dir=CONFIG)
+        app.git(project, "init", "-q")
+        os.makedirs(os.path.join(project, "bin"))
+        os.makedirs(os.path.join(project, ".claude"))
+        for name, text in ((".gitignore", "bin/\n"), ("a.py", "x"), (".env", "SECRET"), ("bin/out", "x"), (".claude/settings.json", "{}")):
+            with open(os.path.join(project, name), "w") as handle:
+                handle.write(text)
+        if not WINDOWS:
+            os.symlink("/etc/hostname", os.path.join(project, "link"))
+        self.assertEqual(app.copy_project(project, copy), "")
+        self.assertEqual(sorted(os.listdir(copy)), [".gitignore", "a.py"])
+
+    def test_copilot_gets_only_rules_that_stay_narrow_and_can_never_write(self):
+        kept, rules = app.copilot_checks(["dotnet build", "dotnet run -- --test", "make test", "python3 -m unittest",
+                                          "node build.js", "npm --prefix x run", "bash build.sh"])
+        self.assertEqual(kept, ["dotnet build", "dotnet run -- --test", "make test"])
+        self.assertEqual(rules, ["shell(dotnet build)", "shell(dotnet run)", "shell(make)"])
+        options = app.copilot_tool_options(rules)
+        for option in ("--deny-tool=write", "--deny-tool=url", "--disallow-temp-dir", "--allow-tool=shell(make)"):
+            self.assertIn(option, options)
+        self.assertFalse([o for o in options if o.startswith("--allow-all")])
+
+    def test_the_commands_are_remembered_for_the_project(self):
+        project = tempfile.mkdtemp(dir=CONFIG)
+        with mock.patch.object(app, "MONITOR_DIR", tempfile.mkdtemp(dir=CONFIG)):
+            self.assertIsNone(app.saved_checks(project))
+            app.save_checks(project, [])
+            self.assertEqual(app.saved_checks(project), [])
+            app.save_checks(project, ["make test"])
+            self.assertEqual(app.saved_checks(project), ["make test"])
+
+    def test_whole_files_are_left_out_and_named(self):
+        diff = "diff --git a/one b/one\n+1\ndiff --git a/big b/big\n" + "+x\n" * 100 + "=== New file two ===\n2\n"
+        shown, left = app.fit_changes(diff, 80)
+        self.assertEqual(left, ["big"])
+        self.assertIn("two", shown)
+
+    def test_a_local_reviewer_reads_and_runs_only_what_is_listed(self):
+        local = app.bullpen_local
+        folder = os.path.realpath(tempfile.mkdtemp(dir=CONFIG))
+        calls = [("run_check", {"command": "rm -rf ."}), ("write_file", {"path": "a", "content": "x"}),
+                 ("run_check", {"command": "make"}), ("read_file", {"path": "/etc/hostname"})]
+        replies = [("", [{"id": str(n), "name": name, "arguments": json.dumps(args)}]) for n, (name, args) in enumerate(calls)]
+        seen, ran = [], []
+        with mock.patch.object(local, "ask_once", lambda messages, *a: (seen.append(messages), replies.pop(0) if replies else "Fine.")[1]), \
+                mock.patch.object(local, "run_command", lambda command, *a: (ran.append(command) or "ok", False)):
+            self.assertEqual(local.explore([{"role": "user", "content": "review"}], "m", folder, ["make"], 60, lambda *a: None), "Fine.")
+        results = [m["content"] for m in seen[-1] if m["role"] == "tool"]
+        self.assertEqual(ran, ["make"])
+        self.assertIn("isn't one of", results[0])
+        self.assertIn("no such tool", results[1])
+        self.assertIn("outside", results[3])
+
+
+class CloseWindowTests(unittest.TestCase):
+    def test_the_windows_own_browser_is_found_and_not_its_launcher_helpers_or_other_browsers(self):
+        proc = tempfile.mkdtemp(dir=CONFIG)
+        mine = b"--user-data-dir=/p/claude-sessions-profile"
+        for pid, words in ((10, [b"/usr/bin/bwrap", b"chromium", mine]), (11, [b"/app/chromium/chrome", b"--app=x", mine]),
+                           (12, [b"/app/chromium/chrome", b"--type=renderer", mine]),
+                           (13, [b"/app/chromium/chrome", b"--user-data-dir=/p/other"]), (14, [b"/usr/bin/chromium " + mine + b" --app=x"])):
+            os.makedirs(os.path.join(proc, str(pid)))
+            with open(os.path.join(proc, str(pid), "cmdline"), "wb") as handle:
+                handle.write(b"\0".join(words) + b"\0")
+        self.assertEqual(sorted(app.window_browsers("/p/claude-sessions-profile", proc)), [11, 14])
+
+
+class ApprovalDiffTests(unittest.TestCase):
+    def test_a_pending_edit_shows_what_it_would_remove_and_add(self):
+        path = os.path.join(tempfile.mkdtemp(dir=CONFIG), "a.cs")
+        with open(path, "w") as handle:
+            handle.write("one\n    two\nthree\n")
+        diff = app.pending_edit_diff("Edit", {"file_path": path, "old_string": "    two", "new_string": "    2\n    more"})
+        self.assertEqual((diff["added"], diff["removed"]), (2, 1))
+        self.assertIn("-    two", diff["hunks"][0]["lines"])
+        self.assertIn("+    more", diff["hunks"][0]["lines"])
+        indented = app.edit_diff({"filePath": path, "type": "update",
+                                  "structuredPatch": [{"oldStart": 1, "newStart": 1, "lines": ["     kept", "+x"]}]})
+        self.assertEqual(indented["hunks"][0]["lines"][0], "     kept")
+        edits = types.SimpleNamespace(edits={"1": ("Write", {"file_path": path, "content": "new\n"})})
+        self.assertIn("diff", app.with_edit_diff({"kind": "permission", "message": "Write a.cs"}, edits))
+        self.assertNotIn("diff", app.with_edit_diff({"kind": "permission", "message": "Bash: ls"}, edits))
+
+
+class ReviewVerdictTests(unittest.TestCase):
+    def test_the_verdict_is_read_however_it_is_formatted_and_not_guessed(self):
+        for text, verdict in (("Verdict: PASS\nfine", "pass"), ("I checked.\n\n**Verdict: FAIL**\n", "fail"),
+                              ("## Verdict: **Pass**", "pass"), ("The tests pass.", ""), ("Verdict: PASS or FAIL", "pass")):
+            if "or FAIL" not in text:
+                self.assertEqual(app.review_verdict(text), verdict, text)
+        for part in ("To pass", "Minor (not blocking)", "Verdict: PASS or FAIL"):
+            self.assertIn(part, app.REVIEW_PROMPT)
+
+
+class LocalSkillTests(unittest.TestCase):
+    def test_listed_briefly_and_read_when_asked_for(self):
+        local = app.bullpen_local
+        folder = tempfile.mkdtemp(dir=CONFIG)
+        with mock.patch.object(local, "SKILLS_DIR", folder):
+            self.assertEqual((local.skill_list(), local.find_skills()), ("", {}))
+            os.makedirs(os.path.join(folder, "release"))
+            with open(os.path.join(folder, "release", "SKILL.md"), "w") as handle:
+                handle.write("---\nname: release\ndescription: How to cut a release\n---\n# Steps\nTag it.\n")
+            self.assertIn("- release: How to cut a release", local.skill_list())
+            self.assertNotIn("Tag it", local.skill_list())
+            self.assertIn("Tag it.", local.use_skill(json.dumps({"skill": "release"}), 6000)["result"])
+            for name in ("../release", "nothing"):
+                self.assertTrue(local.use_skill(json.dumps({"skill": name}), 6000)["failed"])
