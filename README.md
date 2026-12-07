@@ -115,6 +115,12 @@ Copilot and local sessions on this computer (not tools' output), newest first. R
 it: merge the branch, then `git worktree remove` it. Once it's removed, Bullpen offers to start a session in the
 project's own folder, for Claude, Copilot and local sessions alike, and ends the old one once the new one starts.
 
+**Pull request feedback:** when the session's branch has a GitHub pull request, a **Pull request** tab lists its
+unresolved comments on lines, reviews and remarks, read with the [GitHub CLI](https://cli.github.com) (`gh`, signed
+in). Tick what you want and press **Send to this session**; nothing is sent on its own, and Bullpen writes nothing to
+GitHub. The session is told that others wrote it, to be checked rather than obeyed. The number on the tab is the
+feedback not yet sent.
+
 **Second opinion:** **Review** on an open session has Claude, Copilot or a local model look over that folder's
 changes, as a pull request would show them: everything committed on the branch since it left the main branch, and
 what isn't committed yet (on the main branch itself, what isn't pushed). You see which files would be sent first. The reviewer also gets the names in the project's top
@@ -133,7 +139,8 @@ commands run the code under review as you, which the copy doesn't confine. Long 
 you're told which; the review's words never approve a change or a command there. Each
 review folds away. A later review is given the earlier ones, says which of their points are now fixed, and compares
 from the same commit as the first, so fixes you've committed since are still seen.
-**Send its reply to the reviewer** puts the session's answer (which you can edit first) back to the same reviewer, which
+Once the session has given its final answer,
+**Send its reply to the reviewer** puts that answer (which you can edit first) back to the same reviewer, which
 says for each disputed point whether it drops it or still sees a problem. Each step happens only when you press it, and
 neither is offered while the session is working or waiting for you. Only the latest review offers a step, and only its
 next one: send it, then send the reply back.
@@ -149,7 +156,7 @@ or autopilot, with a model of your choice), a Copilot session can be driven like
   The first message is checked against Copilot's own log and typed again if it didn't arrive.
 - Approve or deny a permission, review a plan, and answer its questions (including with text of your own).
   Switch on **Allow all** or **Autopilot**.
-- The reply box offers Copilot's own commands and the skills it can run. `/ask` works as `/btw` does for Claude.
+- The reply box offers Copilot's own commands and the skills it can run. `/ask` (or `/btw`) works as `/btw` does for Claude.
   The panels other commands open (`/model`, `/permissions`, `/session`, `/tasks`, `/rewind`, `/limits`, `/help`)
   are shown live with a button for each key their hint line offers, and what one showed is kept under Commands
   once it closes. Nothing is typed into the session while a panel is open; messages wait instead.
