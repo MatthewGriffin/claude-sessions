@@ -2346,10 +2346,16 @@ def claim(session_id, name):
             return False
         time.sleep(0.01)
     try:
-        os.unlink(path)
-        return True
-    except OSError:
-        return False
+        while True:
+            try:
+                os.unlink(path)
+                return True
+            except PermissionError:  # Windows, while something is reading it, such as the app listing what's queued.
+                if time.time() > deadline:
+                    return False
+                time.sleep(0.01)
+            except OSError:
+                return False
     finally:
         turn.release()
 

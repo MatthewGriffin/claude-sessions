@@ -6663,6 +6663,24 @@ class GitChangesTests(unittest.TestCase):
         self.assertNotEqual(app.git_uncommitted(self.folder)["rev"], before)
 
 
+class ClaimWhileReadTests(unittest.TestCase):
+    def test_a_message_being_read_is_still_taken(self):
+        local = app.bullpen_local
+        session_id = "claim-while-read"
+        folder = os.path.join(local.session_dir(session_id), "inbox")
+        os.makedirs(folder, exist_ok=True)
+        self.addCleanup(shutil.rmtree, local.session_dir(session_id), True)
+        path = os.path.join(folder, "1.json")
+        with open(path, "w") as handle:
+            handle.write("{}")
+        reader = open(path)
+        timer = threading.Timer(0.3, reader.close)
+        timer.start()
+        self.addCleanup(timer.join)
+        self.assertTrue(local.claim(session_id, "1.json"))
+        self.assertFalse(os.path.exists(path))
+
+
 class LocalTestRunTests(unittest.TestCase):
     """/tests: after changes the command is run, and failures go back to the model a limited number of times."""
 
