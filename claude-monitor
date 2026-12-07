@@ -62,7 +62,8 @@ import webbrowser
 import zipfile
 import zlib
 
-import bullpen_local  # The one other file of the app. .github/bundle_local.py puts it inside this one for the Linux release.
+import bullpen_tools  # With bullpen_local, the other files of the app. .github/bundle_local.py puts them inside this one
+import bullpen_local  # for the Linux release.
 
 WINDOWS = sys.platform == "win32"
 FROZEN = bool(getattr(sys, "frozen", False))  # Built into a single program by PyInstaller.
@@ -358,8 +359,8 @@ bullpen_local.command = own_command
 
 def own_files():
     """The files this app's code is in, when it runs from source."""
-    local = getattr(bullpen_local, "__file__", None)  # None once it has been put inside this file.
-    return [PROGRAM_PATH, *([local] if local and not FROZEN else [])]
+    others = [getattr(module, "__file__", None) for module in (bullpen_local, bullpen_tools)]  # None once put inside this file.
+    return [PROGRAM_PATH, *([path for path in others if path] if not FROZEN else [])]
 
 
 def script_version():
@@ -1505,7 +1506,7 @@ class Monitor:
         if not session:
             return None
         if session.get("provider") == "local":
-            return local_commands()
+            return local_commands(session.get("cwd") or "")
         if session.get("provider") == "copilot":
             found = {c["name"]: c for c in [*copilot_commands(), *copilot_skills(session.get("cwd") or "")]}  # Skills after commands: what is typed runs the later one.
             return sorted(found.values(), key=lambda c: c["name"])
@@ -5284,6 +5285,8 @@ class LocalHistoryReader(HistoryReader):
                                    done=round(self.entry_at, 1), more=tool["message"]["more"] or len(result) > HISTORY_TOOL_TEXT)
         elif kind == "mode":
             self._add_note("Permissions changed to: " + bullpen_local.MODES.get(event.get("mode"), "unknown"))
+        elif kind == "tools":
+            self._add_note("The tools this session has were changed")
         elif kind == "model":
             self._add_note("Model changed to " + clean(str(event.get("model", ""))))
         elif kind == "clear":
@@ -5336,10 +5339,13 @@ def start_local_session(monitor, request):
     mode = str(request.get("localMode") or "auto")
     if mode not in bullpen_local.MODES:
         return False, "Choose what the session may do."
-    session_id = bullpen_local.create(cwd, model, prompt, clean(request.get("name", ""))[:MAX_NAME], mode)
+    tools = chosen_tools("local", request)
+    session_id = bullpen_local.create(cwd, model, prompt, clean(request.get("name", ""))[:MAX_NAME], mode, tools)
     started, message = bullpen_local.start_agent(session_id)
     if not started:
         bullpen_local.delete(session_id)
+    else:
+        bullpen_tools.remember("local", tools)
     monitor.invalidate()
     return started, message
 
@@ -5408,8 +5414,12 @@ def replace_outdated_agent(session_id):
     return bullpen_local.start_agent(session_id)
 
 
-def local_commands():
-    """The slash commands a local session takes. Bullpen carries them out; the model never sees them."""
+LOCAL_SKILL_CHARS = 12_000  # What /skill-name may add to a message: about a fifth of a small model's context.
+
+
+def local_commands(cwd=""):
+    """The slash commands a local session takes. Bullpen carries them out; the model never sees them. A skill's
+    name sends the message with its instructions."""
     modes = [{"value": name, "description": f"{bullpen_local.MODES[mode]}: {bullpen_local.MODE_ABOUT[mode]}"}
              for name, mode in (("ask", "ask"), ("auto", "auto"), ("accept-edits", "edits"), ("plan", "read"), ("allow-all", "all"))]
     models = [{"value": m["name"], "description": gigabytes_text(m["size"])} for m in bullpen_local.find_models()]
@@ -5420,8 +5430,11 @@ def local_commands():
               ("llama", "[setting value]", "llama.cpp settings, for every local model", [
                   {"value": key, "description": text} for key, (text, _, _) in bullpen_local.LLAMA_SETTINGS.items()]),
               ("help", "", "List these commands", [])]
-    return [{"name": name, "hint": hint, "description": text, "source": "built-in", **({"options": options} if options else {})}
-            for name, hint, text, options in listed]
+    built_in = [{"name": name, "hint": hint, "description": text, "source": "built-in", **({"options": options} if options else {})}
+                for name, hint, text, options in listed]
+    taken = {command["name"] for command in built_in}
+    return built_in + [{"name": name, "hint": "", "description": skill["description"][:200], "source": "skill"}
+                       for name, skill in sorted(bullpen_tools.find_skills(cwd).items()) if cwd and name not in taken]
 
 
 def gigabytes_text(size):
@@ -5454,7 +5467,16 @@ def local_command(monitor, session, name, value):
         done, message = rename_session(monitor, {"id": session["id"], "name": value})
         return done, message
     if name not in ("model", "compact", "clear"):
-        return False, f"/{name} isn't a command here. Type /help for the list."
+        about = bullpen_local.meta(session["id"])
+        skill = bullpen_tools.find_skills(about.get("cwd", "")).get(name)
+        if not skill:
+            return False, f"/{name} isn't a command here. Type /help for the list."
+        body = bullpen_tools.skill_body(skill)
+        if len(body) > LOCAL_SKILL_CHARS:
+            body = body[:LOCAL_SKILL_CHARS] + "\n(cut short)"
+        bullpen_local.post(session["id"], "message", text=f"/{name} {value}".strip(), files=[
+            {"name": f"SKILL.md: instructions to follow for this message. Its files are in {skill['folder']}", "content": body}])
+        return True, "Sent, with the skill's instructions."
     if session["status"] != "idle":
         return False, f"/{name} has to wait until it's idle."
     if name == "model":
@@ -5486,7 +5508,7 @@ def send_local_message(session, request, monitor=None):
         replaced, problem = replace_outdated_agent(session["id"])
         if not replaced:
             return False, problem
-    command = None if files else re.fullmatch(r"/([a-z][a-z-]*)(?:\s+(.*))?", text, re.S)
+    command = None if files else re.fullmatch(r"/([a-z][\w.:-]*)(?:\s+(.*))?", text, re.S)
     if command:
         return local_command(monitor, session, command[1], (command[2] or "").strip())
     bullpen_local.post(session["id"], "message", text=text, **({"files": files} if files else {}))
@@ -6372,8 +6394,12 @@ def start_session(monitor, request):
         command.append(f"--model={model}")
     if name:
         command.append(f"--name={name}")
+    tools = chosen_tools("claude", request)
+    command += bullpen_tools.claude_flags(session_id, tools)
     command += ["--", prompt]
     started, message = launch_session(monitor, session_id, command, cwd, trust_approved)
+    if started:
+        bullpen_tools.remember("claude", tools, session_id)
     if started and model:
         remember_model(monitor, session_id, model)
     return started, message
@@ -6466,7 +6492,10 @@ def resume_copilot_session(monitor, request):
         return False, f"Its folder no longer exists: {cwd or '(unknown)'}"
     if not shutil.which("copilot"):
         return False, "GitHub Copilot CLI (copilot) isn't installed, or isn't on your PATH."
-    started, error = new_terminal(session_id, cwd, ["copilot", f"--resume={session_id}"])
+    flags, problem = bullpen_tools.copilot_flags(session_id, bullpen_tools.session_choices(session_id), cwd)
+    if problem:
+        return False, problem
+    started, error = new_terminal(session_id, cwd, ["copilot", f"--resume={session_id}", *flags])
     if not started:
         return False, f"Could not start the session: {error}"
     ready = await_copilot_input(session_id, cwd, same_folder(request.get("trust"), cwd))
@@ -6588,9 +6617,14 @@ def start_copilot_session(monitor, request):
         command.append("--allow-all")
     if mode == "autopilot":
         command.append("--autopilot")
-    started, error = new_terminal(session_id, cwd, command)
+    tools = chosen_tools("copilot", request)
+    flags, problem = bullpen_tools.copilot_flags(session_id, tools, cwd)
+    if problem:
+        return False, problem
+    started, error = new_terminal(session_id, cwd, command + flags)
     if not started:
         return False, f"Could not start the session: {error}"
+    bullpen_tools.remember("copilot", tools, session_id)
     ready = await_copilot_input(session_id, cwd, same_folder(request.get("trust"), cwd))
     if ready is not True:
         return False, ready
@@ -6657,7 +6691,8 @@ def resume_command(session_id, entry):
     # such as bypassPermissions, also falls back to asking first.
     mode = {"default": "manual"}.get(entry.get("mode"), entry.get("mode"))
     mode = mode if mode in NEW_SESSION_MODES else "manual"
-    command = ["claude", "--resume", session_id, f"--permission-mode={mode}", *resume_model_flag(entry.get("model"))]
+    command = ["claude", "--resume", session_id, f"--permission-mode={mode}", *resume_model_flag(entry.get("model")),
+               *bullpen_tools.claude_flags(session_id, bullpen_tools.session_choices(session_id))]
     return command
 
 
@@ -6739,6 +6774,113 @@ def hosted_session(monitor, request):
 
 
 NOT_HOSTED = "This session wasn't started by the app, so the app can't type into it."
+
+
+def chosen_tools(provider, request):
+    """The tool switches for a new session: those sent, or what was chosen last time."""
+    sent = request.get("tools")
+    return bullpen_tools.read_choices(sent) if isinstance(sent, dict) else bullpen_tools.defaults(provider)
+
+
+TOOL_REPORT_SECONDS = 600
+_tool_report = {"at": 0.0, "report": None}
+
+
+def claude_tool_report():
+    """Claude Code's own list of its tools, skills and connectors. Asked for in Bullpen's folder, never in a
+    project's: a headless run there would run the project's hooks without asking whether it's trusted."""
+    if time.monotonic() - _tool_report["at"] > TOOL_REPORT_SECONDS:
+        os.makedirs(MONITOR_DIR, exist_ok=True)
+        _tool_report.update(at=time.monotonic(), report=skills_report())
+    return _tool_report["report"]
+
+
+def tools_view(monitor, query):
+    """(status, reply) listing the switches for a new session, or for a running one."""
+    session_id = query.get("id", [""])[0]
+    if session_id:
+        session = monitor.current(session_id)
+        if not session:
+            return 404, {"error": "That session is no longer running."}
+        provider, cwd = session.get("provider") or "claude", session.get("cwd") or ""
+        if provider == "local":
+            choices = bullpen_tools.read_choices(bullpen_local.meta(session_id).get("tools"))
+        else:
+            choices = bullpen_tools.session_choices(session_id)
+    else:
+        provider = query.get("provider", [""])[0]
+        if provider not in ("claude", "copilot", "local"):
+            return 400, {"error": "Invalid request."}
+        cwd = os.path.expanduser(query.get("cwd", [""])[0].strip())
+        choices = bullpen_tools.defaults(provider)
+    cwd = cwd if os.path.isabs(cwd) and os.path.isdir(cwd) else ""
+    report = claude_tool_report() if provider == "claude" else None
+    return 200, {"provider": provider, "cwd": cwd, "choices": choices,
+                 "groups": bullpen_tools.catalog(provider, cwd, choices, report)}
+
+
+def list_server_tools(monitor, request):
+    """The tools of one of Bullpen's MCP servers or an extension, which is started to ask it."""
+    key, cwd = str(request.get("key", "")), os.path.expanduser(str(request.get("cwd", "")).strip())
+    if not bullpen_tools.KEY.match(key) or not key.startswith(("mcp:", "ext:")):
+        return False, "Invalid request."
+    return bullpen_tools.list_tools(key, cwd if os.path.isabs(cwd) and os.path.isdir(cwd) else os.path.expanduser("~"))
+
+
+def mcp_settings(monitor, request):
+    """Read, replace or add to Bullpen's list of MCP servers, and sign in to them. Only from this computer."""
+    action, name = request.get("action"), str(request.get("name", ""))
+    if action == "signin":
+        return bullpen_tools.start_sign_in(name)
+    if action == "signin-state":
+        return True, dict(bullpen_tools.sign_ins.get(name) or {"state": "failed", "message": "The sign-in was given up.", "url": ""})
+    if action == "signout":
+        return bullpen_tools.sign_out(name)
+    if action == "get":
+        return True, bullpen_tools.mcp_text()
+    if action == "save":
+        return bullpen_tools.save_mcp(str(request.get("text", "")))
+    if action == "import" and request.get("source") in ("claude", "copilot"):
+        return bullpen_tools.import_mcp(request["source"])
+    return False, "Invalid request."
+
+
+def set_tools(monitor, request):
+    """Change a running session's tools. A local model takes them from its next message. Claude Code and Copilot
+    only take them when they start, so the session is ended and carried on again."""
+    tools = bullpen_tools.read_choices(request.get("tools"))
+    local = local_session(monitor, request)
+    if local and local["provider"] == "local":
+        bullpen_local.post(local["id"], "set", tools=tools)
+        return True, "Saved. It has them from its next message."
+    session = hosted_session(monitor, request)
+    if not session:
+        return False, NOT_HOSTED
+    if session["status"] != "idle":
+        return False, "Wait until it's idle: changing the tools restarts it."
+    session_id, provider = session["id"], session.get("provider") or "claude"
+    if provider == "claude":
+        with monitor.lock:
+            if session_id not in read_known()["sessions"]:
+                return False, "Turn on remembering sessions first, so that this one can be carried on."
+    else:
+        _, problem = bullpen_tools.copilot_flags(session_id, tools, session.get("cwd") or "")
+        if problem:
+            return False, problem
+    bullpen_tools.remember(provider, tools, session_id, as_default=False)
+    if not kill_terminal(session["tmux"]):
+        return False, "Could not restart the session."
+    deadline = time.time() + 15
+    while time.time() < deadline:
+        monitor.invalidate()
+        if not monitor.current(session_id):
+            break
+        time.sleep(0.3)
+    resume = resume_copilot_session if provider == "copilot" else resume_session
+    started, message = resume(monitor, {"id": session_id})
+    if not started:
+        return False, f"The tools were saved and the session ended, but it didn't start again: {message} Resume it from Previous sessions."
+    return True, "Restarted with those tools."
 
 
 def read_queue():
@@ -7929,6 +8071,7 @@ def deliver_queued(monitor):
                     state["sent"][new] = state["sent"].pop(old)
                 state["checks"].pop(old, None)
         move_btw(changes)
+        bullpen_tools.move_choices(changes)
     sessions = {s["id"]: s for s in snapshot["sessions"]}
     with queue_locked() as state:
         settle_retries_and_checks(state, sessions, monitor)
@@ -8530,6 +8673,9 @@ POST_ROUTES = {
     "/api/sessions/ffmpeg-install": install_ffmpeg,
     "/api/sessions/local-model": install_model,
     "/api/sessions/llama-settings": save_llama_settings,
+    "/api/sessions/tools": set_tools,
+    "/api/sessions/tool-list": list_server_tools,
+    "/api/sessions/mcp": mcp_settings,
     "/api/sessions/send": send_reply,
     "/api/sessions/unqueue": remove_queued,
     "/api/sessions/sendnow": send_queued_now,
@@ -9645,11 +9791,11 @@ dialog::backdrop{background:#0009}
  #hist>.dhead h2{flex:1 1 0;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
  #histClose .wide{display:none}
  #histMore{display:inline-block;font-size:16px;line-height:1;padding:4px 10px}
- #hist>.dhead:not(.more) :is(#histRename,#histUsage,#histRefresh,#histFiles,#histTerm,#histEnd){display:none}
+ #hist>.dhead:not(.more) :is(#histRename,#histUsage,#histRefresh,#histFiles,#histTools,#histTerm,#histEnd){display:none}
  #hist>.dhead.more::before{content:'';flex-basis:100%;order:1}
- #hist>.dhead :is(#renameForm,#histRename,#histUsage,#histRefresh,#histFiles,#histTerm,#histEnd){order:2}
+ #hist>.dhead :is(#renameForm,#histRename,#histUsage,#histRefresh,#histFiles,#histTools,#histTerm,#histEnd){order:2}
  #hist>.dhead.more #histUsage{flex-basis:100%;order:3}
- #hist>.dhead.more :is(#histRefresh,#histFiles,#histTerm,#histEnd){order:4}
+ #hist>.dhead.more :is(#histRefresh,#histFiles,#histTools,#histTerm,#histEnd){order:4}
 }
 #histPage{flex:1;min-height:0;display:flex}
 #histChat{flex:1;min-width:0;display:flex;flex-direction:column}
@@ -9903,11 +10049,22 @@ textarea{min-height:110px;resize:vertical}
 #trustAsk code{color:var(--text);font:inherit;font-weight:700}#trustAsk p{margin:0}
 .row{display:flex;gap:8px;justify-content:flex-end}
 .note{color:var(--dim);font-size:12px;margin:0}
+#toolsDlg,#mcpDlg{width:min(600px,calc(100vw - 32px))}
+.dlgbody{padding:16px;display:grid;gap:12px}.dlgbody h2{font-size:15px;margin:0}
+.toollist{max-height:min(46vh,420px);overflow-y:auto;display:grid;gap:2px;align-content:start;margin:6px 0}
+.toolgroup{display:flex;align-items:center;gap:8px;margin:8px 0 2px;font-size:12px;font-weight:700}
+.toolgroup button,.toolrow button{font-size:11px;padding:1px 7px}
+.toolrow{display:flex;align-items:baseline;gap:8px;min-width:0}
+.toolrow label{display:flex;flex-direction:row;align-items:baseline;gap:7px;flex:1;min-width:0;color:var(--text);cursor:pointer}
+.toolrow input{width:auto;margin:0;flex:none;align-self:center}
+.toolrow .about{color:var(--dim);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;min-width:0}
+.subtools{margin-left:24px;display:grid;gap:2px}
+#mcpText{min-height:260px;font-family:ui-monospace,Consolas,monospace;font-size:12px;white-space:pre;tab-size:2}
 </style></head><body>
 <header><h1>Bullpen</h1><span id="summary">connecting…</span><span id="error"></span><button id="updateApp" class="primary update" hidden><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M8 1.5v8.5M4.5 6.5 8 10l3.5-3.5M2.5 12.5v2h11v-2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg><span></span></button><button id="restartApp" class="primary" title="Loads the new version of this app. Your sessions keep running." hidden>Restart to update</button><button id="devices">Devices</button><button id="phoneBtn" title="Use this app from your phone, on the same Wi-Fi" aria-label="Phone access"><svg viewBox="0 0 16 16" width="14" height="16" aria-hidden="true"><rect x="4" y="1.5" width="8" height="13" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M7 12h2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg></button><button id="new" class="primary">New session</button></header>
 <main id="grid"></main><div id="empty" hidden>No sessions running.</div>
 <section id="previous" aria-labelledby="prevTitle"><div id="prevHead"><h2 id="prevTitle">Previous sessions</h2><button id="prevAll" type="button" hidden>Resume all</button><select id="prevClear" aria-label="Clear old previous sessions" title="Removes older sessions from this list. Their conversations are not deleted." hidden></select><label title="Keeps a list of sessions that have ended, for example after a restart, so you can bring them back. Turning this off clears the list."><input id="prevRemember" type="checkbox">Remember sessions</label></div><div id="prevErr" role="alert"></div><div id="prevList"></div><div id="prevPager" hidden></div></section>
-<dialog id="askDlg" aria-labelledby="askText"><form method="dialog" id="askForm"><p id="askText"></p><div class="askbtns"><button value="no" id="askNo">Cancel</button><button value="yes" id="askYes" class="primary">OK</button></div></form></dialog><dialog id="hist" aria-labelledby="histName"><div class="dhead"><button id="histClose" aria-label="Back to sessions">←<span class="wide"> Sessions</span></button><span id="histProv" class="prov"></span><h2 id="histName"></h2><span id="histModel" title="The model this session is using"></span><span id="histCtx"></span><button id="histMore" type="button" aria-expanded="false" aria-label="More actions" title="More actions">⋯</button><button id="histUpdateApp" class="primary update" hidden><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M8 1.5v8.5M4.5 6.5 8 10l3.5-3.5M2.5 12.5v2h11v-2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg><span></span></button><button id="histRestartApp" class="primary" title="Loads the new version of this app. Your sessions keep running." hidden>Restart to update</button><form id="renameForm" hidden><input id="renameText" aria-label="Session name" maxlength="80" autocomplete="off" placeholder="Leave empty for its original name"><button type="submit" class="primary">Save</button><button type="button" id="renameCancel">Cancel</button></form><button id="histRename">Rename</button><span id="histUsage" class="usage"></span><button id="histRefresh" title="Save progress to the project's notes, clear the chat, then read the notes and carry on">Fresh start</button><button id="histFiles" aria-expanded="false">Files changed</button><button id="histTerm">Open in terminal</button><button id="histAdopt" hidden title="Ends the copy in its own terminal and carries on with the same session here">Move into app</button><button id="histEnd">End session</button><button id="histAllow" hidden title="Same as typing /allow-all: stop asking for permission in this session">Allow all</button><button id="histAuto" hidden title="Same as typing /autopilot: let it keep going without you">Autopilot</button></div><div id="previewHandle" class="resizer" role="separator" aria-orientation="vertical" aria-label="Resize the preview. Double-click to reset." tabindex="0" title="Drag to resize. Double-click to reset." hidden></div><div id="histPage"><div id="histDevices" aria-label="Live preview" hidden><section id="printCtl" aria-label="Printer controls" hidden></section></div><div id="histChat"><div id="histHint"></div><div id="histBody"></div>
+<dialog id="askDlg" aria-labelledby="askText"><form method="dialog" id="askForm"><p id="askText"></p><div class="askbtns"><button value="no" id="askNo">Cancel</button><button value="yes" id="askYes" class="primary">OK</button></div></form></dialog><dialog id="hist" aria-labelledby="histName"><div class="dhead"><button id="histClose" aria-label="Back to sessions">←<span class="wide"> Sessions</span></button><span id="histProv" class="prov"></span><h2 id="histName"></h2><span id="histModel" title="The model this session is using"></span><span id="histCtx"></span><button id="histMore" type="button" aria-expanded="false" aria-label="More actions" title="More actions">⋯</button><button id="histUpdateApp" class="primary update" hidden><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M8 1.5v8.5M4.5 6.5 8 10l3.5-3.5M2.5 12.5v2h11v-2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg><span></span></button><button id="histRestartApp" class="primary" title="Loads the new version of this app. Your sessions keep running." hidden>Restart to update</button><form id="renameForm" hidden><input id="renameText" aria-label="Session name" maxlength="80" autocomplete="off" placeholder="Leave empty for its original name"><button type="submit" class="primary">Save</button><button type="button" id="renameCancel">Cancel</button></form><button id="histRename">Rename</button><span id="histUsage" class="usage"></span><button id="histRefresh" title="Save progress to the project's notes, clear the chat, then read the notes and carry on">Fresh start</button><button id="histFiles" aria-expanded="false">Files changed</button><button id="histTools" hidden title="Switch tools, MCP servers, skills and extensions on or off for this session">Tools</button><button id="histTerm">Open in terminal</button><button id="histAdopt" hidden title="Ends the copy in its own terminal and carries on with the same session here">Move into app</button><button id="histEnd">End session</button><button id="histAllow" hidden title="Same as typing /allow-all: stop asking for permission in this session">Allow all</button><button id="histAuto" hidden title="Same as typing /autopilot: let it keep going without you">Autopilot</button></div><div id="previewHandle" class="resizer" role="separator" aria-orientation="vertical" aria-label="Resize the preview. Double-click to reset." tabindex="0" title="Drag to resize. Double-click to reset." hidden></div><div id="histPage"><div id="histDevices" aria-label="Live preview" hidden><section id="printCtl" aria-label="Printer controls" hidden></section></div><div id="histChat"><div id="histHint"></div><div id="histBody"></div>
 <div id="histFoot"><div id="failBox" role="alert" hidden><span id="failText"></span><button id="failNow" type="button">Retry now</button><button id="failReset" type="button" class="primary"></button><button id="failCancel" type="button">Cancel retry</button><button id="failDismiss" type="button">Dismiss</button></div><pre id="screen" hidden></pre><div id="keys"></div><div id="replyErr" role="alert"></div><div id="replySlow" role="status"></div><div id="replyNote"></div><div id="replyDraft" hidden><span id="replyDraftText"></span> <button id="replyDraftClear" type="button">Empty its input box</button></div><div id="queue" hidden></div>
 <div id="replyImages" aria-label="Files to send" hidden></div><form id="replyForm"><div id="cmdList" role="listbox" aria-label="Commands" hidden></div><button id="replyCamera" type="button" title="Take a photo" aria-label="Take a photo" hidden><svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="M2 4.5h3l1.2-2h3.6l1.2 2h3v9H2z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><circle cx="8" cy="8.7" r="2.5" fill="none" stroke="currentColor" stroke-width="1.5"/></svg></button><input id="replyCameraFile" type="file" accept="image/jpeg" capture="environment" hidden><button id="replyAttach" type="button" title="Add pictures or documents. You can also drop them onto the session, or paste pictures into the reply box." aria-label="Add files"><svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><rect x="2" y="3" width="12" height="10" rx="1" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M3 12l3.5-4 2.5 3 1.5-1.5L13 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><circle cx="10.5" cy="6" r="1" fill="currentColor"/></svg></button><input id="replyFile" type="file" multiple hidden><textarea id="replyText" aria-label="Reply" aria-controls="cmdList" aria-autocomplete="list" placeholder="Reply…"></textarea><button id="replySend" type="submit" class="primary">Send</button></form></div></div><div id="sideHandle" class="resizer" role="separator" aria-orientation="vertical" aria-label="Resize the side panel. Double-click to reset." tabindex="0" title="Drag to resize. Double-click to reset." hidden></div><aside id="histSide" hidden><div id="sideTabs" role="tablist" aria-label="What to show" hidden><button id="tabChat" type="button" role="tab" hidden>Chat</button><button id="tabPreview" type="button" role="tab">Preview</button><button id="tabRequests" type="button" role="tab" hidden>Requests</button><button id="tabBtw" type="button" role="tab" title="Slash commands: what they showed, side questions (/btw), and any panel open now" hidden>Commands</button><button id="tabFiles" type="button" role="tab">Files changed</button><button id="tabContext" type="button" role="tab" title="What fills this session's context window">Context</button><button id="tabAgents" type="button" role="tab" hidden>Subagents</button></div><div id="histChanges" aria-label="Files changed"></div><div id="reqBox" aria-label="Requests" hidden></div><div id="btwBox" aria-label="Commands" hidden><section id="panelLive" aria-label="Panel open on its screen" hidden><h3 id="panelTitle"></h3><div class="reqnote">A command has this panel open on the session’s screen. Use the buttons as you would the keys. Messages wait in the queue until it closes.</div><pre id="panelText"></pre><div id="panelOpts" class="panelbtns"></div><div id="panelKeys" class="panelbtns"></div><form id="panelType"><input id="panelTypeText" aria-label="Type into the panel" placeholder="Type into it, such as to search or filter" maxlength="200" autocomplete="off"><button type="submit">Type</button></form><div id="panelErr" class="err"></div></section><div id="cmdHist"></div></div><div id="ctxBox" aria-label="Context" hidden></div><div id="startedBox" aria-label="Sessions it started" hidden></div><div id="agentList" aria-label="Subagents" hidden></div></aside></div></dialog>
 <dialog id="devDlg" aria-labelledby="devTitle"><div class="dhead"><h2 id="devTitle">Devices</h2><button id="devClose" style="margin-left:auto">Close</button></div><div id="devEmpty">No emulators or devices found. Emulators appear here once they start, and -no-window keeps them from opening their own window.</div><div id="devGrid"></div>
@@ -9925,6 +10082,8 @@ textarea{min-height:110px;resize:vertical}
 <p id="phoneErr" role="alert"></p>
 <p class="note">Anyone on your network who gets this link can control your sessions, so only share it with your own devices. The connection isn't encrypted, so use it on your home Wi-Fi, not public Wi-Fi. Turning this off stops the app listening on the network.</p>
 </div></dialog>
+<dialog id="toolsDlg" aria-labelledby="toolsTitle"><div class="dlgbody"><h2 id="toolsTitle">Tools for this session</h2><p id="toolsNote" class="note"></p><div id="toolsBox"></div><p id="toolsSaid" class="note" role="status"></p><div class="row"><button type="button" id="toolsCancel">Close</button><button type="button" id="toolsApply" class="primary">Apply</button></div></div></dialog>
+<dialog id="mcpDlg" aria-labelledby="mcpTitle"><div class="dlgbody"><h2 id="mcpTitle">Bullpen’s MCP servers</h2><p class="note">Claude Code, Copilot and local models are all given these, as well as the ones each program has already. Each needs a “command” (with “args” and “env”) or a “url” (with “headers”). If one needs you to sign in, local models use the Sign in button beside it under Tools. A server’s command runs on this computer, so only add ones you trust.</p><textarea id="mcpText" spellcheck="false" aria-label="MCP servers, as JSON"></textarea><p id="mcpSaid" class="note" role="status"></p><div class="row"><button type="button" data-import="copilot">Add Copilot’s</button><button type="button" data-import="claude">Add Claude Code’s</button><button type="button" id="mcpCancel">Close</button><button type="button" id="mcpSave" class="primary">Save</button></div></div></dialog>
 <dialog id="newDlg" aria-labelledby="newTitle"><form id="newForm"><h2 id="newTitle">New session</h2>
 <label>Program<select id="newProg"><option value="claude">Claude Code</option><option value="copilot">GitHub Copilot CLI</option><option value="local">Local model</option></select></label>
 <div id="newLocalBox" hidden><label>Model<select id="newLocalModel"></select></label>
@@ -9937,7 +10096,8 @@ textarea{min-height:110px;resize:vertical}
 <label id="newModelRow">Model<select id="newModel"><option value="">Default (your Claude Code setting)</option><option value="fable">Fable (most capable)</option><option value="opus">Opus</option><option value="sonnet">Sonnet (faster, uses less of your limit)</option><option value="haiku">Haiku (fastest, for simple tasks)</option><option value="opusplan">Opus to plan, Sonnet to do the work</option></select></label>
 <label id="newCopilotModelRow" hidden>Model<input id="newCopilotModel" list="copilotModels" placeholder="Auto (let Copilot choose)" autocomplete="off" maxlength="100"><datalist id="copilotModels"></datalist></label>
 <label id="newModeRow">Permissions<select id="newMode"><option value="manual">Ask me first</option><option value="acceptEdits">Accept file edits automatically</option><option value="plan">Plan only</option><option value="auto">Auto (Claude Code decides what needs asking)</option></select></label>
-<p id="newLocalNote" class="note" hidden>The model runs on this computer, and Bullpen sends nothing anywhere. It reads and changes only files in this folder, but a command you allow can do anything you can, so read each one first. It keeps running after you close the window. Small models make mistakes, so check what it tells you.</p>
+<details id="newTools"><summary id="newToolsSummary">Tools</summary><div id="newToolsBox"></div></details>
+<p id="newLocalNote" class="note" hidden>The model runs on this computer, and Bullpen sends nothing anywhere itself. Its file tools stay in this folder unless you allow more, but a command, MCP server or extension you allow can do anything you can, including using the network. It keeps running after you close the window. Small models make mistakes, so check what it tells you.</p>
 <p id="newNote" class="note">It runs without a terminal and works directly in this folder. You can reply and approve from this app, and it keeps running after you close the window. If the folder isn't trusted yet, you'll be asked first.</p>
 <div id="trustAsk" role="alert" hidden><p><b>Trust this folder?</b> <code id="trustPath"></code></p><p>The session will be able to read, edit and run files here, and any hooks or settings the folder defines will apply. Only trust a project you created or know is safe. This is remembered for future sessions.</p><div class="row"><button type="button" id="trustNo">Don't trust</button><button type="button" id="trustYes" class="deny">Trust and start session</button></div></div>
 <div id="newErr" role="alert"></div><div class="row"><button type="button" id="newCancel">Cancel</button><button type="submit" id="newStart" class="primary">Start session</button></div></form></dialog>
@@ -11035,6 +11195,7 @@ function updateFoot(s){
  if(agentCount!==total){agentCount=total;layoutPreview()}
  $('histName').textContent=s.name;provBadge($('histProv'),s);
  const local=s.provider==='local';
+ $('histTools').hidden=!(local||s.hosted);
  $('replyAttach').hidden=false;
  $('replyCamera').hidden=local||!matchMedia('(pointer:coarse)').matches;
  if(local){localFoot(s);return}
@@ -12197,9 +12358,139 @@ function setProgram(){
  $('newCopilotModelRow').hidden=p!=='copilot';
  $('newLocalBox').hidden=$('newLocalNote').hidden=p!=='local';
  $('newNote').hidden=p==='local';
+ newTools.reset();
  if(p==='local')loadLocal();
 }
 const gigabytes=n=>(n/1073741824).toFixed(1)+' GB';
+// The switches for a session's tools. query() says which session they're for; only what differs from the
+// default is kept, and sent.
+function toolPicker(box,query,summary){
+ let data=null,choices={},touched={},asked=0;
+ const onPhone=!['127.0.0.1','localhost'].includes(location.hostname);
+ function count(){
+  if(!summary)return;
+  const items=data?data.groups.flatMap(g=>g.items):[];
+  summary.textContent=data?'Tools ('+items.filter(i=>choices[i.key]??i.default).length+' of '+items.length+' on)':'Tools';
+ }
+ function set(key,on,standard){
+  touched[key]=on;
+  if(on===standard)delete choices[key];else choices[key]=on;
+  count();
+ }
+ function row(parent,item){
+  const line=el('div','toolrow',parent),label=el('label','',line),input=el('input','',label);
+  input.type='checkbox';input.checked=choices[item.key]??item.default;input.dataset.key=item.key;
+  el('span','',label,item.label);
+  if(item.about)el('span','about',label,item.about);
+  label.title=item.about||item.label;
+  if(item.tokens)el('span','note',line,'~'+item.tokens+' tokens');
+  input.addEventListener('change',()=>set(item.key,input.checked,item.default));
+  return line;
+ }
+ // The sign-in happens in your own browser; this only waits to hear how it went.
+ function signInButton(parent,line,item){
+  const button=el('button','',line,item.signin==='in'?'Sign out':'Sign in'),said=el('div','subtools',parent);
+  button.type='button';
+  button.addEventListener('click',async()=>{
+   button.disabled=true;
+   if(item.signin==='in'){await post('mcp',{action:'signout',name:item.label});return load()}
+   let d=await post('mcp',{action:'signin',name:item.label});
+   while(!d.error&&d.message.state==='waiting'&&said.isConnected){
+    said.replaceChildren(el('p','note',null,d.message.message));
+    if(d.message.url){const link=el('a','',said.firstChild,' Open it again');link.href=d.message.url;link.target='_blank';link.rel='noopener noreferrer'}
+    await new Promise(done=>setTimeout(done,1500));
+    d=await post('mcp',{action:'signin-state',name:item.label});
+   }
+   if(!said.isConnected)return;
+   if(!d.error&&d.message.state==='done')return load();
+   button.disabled=false;said.replaceChildren(el('p','note',null,d.error||d.message.message));
+  });
+ }
+ // A server or extension is only started, to ask for its tools, when you ask to see them.
+ function showable(parent,item){
+  const line=row(parent,item);
+  if(item.signin&&!onPhone)signInButton(parent,line,item);
+  const more=el('button','',line,'Tools'),sub=el('div','subtools',parent);
+  more.type='button';more.setAttribute('aria-expanded','false');
+  more.addEventListener('click',async()=>{
+   if(more.getAttribute('aria-expanded')==='true'){sub.replaceChildren();more.setAttribute('aria-expanded','false');return}
+   more.setAttribute('aria-expanded','true');sub.replaceChildren(el('p','note',null,'Starting it to ask…'));
+   const d=await post('tool-list',{key:item.key,cwd:data.cwd});
+   if(more.getAttribute('aria-expanded')!=='true')return;
+   if(d.error){sub.replaceChildren(el('p','note',null,d.error));return}
+   sub.replaceChildren();
+   if(!d.message.length)el('p','note',sub,'It has no tools.');
+   for(const t of d.message)row(sub,{key:item.key+'/'+t.name,label:t.name,about:t.about,default:true,tokens:data.provider==='local'?t.tokens:0});
+  });
+ }
+ function draw(){
+  box.replaceChildren();
+  const list=el('div','toollist',box);
+  for(const group of data.groups){
+   const head=el('div','toolgroup',list,group.title);
+   for(const [text,on] of [['All',true],['None',false]]){
+    const b=el('button','',head,text);b.type='button';
+    b.addEventListener('click',()=>{for(const i of group.items)set(i.key,on,i.default);draw()});
+   }
+   for(const item of group.items)(item.tools?showable:row)(list,item);
+  }
+  if(data.provider==='local')el('p','note',box,'Every tool switched on takes some of the model’s small context, so choose only what the job needs.');
+  if(!onPhone){const b=el('button','',box,'Edit MCP servers…');b.type='button';b.addEventListener('click',()=>editMcp(load))}
+  count();
+ }
+ async function load(){
+  const q=query(),mine=++asked;
+  if(!q)return;
+  box.replaceChildren(el('p','note',null,'Loading…'));
+  let d;
+  try{const r=await fetch('/api/tools?'+new URLSearchParams(q),{cache:'no-store'});d=await r.json()}catch(e){d={error:'Lost connection to claude-monitor.'}}
+  if(mine!==asked)return;
+  if(d.error){box.replaceChildren(el('p','note',null,d.error));return}
+  data=d;choices={...d.choices};
+  for(const [key,on] of Object.entries(touched))choices[key]=on;
+  draw();
+ }
+ return {load,value:()=>data?{...choices}:null,reset(){data=null;choices={};touched={};asked++;box.replaceChildren();count();if(box.closest('details')?.open)load()}};
+}
+const newTools=toolPicker($('newToolsBox'),()=>({provider:$('newProg').value,cwd:$('newCwd').value}),$('newToolsSummary'));
+$('newTools').addEventListener('toggle',()=>{if($('newTools').open&&!newTools.value())newTools.load()});
+$('newCwd').addEventListener('change',()=>{if($('newTools').open)newTools.load()});
+let toolsFor='';
+const sessionTools=toolPicker($('toolsBox'),()=>toolsFor?{id:toolsFor}:null);
+$('histTools').addEventListener('click',()=>{
+ toolsFor=histSession;
+ const local=(cards.get(histSession)||{session:{}}).session.provider==='local';
+ $('toolsNote').textContent=local?'Changes apply from its next message.':'Applying restarts the session and carries on the same conversation, so it has to be idle.';
+ $('toolsSaid').textContent='';$('toolsApply').disabled=false;
+ sessionTools.reset();$('toolsDlg').showModal();sessionTools.load();
+});
+$('toolsCancel').addEventListener('click',()=>$('toolsDlg').close());
+$('toolsApply').addEventListener('click',async()=>{
+ const tools=sessionTools.value();
+ if(!tools)return;
+ $('toolsApply').disabled=true;$('toolsSaid').textContent='Applying…';
+ const d=await post('tools',{id:toolsFor,tools});
+ $('toolsSaid').textContent=d.error||d.message;$('toolsApply').disabled=false;
+ refresh();
+});
+let mcpSaved=null;
+async function editMcp(saved){
+ mcpSaved=saved;$('mcpSaid').textContent='';
+ const d=await post('mcp',{action:'get'});
+ $('mcpText').value=d.error?'':d.message;$('mcpSaid').textContent=d.error||'';
+ $('mcpDlg').showModal();
+}
+async function changeMcp(body){
+ const d=await post('mcp',body);
+ $('mcpSaid').textContent=d.error||d.message;
+ if(d.error)return;
+ const now=await post('mcp',{action:'get'});
+ if(!now.error)$('mcpText').value=now.message;
+ mcpSaved?.();
+}
+$('mcpSave').addEventListener('click',()=>changeMcp({action:'save',text:$('mcpText').value}));
+for(const b of $('mcpDlg').querySelectorAll('[data-import]'))b.addEventListener('click',()=>changeMcp({action:'import',source:b.dataset.import}));
+$('mcpCancel').addEventListener('click',()=>$('mcpDlg').close());
 let localTimer=0;
 // The model files on this computer, and whether llama.cpp, which runs them, is there yet.
 async function loadLocal(){
@@ -12256,7 +12547,7 @@ async function startNew(trust){
  start.disabled=yes.disabled=true;start.textContent=yes.textContent='Starting…';$('newErr').textContent='';
  try{
   const r=await fetch('/api/sessions/new',{method:'POST',headers:{'Content-Type':'application/json'},
-   body:JSON.stringify({provider:$('newProg').value,cwd:$('newCwd').value,prompt:$('newPrompt').value,name:$('newName').value,mode:$('newMode').value,localMode:$('newMode').value,model:$('newProg').value==='copilot'?$('newCopilotModel').value.trim():$('newProg').value==='local'?$('newLocalPath').value.trim()||$('newLocalModel').value:$('newModel').value,trust})});
+   body:JSON.stringify({provider:$('newProg').value,cwd:$('newCwd').value,prompt:$('newPrompt').value,name:$('newName').value,mode:$('newMode').value,localMode:$('newMode').value,model:$('newProg').value==='copilot'?$('newCopilotModel').value.trim():$('newProg').value==='local'?$('newLocalPath').value.trim()||$('newLocalModel').value:$('newModel').value,tools:newTools.value()??undefined,trust})});
   const d=await r.json().catch(()=>({error:'Unexpected response (HTTP '+r.status+').'}));
   if(d.needsTrust){askTrust(d.cwd);return}
   askTrust(null);
@@ -12749,6 +13040,8 @@ def run_web(monitor, port, open_browser, app_browser_command=None, browser_pid=N
                     self.send_json(404, {"error": "That session is no longer running."})
                 else:
                     self.send_json(200, {"commands": commands})
+            elif parts.path == "/api/tools":
+                self.send_json(*tools_view(monitor, query))
             elif parts.path == "/api/local":
                 self.send_json(200, bullpen_local.overview())
             elif parts.path == "/api/folders":
@@ -12846,7 +13139,7 @@ def run_web(monitor, port, open_browser, app_browser_command=None, browser_pid=N
                 self.send_json(200, {"code": code})
                 return
             action = POST_ROUTES.get(self.path)
-            if self.on_phone and action in (set_phone, install_engine, install_ffmpeg, install_model, open_changed_file, save_llama_settings):
+            if self.on_phone and action in (set_phone, install_engine, install_ffmpeg, install_model, open_changed_file, save_llama_settings, mcp_settings):
                 self.respond(403, "text/plain", b"forbidden")  # Only this computer turns phone access on or installs programs.
                 return
             if not action:

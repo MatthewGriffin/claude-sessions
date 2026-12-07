@@ -1,20 +1,24 @@
-"""Put bullpen_local.py inside the app, for the Linux release, which is one file: bundle_local.py claude-monitor bullpen_local.py"""
+"""Put the app's modules inside it, for the Linux release, which is one file:
+bundle_local.py claude-monitor bullpen_tools.py bullpen_local.py (a module goes after any it imports)."""
+import os
 import re
 import sys
 
-app, module = sys.argv[1], sys.argv[2]
+app, modules = sys.argv[1], sys.argv[2:]
 with open(app, encoding="utf-8", newline="") as handle:
     source = handle.read()
-with open(module, encoding="utf-8") as handle:
-    code = handle.read()
-inside = ('bullpen_local = __import__("types").ModuleType("bullpen_local")  # bullpen_local.py, put here for the single-file release.\n'
-          'sys.modules["bullpen_local"] = bullpen_local\n'
-          f'exec(compile({code!r}, "bullpen_local.py", "exec"), bullpen_local.__dict__)')
-if "\r\n" in source:
-    inside = inside.replace("\n", "\r\n")
-bundled, count = re.subn(r"^import bullpen_local\b[^\r\n]*", lambda _: inside, source, flags=re.M)
-if count != 1:
-    sys.exit("The line importing bullpen_local wasn't found")
+for module in modules:
+    name = os.path.splitext(os.path.basename(module))[0]
+    with open(module, encoding="utf-8") as handle:
+        code = handle.read()
+    inside = (f'{name} = __import__("types").ModuleType("{name}")  # {name}.py, put here for the single-file release.\n'
+              f'sys.modules["{name}"] = {name}\n'
+              f'exec(compile({code!r}, "{name}.py", "exec"), {name}.__dict__)')
+    if "\r\n" in source:
+        inside = inside.replace("\n", "\r\n")
+    source, count = re.subn(rf"^import {name}\b[^\r\n]*", lambda _: inside, source, flags=re.M)
+    if count != 1:
+        sys.exit(f"The line importing {name} wasn't found")
 with open(app, "w", encoding="utf-8", newline="") as handle:
-    handle.write(bundled)
-print("bullpen_local.py is inside the app")
+    handle.write(source)
+print(", ".join(modules) + " put inside the app")

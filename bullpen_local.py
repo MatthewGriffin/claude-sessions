@@ -12,8 +12,9 @@ They share files in the "local" folder of Bullpen's own folder, which only this 
 a record (events.jsonl) per session that only its agent writes, an inbox of things for the agent to
 do, and a lease per session saying which model it wants.
 
-This version only reads: the model can list, search and read files in the session's folder. It can't
-change a file, run a command or reach the network.
+The model gets the file, command and web tools below, and what the user switches on for a session from
+bullpen_tools.py: skills, MCP servers and Copilot extensions. Changes, commands and outside tools are
+asked about first, unless the session's mode says otherwise.
 """
 import contextlib
 import difflib
@@ -38,6 +39,8 @@ import urllib.parse
 import urllib.request
 import uuid
 import zipfile
+
+import bullpen_tools
 
 WINDOWS = sys.platform == "win32"
 BASE = os.path.join(os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude"), "monitor", "local")
@@ -709,8 +712,9 @@ class Files:
     """Reading and writing in the project folder, and elsewhere only where the user has allowed, whatever a request
     says and wherever links point. permit(folder) asks for a folder outside the project; without it there's none."""
 
-    def __init__(self, root, permit=None, granted=()):
+    def __init__(self, root, permit=None, granted=(), readable=()):
         self.root = os.path.realpath(root)
+        self.readable = [os.path.realpath(folder) for folder in readable]  # Skills' folders: read, never write.
         self.permit, self.granted = permit, [os.path.realpath(folder) for folder in granted]
         claude = os.path.dirname(os.path.dirname(BASE))  # Claude's own folder, which holds Bullpen's.
         self.claude, self.own = os.path.realpath(claude), os.path.realpath(os.path.dirname(BASE))
@@ -722,7 +726,7 @@ class Files:
         """Bullpen's own records, where a written file could answer an approval, and Claude's sign-in."""
         return inside(full, self.own) or os.path.basename(full).lower() == ".credentials.json"
 
-    def resolve(self, name):
+    def resolve(self, name, writing=False):
         name = str(name or ".").strip().strip('"') or "."
         if "\0" in name or (WINDOWS and ":" in os.path.splitdrive(name)[1]):  # A colon names a hidden stream on Windows.
             raise Refused(f"Not a file name: {name}")
@@ -738,7 +742,7 @@ class Files:
             raise Refused(f"{name} is private to Bullpen or Claude, and can't be used.")
         if os.path.exists(full) and not (os.path.isfile(full) or os.path.isdir(full)):
             raise Refused(f"{name} isn't a file or a folder.")  # A device or a pipe, such as NUL.
-        if not self.allowed_here(full):
+        if not self.allowed_here(full) and (writing or not any(inside(full, folder) for folder in self.readable)):
             if not self.permit:
                 raise Refused(f"Only files in the project folder can be read, and {name} is outside it.")
             folder = full if os.path.isdir(full) else os.path.dirname(full)
@@ -885,7 +889,7 @@ class Files:
     # ---- changes. Each is worked out first, so it can be shown for approval, then made.
 
     def writable(self, path):
-        full = self.resolve(path)
+        full = self.resolve(path, writing=True)
         if full == self.root or os.path.isdir(full):
             raise Refused(f"{path} is a folder, not a file.")
         if os.path.basename(full).lower() == ".claude.json" or (inside(full, self.claude) and not inside(self.root, self.claude)):
@@ -1045,7 +1049,7 @@ def fetch_page(url, permit, start=0):
             f"{text[start:start + room] or '(nothing)'}{more}")
 
 
-def tool(name, description, required, **properties):
+def tool(name, description, required, /, **properties):
     return {"type": "function", "function": {"name": name, "description": description, "parameters": {
         "type": "object", "properties": {key: {"type": kind, "description": text} for key, (kind, text) in properties.items()},
         "required": required, "additionalProperties": False}}}
@@ -1070,7 +1074,9 @@ COMMAND_TOOL = tool("run_command", "Run a command in the project folder and get 
 ACTION_TOOLS = [*EDIT_TOOLS, COMMAND_TOOL]
 WEB_TOOL = tool("fetch_url", "Open a web page and read its text.", ["url"], url=("string", "Whole address, starting https://"),
                 start=("integer", "Character to start at, to read on through a long page"))
-ARGUMENTS = {t["function"]["name"]: t["function"]["parameters"] for t in [*TOOLS, WEB_TOOL, *ACTION_TOOLS]}
+SKILL_TOOL = tool("use_skill", "Read the instructions of a skill.", ["name"], **{"name": ("string", "The skill's name")},
+                  start=("integer", "Character to start at, to read on through a long one"))
+ARGUMENTS = {t["function"]["name"]: t["function"]["parameters"] for t in [*TOOLS, WEB_TOOL, *ACTION_TOOLS, SKILL_TOOL]}
 READING = tuple(t["function"]["name"] for t in TOOLS)
 # What a session may do, in the words Claude Code and Copilot use. "ask": every change and command needs approval.
 # "auto": so do they, unless the user's own message plainly asked for them. "edits": only commands do.
@@ -1146,7 +1152,7 @@ def describe_call(name, raw):
     """One line for a tool request."""
     try:
         arguments = json.loads(raw or "{}")
-        detail = arguments.get("command") or arguments.get("url") or arguments.get("path") or arguments.get("text") or arguments.get("folder") or ""
+        detail = next((arguments[key] for key in ("command", "url", "path", "text", "folder", "name", "query") if arguments.get(key)), "")
     except (ValueError, AttributeError):
         detail = ""
     detail = " ".join(str(detail).split())[:200]
@@ -1198,6 +1204,30 @@ def post(session_id, kind, **fields):
     write_json(os.path.join(folder, name), {"type": kind, **fields})
 
 
+def claim(session_id, name):
+    """Remove one thing from the inbox. True only for the one caller that did it, who alone may act on it. They take
+    turns, as Windows can tell two deletes of a file made at the same instant that both worked."""
+    folder = session_dir(session_id)
+    path = os.path.join(folder, "inbox", name)
+    if not os.path.exists(path):
+        return False
+    deadline = time.time() + 5
+    while True:
+        turn = Only(os.path.join(folder, "inbox.lock"))
+        if turn.held:
+            break
+        if time.time() > deadline:
+            return False
+        time.sleep(0.01)
+    try:
+        os.unlink(path)
+        return True
+    except OSError:
+        return False
+    finally:
+        turn.release()
+
+
 def take_inbox(session_id, only=None):
     """The things waiting for an agent, oldest first, taken out of the inbox. With `only`, just those of that kind."""
     folder = os.path.join(session_dir(session_id), "inbox")
@@ -1209,7 +1239,8 @@ def take_inbox(session_id, only=None):
     for name in names:
         item = read_json(os.path.join(folder, name))
         if item and (only is None or item.get("type") in only):
-            remove(os.path.join(folder, name))
+            if not claim(session_id, name):
+                continue  # Someone else took it first.
             taken.append(item)
             if only is None:
                 break  # One at a time, so the rest are still there if this one ends the agent.
@@ -1287,13 +1318,7 @@ def queued(session_id):
 
 def unqueue(session_id, item_id):
     """Take a waiting message back. False if it's gone, as when it has started."""
-    if not re.fullmatch(r"[0-9a-f-]+", str(item_id)):
-        return False
-    try:
-        os.unlink(os.path.join(session_dir(session_id), "inbox", item_id + ".json"))
-    except OSError:
-        return False
-    return True
+    return bool(re.fullmatch(r"[0-9a-f-]+", str(item_id))) and claim(session_id, item_id + ".json")
 
 
 def live_text(session_id):
@@ -1301,12 +1326,12 @@ def live_text(session_id):
     return (read_json(os.path.join(session_dir(session_id), "live.json"), {}) or {}).get("text", "")
 
 
-def create(cwd, model, prompt, name="", mode="auto"):
+def create(cwd, model, prompt, name="", mode="auto", tools=None):
     session_id = str(uuid.uuid4())
     private_folder(session_dir(session_id))
     write_json(os.path.join(session_dir(session_id), "meta.json"),
                {"version": 1, "cwd": cwd, "model": model, "name": name, "title": " ".join(prompt.split())[:120], "created": time.time(),
-                "mode": mode if mode in MODES else "ask"})
+                "mode": mode if mode in MODES else "ask", "tools": bullpen_tools.read_choices(tools)})
     append_event(session_id, "session", cwd=cwd, model=model)
     post(session_id, "message", text=prompt)
     return session_id
@@ -1334,7 +1359,13 @@ def start_agent(session_id):
     return False, "The local session didn't start. " + tail
 
 
+def files_folder(session_id):
+    """Where what a session's tools returned is saved. Outside Bullpen's folder, which the model can't read."""
+    return os.path.join(tempfile.gettempdir(), "bullpen-files", os.path.basename(session_dir(session_id)))
+
+
 def delete(session_id):
+    shutil.rmtree(files_folder(session_id), ignore_errors=True)
     shutil.rmtree(session_dir(session_id), ignore_errors=True)
 
 
@@ -1360,6 +1391,13 @@ ACT_ABILITIES = ("Use list_files, search and read_file to look at the project, w
                  "run_command to run commands and tests with {shell}, starting in the project folder. When asked to make or "
                  "change something, do it with these tools rather than describing it. The user may be asked to allow a "
                  "change or a command; if they refuse, don't try it another way.")
+
+
+SKILLS_PROMPT = """
+
+Skills are the user's instructions for particular jobs. When a request matches one, call use_skill with its name \
+before anything else, then follow it:
+{listed}"""
 
 
 def with_files(text, files):
@@ -1424,6 +1462,9 @@ def conversation(events):
         elif kind == "mode":
             changed = (f"(Note from Bullpen: what you may do has changed to \"{MODES.get(event.get('mode'), '')}\". Your "
                        "instructions are up to date; ignore anything said earlier about what you can't do.)\n\n")
+        elif kind == "tools":
+            changed = ("(Note from Bullpen: the user has changed which tools you have. The ones offered now are the ones "
+                       "to use.)\n\n")
         elif kind == "clear":
             messages.clear()
             waiting.clear()
@@ -1475,6 +1516,13 @@ class Agent:
         self.sock = None  # The connection a reply is coming over.
         self.mode = self.about.get("mode") if self.about.get("mode") in MODES else "auto"  # Sessions from before had no mode.
         self.asking = None  # The change or command waiting for approval.
+        self.jobs, self.problems = [], set()
+        self.toolbox = bullpen_tools.Toolbox(self.about.get("cwd", ""), self.keep_child)
+        self.builtins, self.skills, self.external = [], {}, {}
+
+    def keep_child(self, process):
+        if WINDOWS:
+            self.jobs.append(kill_with_me(process))
 
     # ---- being seen
 
@@ -1572,7 +1620,7 @@ class Agent:
         """One reply from the model, as (text, calls, usage). What's written shows while it's being written."""
         server = self.server()
         self.set_state("working")
-        offered = {"tools": [*TOOLS, WEB_TOOL, *([] if self.mode == "read" else ACTION_TOOLS)]} if tools else {}
+        offered = {"tools": self.offered()} if tools else {}
         body = json.dumps({"messages": messages, **offered, "temperature": 0.2, "max_tokens": REPLY_TOKENS, "stream": True,
                            "stream_options": {"include_usage": True}, "cache_prompt": True,
                            "chat_template_kwargs": {"enable_thinking": False}}).encode()
@@ -1633,6 +1681,69 @@ class Agent:
             text.append("\n\n(The reply reached its length limit.)")
         return "".join(text).strip(), calls, usage
 
+    # ---- the tools it has
+
+    def switched_on(self, name):
+        """Whether one of Bullpen's own tools is on for this session."""
+        return bullpen_tools.read_choices(self.about.get("tools")).get("tool:" + name, True)
+
+    def prepare_tools(self):
+        """Work out what this session has switched on, starting any server or extension it needs."""
+        choices = bullpen_tools.read_choices(self.about.get("tools"))
+        self.skills = {name: skill for name, skill in bullpen_tools.find_skills(self.about["cwd"]).items()
+                       if choices.get("skill:" + ("./" if skill["project"] else "") + name)}
+        if any(on and key.startswith(("mcp:", "ext:")) for key, on in choices.items()):
+            self.set_state("starting tools")
+        self.external, problems = self.toolbox.offered(choices, self.check_stop)
+        for problem in problems:
+            if problem not in self.problems:  # Once: it's tried again for each message.
+                self.problems.add(problem)
+                append_event(self.id, "error", message=problem[:600])
+
+    def offered(self):
+        planning = self.mode == "read"
+        own = [t for t in [*TOOLS, WEB_TOOL, *([] if planning else ACTION_TOOLS)] if self.switched_on(t["function"]["name"])]
+        outside = [{"type": "function", "function": {"name": name, "description": t["description"][:1000], "parameters": t["schema"]}}
+                   for name, t in self.external.items() if t["free"] or not planning]
+        return [*own, *([SKILL_TOOL] if self.skills else []), *outside]
+
+    def use_skill(self, raw):
+        arguments, wrong = read_arguments("use_skill", raw)
+        if wrong:
+            return {"result": wrong, "failed": True}
+        skill = self.skills.get(str(arguments["name"]))
+        if not skill:
+            return {"result": f"There's no skill of that name. The skills are: {', '.join(self.skills) or 'none'}.", "failed": True}
+        text = bullpen_tools.skill_body(skill)
+        try:
+            start = max(0, int(arguments.get("start") or 0))
+        except (TypeError, ValueError):
+            return {"result": "start must be a whole number.", "failed": True}
+        end = start + MAX_RESULT - 400
+        note = f"\n(read on with start={end})" if end < len(text) else ""
+        return {"result": f"Skill {skill['name']}. Its files are in {skill['folder']}\n\n{text[start:end]}{note}", "failed": False}
+
+    def use_outside(self, tool, raw):
+        """A tool of an MCP server or an extension. Bullpen can't tell what it does, so it's asked about unless the
+        extension says it needn't be."""
+        try:
+            arguments = json.loads(raw or "{}")
+            if not isinstance(arguments, dict):
+                raise ValueError
+        except ValueError:
+            return {"result": "The arguments weren't a JSON object. Send them again.", "failed": True}
+        if not tool["free"]:
+            if self.mode == "read":
+                return {"result": "This session is read only.", "failed": True}
+            if self.mode != "all":
+                detail = json.dumps(arguments, indent=2, ensure_ascii=False)
+                if len(detail) > 5500:
+                    return {"result": "Those arguments are too long to show for approval. Send less at once.", "failed": True}
+                if not self.allowed(f"Use {tool['real']} from {tool['owner']}", detail):
+                    return {"result": "The user didn't allow it.", "failed": True}
+        result, failed, files = self.toolbox.call(tool, arguments, self.check_stop)
+        return {"result": bullpen_tools.fit_result(result, files, files_folder(self.id), MAX_RESULT), "failed": failed}
+
     # ---- changes and commands
 
     def set_mode(self, mode):
@@ -1675,6 +1786,11 @@ class Agent:
         if item.get("mode") in MODES:
             self.set_mode(item["mode"])
             append_event(self.id, "mode", mode=item["mode"])
+        if isinstance(item.get("tools"), dict):
+            self.about["tools"] = bullpen_tools.read_choices(item["tools"])
+            write_json(os.path.join(self.folder, "meta.json"), self.about)
+            self.problems.clear()
+            append_event(self.id, "tools")
         if item.get("model") and usable_model(item["model"]):
             self.about["model"] = item["model"]
             write_json(os.path.join(self.folder, "meta.json"), self.about)
@@ -1779,18 +1895,26 @@ class Agent:
         append_event(self.id, "user", text=message, **({"files": list(files_attached)} if files_attached else {}))
         self.message = message  # The user's own words, which are all that can approve anything unasked.
         self.set_state("working")
-        files = Files(self.about["cwd"], self.permit_folder, self.about.get("folders", []))
         compacted = False
         abilities = READ_ABILITIES if self.mode == "read" else ACT_ABILITIES.format(
             shell="the Windows command prompt (cmd)" if WINDOWS else "a Linux shell (sh)")
-        system = {"role": "system", "content": SYSTEM_PROMPT.format(project=files.root, abilities=abilities) + named_paths(message)}
         asked = {}
         self.wanting_since = time.time()
         self.partial = []
         self.beat()
         try:
-            if not os.path.isdir(files.root):
+            if not os.path.isdir(self.about["cwd"]):
                 raise ModelError(f"The project folder is no longer there: {self.about['cwd']}")
+            self.prepare_tools()
+            files = Files(self.about["cwd"], self.permit_folder, self.about.get("folders", []),
+                          [files_folder(self.id), *(skill["folder"] for skill in self.skills.values())])
+            content = SYSTEM_PROMPT.format(project=files.root, abilities=abilities)
+            off = [name for name, _ in bullpen_tools.LOCAL_BUILTINS if not self.switched_on(name)]
+            if off:
+                content += f"\n\nSwitched off for this session, so don't try them: {', '.join(off)}."
+            if self.skills:
+                content += SKILLS_PROMPT.format(listed="\n".join(f"- {n}: {s['description'][:200]}" for n, s in self.skills.items()))
+            system = {"role": "system", "content": content + named_paths(message)}
             for round_number in range(MAX_ROUNDS):
                 if self.context and self.context >= self.context_limit * 0.75:
                     self.compact()
@@ -1818,6 +1942,12 @@ class Agent:
                     if asked[key] > 2:
                         done = {"result": "You have asked for exactly this twice already. Use what you got, or try something else.",
                                 "failed": True}
+                    elif call["name"] in self.external:
+                        done = self.use_outside(self.external[call["name"]], call["arguments"])
+                    elif call["name"] == "use_skill" and self.skills:
+                        done = self.use_skill(call["arguments"])
+                    elif call["name"] in ARGUMENTS and not self.switched_on(call["name"]):
+                        done = {"result": f"{call['name']} is switched off for this session.", "failed": True}
                     elif call["name"] in ("write_file", "edit_file", "run_command"):
                         done = self.act(files, call["name"], call["arguments"])
                         if "change" in done:
@@ -1872,6 +2002,7 @@ class Agent:
                 if not items:
                     time.sleep(POLL_SECONDS)
         finally:
+            self.toolbox.close()
             self.finished.set()
             watcher.join(5)
             remove(os.path.join(LEASES, self.id + ".json"))

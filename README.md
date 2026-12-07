@@ -9,8 +9,8 @@ It was called Claude Sessions until it learned to watch Copilot too. Its program
 repository keep the old names (`claude-monitor`, `claude-sessions-windows-<version>`) for now, so that copies
 already installed can keep updating themselves.
 
-It's a Python app (`claude-monitor`, with local model sessions in `bullpen_local.py`; the Linux release is the two
-in one file) that serves its page on `127.0.0.1` and opens it in a Chromium-family browser's app window.
+It's a Python app (`claude-monitor`, with local model sessions in `bullpen_local.py` and MCP servers, skills and
+extensions in `bullpen_tools.py`; the Linux release is all three in one file) that serves its page on `127.0.0.1` and opens it in a Chromium-family browser's app window.
 It can also run [sessions with a model on your own computer](#local-model-sessions), which need no other
 AI program or account.
 
@@ -115,7 +115,8 @@ Copilot sets nothing for them to read), and the guard that stops a session launc
 ## Local model sessions
 
 **New session**, then **Local model**, runs a model on your own computer, with Bullpen itself as the coding agent.
-No other AI program, account or subscription is involved, and nothing you or the model write is sent anywhere.
+No other AI program, account or subscription is involved. Nothing you or the model write is sent anywhere, except
+by web pages, commands, MCP servers and extensions you allow.
 
 **Permissions** are chosen when you start the session, as for Claude Code and Copilot. It can always list, search
 and read the files in the folder you choose.
@@ -179,6 +180,41 @@ the model, `/compact` and `/clear` wait until it's idle.
   files fills that quickly. When it gets long, the model
   writes notes on it and carries on from those, which can lose detail.
 - Small models make mistakes. Check what one tells you.
+
+## Tools, MCP servers, skills and extensions
+
+**Tools** in the New session window, and in a session's header, switches tools on or off for that session: built-in
+tools, MCP servers (and, for Bullpen's own, each of their tools), skills and Copilot extensions. What you start a
+session with is offered again next time, except for a project's own skills and extensions.
+
+**Edit MCP servers…** there keeps one list that Claude Code, Copilot and local models are all given, in the same
+JSON as Claude Code's and Copilot's own, and can copy theirs in. It's kept in `~/.claude/monitor/mcp.json`, and
+can only be edited on the computer running Bullpen. `${NAME}` takes an environment variable.
+
+| | Claude Code | Copilot | Local model |
+|---|---|---|---|
+| **Starts with** | everything on | everything on | only its built-in tools |
+| **Changing a running session** | restarts it and carries on (when idle) | the same | from its next message |
+| **Skills** | each one | all or none | each one |
+| **Copilot extensions** | not available | each tool | each tool |
+
+For a **local model**, each tool takes up part of a small context, so switch on only what the job needs.
+
+- **Skills** are read from the project's `.claude/skills`, `.github/skills` and `.agents/skills`, then yours in
+  `~/.claude`, `~/.copilot` and `~/.agents`. The model is told each one's description and reads the rest when it
+  uses it. `/skill-name` in the reply box sends a skill's instructions with your message, whether or not it's on.
+  Skills that come with plugins aren't read.
+- **MCP servers:** only Bullpen's list, run by a command or reached by "streamable HTTP" (not the older "sse").
+- **Signing in:** for a server that needs it, **Sign in** beside it under Tools opens your browser. Bullpen keeps
+  the token in `~/.claude/monitor/mcp-tokens.json`, renews it, and sends it only to that server; the model isn't
+  shown it. A sign-in service that only takes registered programs needs
+  `"oauth": {"clientId": "…", "callbackPort": 12345}` on the server. Claude Code and Copilot sign in themselves.
+- **Copilot extensions** need Node.js, not Copilot. Their tools work; hooks, slash commands and canvases don't.
+- **What tools return:** files, such as attachments, are saved in a temporary folder the model can read, with a
+  text copy of Word, Excel and PowerPoint ones. It can't see pictures or read PDFs. A long answer is saved whole,
+  and the model reads on through it.
+- **Asking:** every MCP or extension tool is asked about first, unless the session allows everything or the
+  extension marks the tool as needing no permission. Plan only offers just those marked tools.
 
 ## 3D printer cameras
 

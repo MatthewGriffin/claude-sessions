@@ -27,9 +27,9 @@ jobs:
       - name: Stamp the version
         if: startsWith(github.ref, 'refs/tags/v')
         run: python .github/stamp_version.py "${GITHUB_REF_NAME}" claude-monitor
-      - name: Put the local model code into the app
+      - name: Put the app's modules into it
         if: startsWith(github.ref, 'refs/tags/v')
-        run: python .github/bundle_local.py claude-monitor bullpen_local.py
+        run: python .github/bundle_local.py claude-monitor bullpen_tools.py bullpen_local.py
       - name: Check it compiles
         run: python -m py_compile claude-monitor
       - uses: actions/upload-artifact@v7

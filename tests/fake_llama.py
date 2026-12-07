@@ -7,6 +7,8 @@ same key and streams replies the same way. What it replies depends on the last m
   "slow"                       writes a word and then nothing for a long time
   "full"                       refuses, as llama.cpp does when the conversation doesn't fit
   "loop"                       asks to list the files again and again
+  "call NAME JSON"             asks for that tool with those arguments
+  "offered"                    names the tools it was offered
   anything else                "You said: ..."
 """
 import http.server
@@ -60,6 +62,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.call("write_file", {"path": asked.splitlines()[0].split(" ", 1)[1], "content": "made\n"})
         elif asked.startswith(("run ", "x ")) and last["role"] == "user":
             self.call("run_command", {"command": asked.split(" ", 1)[1]})
+        elif asked.startswith("call ") and last["role"] == "user":
+            _, name, args = asked.split(" ", 2)
+            self.call(name, json.loads(args))
+        elif asked.endswith("offered"):
+            self.send({"content": " ".join(t["function"]["name"] for t in request["tools"])})
+            self.finish("stop")
         elif asked.startswith("fetch ") and last["role"] == "user":
             self.call("fetch_url", {"url": asked[6:]})
         elif asked.startswith("read ") and last["role"] == "user":

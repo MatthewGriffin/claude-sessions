@@ -1,0 +1,1251 @@
+"""MCP servers, skills and Copilot extensions, and which of a session's tools are switched on.
+
+Bullpen keeps one list of MCP servers (mcp.json, in its own folder). Claude Code and Copilot are given it on their
+command lines. Local models have no program to do that for them, so the clients for MCP servers and Copilot
+extensions are here too. Extensions run under Node with a stand-in for Copilot's SDK, so Copilot isn't needed.
+
+A session's choices are {key: on} for what differs from the default. Keys are "tool:NAME", "mcp:SERVER",
+"mcp:SERVER/TOOL", "skill:NAME", "ext:NAME" and "ext:NAME/TOOL". A name starting "./" comes from the project, and is
+never remembered for other sessions. For Claude Code and Copilot everything is on by default; for a local model only
+the built-in tools are, as every other tool takes up room in a small context.
+"""
+import base64
+import contextlib
+import glob
+import hashlib
+import html
+import http.server
+import json
+import os
+import queue
+import re
+import secrets
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import webbrowser
+import zipfile
+
+WINDOWS = sys.platform == "win32"
+CLAUDE_DIR = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")
+COPILOT_DIR = os.environ.get("COPILOT_HOME") or os.path.expanduser("~/.copilot")
+BASE = os.path.join(CLAUDE_DIR, "monitor")
+MCP_FILE = os.path.join(BASE, "mcp.json")
+CHOICES_FILE = os.path.join(BASE, "tools.json")
+TOKENS_FILE = os.path.join(BASE, "mcp-tokens.json")  # What signing in gave. In Bullpen's folder, which its file tools can't read.
+SIGN_IN_SECONDS = 300
+FOLDER = os.path.join(BASE, "tools")  # The files made for each session's command line, and the extension host.
+
+NAME = re.compile(r"^[A-Za-z0-9_-]{1,40}$")  # An MCP server's name, which becomes part of its tools' names.
+TOOL_NAME = re.compile(r"^[\w.-]{1,128}$")  # One that can safely go on a command line.
+KEY = re.compile(r"^(?:tool|mcp|skill|ext):[\w./: -]{1,200}$")
+MAX_CHOICES = 500
+MAX_SESSIONS = 500
+START_SECONDS = 60  # npx may have to fetch the server first.
+CALL_SECONDS = 600
+MAX_MESSAGE = 48 * 1024 * 1024  # Attachments come inside one, as base64.
+PROTOCOL = "2025-06-18"
+
+LOCAL_BUILTINS = [("list_files", "List files"), ("search", "Find text in files"), ("read_file", "Read a file"),
+                  ("write_file", "Create or replace a file"), ("edit_file", "Change part of a file"),
+                  ("run_command", "Run a command"), ("fetch_url", "Read a web page")]
+# Used when Claude Code's own list of its tools can't be had.
+CLAUDE_BUILTINS = ["Agent", "Bash", "Edit", "Glob", "Grep", "NotebookEdit", "PowerShell", "Read", "Skill", "WebFetch",
+                   "WebSearch", "Write"]
+COPILOT_BUILTINS = [("powershell" if WINDOWS else "bash", "Run commands"), ("view", "Read files"), ("create", "Create files"),
+                    ("edit", "Change files"), ("apply_patch", "Change files with a patch"), ("glob", "Find files"),
+                    ("rg", "Search file contents"), ("grep", "Search file contents (some models)"), ("web_fetch", "Read a web page"), ("task", "Start sub-agents"),
+                    ("skill", "Use skills (all of them: Copilot can't switch single ones off for a session)"),
+                    ("ask_user", "Ask you questions"), ("sql", "Keep notes in a database")]
+
+
+def read_json(path, default=None):
+    try:
+        with open(path, encoding="utf-8-sig") as handle:
+            value = json.load(handle)
+    except (OSError, ValueError):
+        return default
+    return value if isinstance(value, dict) else default
+
+
+def write_file(path, text):
+    """For this user only: MCP settings can hold keys."""
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    temporary = f"{path}.{os.getpid()}.{threading.get_ident()}"
+    with open(temporary, "w", encoding="utf-8") as handle:
+        handle.write(text)
+    os.chmod(temporary, 0o600)
+    os.replace(temporary, path)
+
+
+def write_json(path, value):
+    write_file(path, json.dumps(value, indent=1))
+
+
+# ---------------------------------------------------------------- Bullpen's MCP servers
+
+def server_problem(name, config):
+    if not NAME.match(name):
+        return f"“{name}”: a server's name can have letters, numbers, - and _, up to 40."
+    if not isinstance(config, dict):
+        return f"{name} should be an object."
+    command, url = config.get("command"), config.get("url")
+    if bool(command) == bool(url):
+        return f"{name} needs either a command or a url."
+    if command and not isinstance(command, str):
+        return f"{name}: command should be text."
+    if url and not (isinstance(url, str) and url.startswith(("http://", "https://"))):
+        return f"{name}: url should start http:// or https://."
+    args = config.get("args", [])
+    if not isinstance(args, list) or not all(isinstance(a, str) for a in args):
+        return f"{name}: args should be a list of text."
+    for key in ("env", "headers"):
+        value = config.get(key, {})
+        if not isinstance(value, dict) or not all(isinstance(v, str) for v in value.values()):
+            return f"{name}: {key} should be an object of text values."
+    if not isinstance(config.get("oauth", {}), dict):
+        return f"{name}: oauth should be an object."
+    return ""
+
+
+def tidy_server(config):
+    """The parts of a server's settings Bullpen uses, with its kind spelled one way."""
+    if config.get("url"):
+        kind = "sse" if config.get("type") == "sse" else "http"
+        keep = ("url", "headers", "oauth")
+    else:
+        kind, keep = "stdio", ("command", "args", "env", "cwd")
+    return {"type": kind, **{key: config[key] for key in keep if config.get(key)}}
+
+
+def mcp_servers():
+    found = (read_json(MCP_FILE) or {}).get("mcpServers")
+    return {name: tidy_server(config) for name, config in (found or {}).items() if not server_problem(name, config)}
+
+
+def mcp_text():
+    try:
+        with open(MCP_FILE, encoding="utf-8") as handle:
+            return handle.read()
+    except OSError:
+        return json.dumps({"mcpServers": {}}, indent=2)
+
+
+def save_mcp(text):
+    """Replace Bullpen's list of servers with this JSON. Returns (succeeded, message)."""
+    try:
+        value = json.loads(text or "{}")
+    except ValueError as exc:
+        return False, f"That isn't valid JSON: {exc}"
+    if not isinstance(value, dict):
+        return False, "It should be an object with \"mcpServers\" in it."
+    servers = value.get("mcpServers", value.get("servers", value))  # As Claude and Copilot, VS Code, or bare.
+    if not isinstance(servers, dict):
+        return False, "\"mcpServers\" should be an object."
+    for name, config in servers.items():
+        problem = server_problem(name, config)
+        if problem:
+            return False, problem
+    write_file(MCP_FILE, json.dumps({"mcpServers": servers}, indent=2))
+    return True, f"Saved {len(servers)} MCP server{'' if len(servers) == 1 else 's'}. New and resumed sessions use them."
+
+
+def own_servers(provider, cwd="", report=None):
+    """The names of the MCP servers a program is set up with itself, apart from Bullpen's."""
+    names = []
+    if provider == "copilot":
+        names += (read_json(os.path.join(COPILOT_DIR, "mcp-config.json")) or {}).get("mcpServers", {})
+        names.append("github-mcp-server")
+    elif provider == "claude":
+        about = read_json(os.path.join(os.path.expanduser("~"), ".claude.json")) or {}
+        names += about.get("mcpServers") or {}
+        for folder, project in (about.get("projects") or {}).items():
+            if cwd and os.path.normcase(os.path.normpath(folder)) == os.path.normcase(os.path.normpath(cwd)):
+                names += project.get("mcpServers") or {}
+        names += (read_json(os.path.join(cwd, ".mcp.json")) or {}).get("mcpServers", {}) if cwd else []
+        names += [s.get("name") for s in (report or {}).get("mcp_servers", []) if isinstance(s, dict)]
+    ours = mcp_servers()
+    return list(dict.fromkeys(n for n in names if isinstance(n, str) and n and n not in ours))
+
+
+def import_mcp(source):
+    """Add the servers Claude Code or Copilot has that Bullpen doesn't. Returns (succeeded, message)."""
+    path = (os.path.join(COPILOT_DIR, "mcp-config.json") if source == "copilot"
+            else os.path.join(os.path.expanduser("~"), ".claude.json"))
+    theirs = (read_json(path) or {}).get("mcpServers") or {}
+    current = (read_json(MCP_FILE) or {}).get("mcpServers") or {}
+    added = {name: tidy_server(config) for name, config in theirs.items()
+             if name not in current and isinstance(config, dict) and not server_problem(name, tidy_server(config))}
+    if not added:
+        return False, f"No new servers in {path}."
+    done, message = save_mcp(json.dumps({"mcpServers": {**current, **added}}))
+    return done, f"Added {', '.join(added)}." if done else message
+
+
+# ---------------------------------------------------------------- skills and extensions
+
+def front_matter(text):
+    """(fields, body) of a SKILL.md. Only the simple YAML these use is read."""
+    match = re.match(r"﻿?---\r?\n(.*?)\r?\n---[ \t]*(?:\r?\n|$)", text, re.S)
+    if not match:
+        return {}, text
+    fields, key = {}, ""
+    for line in match[1].splitlines():
+        top = re.match(r"([\w-]+):\s*(.*)$", line)
+        if top:
+            key, value = top[1], top[2].strip()
+            fields[key] = "" if value in (">", "|", ">-", "|-") else value.strip("\"'")
+        elif key and line[:1].isspace():  # A value carried on over several lines.
+            fields[key] = f"{fields[key]} {line.strip()}".strip()
+    return fields, text[match.end():]
+
+
+def skill_folders(cwd):
+    home = os.path.expanduser("~")
+    project = [os.path.join(cwd, *parts) for parts in ((".claude", "skills"), (".github", "skills"), (".agents", "skills"))] if cwd else []
+    yield from ((folder, True) for folder in project)
+    for folder in (os.path.join(CLAUDE_DIR, "skills"), *glob.glob(os.path.join(glob.escape(CLAUDE_DIR), "skills", "synced", "*")),
+                   os.path.join(COPILOT_DIR, "skills"), os.path.join(home, ".agents", "skills")):
+        yield folder, False
+
+
+def find_skills(cwd=""):
+    """{name: skill} for the skills here. A project's own come first; one name is listed once."""
+    found = {}
+    for folder, project in skill_folders(cwd):
+        for path in sorted(glob.glob(os.path.join(glob.escape(folder), "*", "SKILL.md"))):
+            try:
+                with open(path, encoding="utf-8", errors="replace") as handle:
+                    fields, _ = front_matter(handle.read(100_000))
+            except OSError:
+                continue
+            name = fields.get("name") or os.path.basename(os.path.dirname(path))
+            if re.match(r"^[\w.:-]{1,80}$", name) and name not in found:
+                found[name] = {"name": name, "description": " ".join(fields.get("description", "").split())[:300],
+                               "file": path, "folder": os.path.dirname(path), "project": project}
+    return found
+
+
+def skill_body(skill):
+    try:
+        with open(skill["file"], encoding="utf-8", errors="replace") as handle:
+            return front_matter(handle.read(200_000))[1].strip()
+    except OSError as exc:
+        return f"The skill couldn't be read: {exc}"
+
+
+def find_extensions(cwd=""):
+    """{name: extension} for the Copilot extensions here: the project's, then the user's."""
+    found = {}
+    places = [(os.path.join(cwd, ".github", "extensions"), True)] if cwd else []
+    for folder, project in [*places, (os.path.join(COPILOT_DIR, "extensions"), False)]:
+        for path in sorted(glob.glob(os.path.join(glob.escape(folder), "*", "extension.*"))):
+            name = os.path.basename(os.path.dirname(path))
+            if path.endswith((".mjs", ".cjs", ".js")) and NAME.match(name) and name not in found:
+                found[name] = {"name": name, "file": path, "project": project}
+    return found
+
+
+# ---------------------------------------------------------------- signing in to a server at an address
+
+# OAuth as MCP uses it: find the sign-in service from the server, introduce Bullpen to it, let the user sign in
+# with their own browser, and take the answer on 127.0.0.1. The tokens are kept by address, so one is never sent
+# anywhere but the server it was given for. The model is never shown them.
+
+sign_ins = {}  # Server name -> {"state": "waiting" | "done" | "failed", "message", "url"}
+
+
+def loopback(url):
+    return urllib.parse.urlsplit(url).hostname in ("127.0.0.1", "localhost", "::1")
+
+
+def safe_address(url):
+    """Whether a sign-in may use this address: encrypted, or on this computer. Anything else, such as a file or
+    another program's own kind of link, is never opened."""
+    return isinstance(url, str) and (url.startswith("https://") or (url.startswith("http://") and loopback(url)))
+
+
+def origin(url):
+    parts = urllib.parse.urlsplit(url)
+    return f"{parts.scheme}://{parts.netloc}".lower()
+
+
+def ask_json(url, data=None, headers=None):
+    """The JSON object at an address, or None if it hasn't one. A request carrying data follows no redirect."""
+    if not safe_address(url):
+        return None
+    opener = urllib.request.build_opener(*([NoRedirect] if data is not None else []))
+    try:
+        with opener.open(urllib.request.Request(url, data, {"Accept": "application/json", **(headers or {})}), timeout=30) as response:
+            value = json.loads(response.read(MAX_MESSAGE))
+    except urllib.error.HTTPError as exc:
+        with exc:
+            if data is None:
+                return None
+            said = exc.read(2000).decode("utf-8", "replace")
+        raise ToolError(f"The sign-in service refused (HTTP {exc.code}): {said[:300]}") from None
+    except (OSError, ValueError) as exc:
+        if data is None:
+            return None
+        raise ToolError(f"The sign-in service couldn't be reached: {exc}") from None
+    return value if isinstance(value, dict) else None
+
+
+def sign_in_service(url):
+    """(what the sign-in service says about itself, the resource to ask for, scopes) for a server."""
+    named = ""
+    try:
+        urllib.request.build_opener(NoRedirect).open(urllib.request.Request(url, b"{}", {
+            "Content-Type": "application/json", "Accept": "application/json, text/event-stream"}), timeout=30).close()
+    except urllib.error.HTTPError as exc:
+        found = re.search(r'resource_metadata="([^"]+)"', exc.headers.get("WWW-Authenticate") or "")
+        named = found[1] if found else ""
+        exc.close()
+    except OSError as exc:
+        raise ToolError(f"It couldn't be reached: {exc}") from None
+    base, path = origin(url), urllib.parse.urlsplit(url).path.rstrip("/")
+    about = None
+    for address in (named, f"{base}/.well-known/oauth-protected-resource{path}", f"{base}/.well-known/oauth-protected-resource"):
+        about = about or (ask_json(address) if address else None)
+    resource = (about or {}).get("resource") or url
+    if origin(str(resource)) != base:  # Or it could have us fetch a token for some other service.
+        raise ToolError("It asks to be signed in to as a different site, so Bullpen won't.")
+    issuer = str(((about or {}).get("authorization_servers") or [base])[0]).rstrip("/")
+    if not safe_address(issuer):
+        raise ToolError("Its sign-in service isn't at an https address.")
+    root, tail = origin(issuer), urllib.parse.urlsplit(issuer).path.rstrip("/")
+    service = None
+    for address in (f"{root}/.well-known/oauth-authorization-server{tail}", f"{root}/.well-known/openid-configuration{tail}",
+                    f"{issuer}/.well-known/openid-configuration"):
+        service = service or ask_json(address)
+    if not service:
+        if about:
+            raise ToolError("Its sign-in service doesn't say how to sign in.")
+        service = {"authorization_endpoint": f"{root}/authorize", "token_endpoint": f"{root}/token",
+                   "registration_endpoint": f"{root}/register"}  # What older servers are expected to have.
+    if not all(safe_address(service.get(key)) for key in ("authorization_endpoint", "token_endpoint")):
+        raise ToolError("Its sign-in service doesn't give https addresses to sign in at.")
+    if "S256" not in (service.get("code_challenge_methods_supported") or ["S256"]):
+        raise ToolError("Its sign-in service can't protect the sign-in (PKCE), so Bullpen won't use it.")
+    scopes = (about or {}).get("scopes_supported") or []
+    return service, str(resource), " ".join(s for s in scopes if isinstance(s, str))
+
+
+def token_request(entry, fields):
+    fields = {**fields, "client_id": entry["client_id"], "resource": entry["resource"]}
+    if entry.get("client_secret"):
+        fields["client_secret"] = entry["client_secret"]
+    answer = ask_json(entry["token_endpoint"], urllib.parse.urlencode(fields).encode(),
+                      {"Content-Type": "application/x-www-form-urlencoded"})
+    if not answer or not isinstance(answer.get("access_token"), str):
+        raise ToolError("The sign-in service gave no token.")
+    lasts = answer.get("expires_in")
+    return {**entry, "access_token": answer["access_token"],
+            "refresh_token": answer.get("refresh_token") or entry.get("refresh_token", ""),
+            "expires": time.time() + float(lasts) if isinstance(lasts, (int, float)) else 0}
+
+
+def keep_token(url, entry):
+    saved = read_json(TOKENS_FILE) or {}
+    if entry:
+        saved[url] = entry
+    else:
+        saved.pop(url, None)
+    write_json(TOKENS_FILE, saved)
+
+
+def signed_in(url):
+    return url in (read_json(TOKENS_FILE) or {})
+
+
+def access_token(url, renew=False):
+    """The token for a server, renewed if it has run out (or renew says it was refused), or "" if there's none."""
+    entry = (read_json(TOKENS_FILE) or {}).get(url)
+    if not entry:
+        return ""
+    old = entry.get("access_token", "")
+    if (renew or (entry.get("expires") and entry["expires"] - 60 < time.time())) and entry.get("refresh_token"):
+        try:
+            entry = token_request(entry, {"grant_type": "refresh_token", "refresh_token": entry["refresh_token"]})
+            keep_token(url, entry)
+        except ToolError:
+            # Another session may have renewed it first, which can use up the old refresh token.
+            newer = ((read_json(TOKENS_FILE) or {}).get(url) or {}).get("access_token", "")
+            return newer if newer != old else ""
+    return entry.get("access_token", "")
+
+
+class Callback(http.server.BaseHTTPRequestHandler):
+    """Takes the browser's return from the sign-in service."""
+
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        parts = urllib.parse.urlsplit(self.path)
+        query = {key: values[0] for key, values in urllib.parse.parse_qs(parts.query).items()}
+        ours = parts.path == "/callback" and query.get("state") == self.server.state
+        if ours:
+            self.server.answer = query
+        said = ("Signed in. You can close this tab and go back to Bullpen." if ours and query.get("code")
+                else "That sign-in didn't work. Go back to Bullpen.")
+        body = f"<!doctype html><meta charset=utf-8><title>Bullpen</title><p>{said}".encode()
+        self.send_response(200 if ours else 404)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+def sign_in(config, tell=lambda url: None):
+    """Sign in to a server in the user's browser, and keep the token. Waits for them. tell(address) is called
+    with the page to sign in at."""
+    url = expand(config["url"])
+    if not safe_address(url):
+        raise ToolError("Signing in needs an https address.")
+    service, resource, scopes = sign_in_service(url)
+    settings = config.get("oauth") or {}
+    try:
+        server = http.server.HTTPServer(("127.0.0.1", int(settings.get("callbackPort") or 0)), Callback)
+    except (OSError, ValueError, OverflowError) as exc:
+        raise ToolError(f"The port for the sign-in to come back to couldn't be used: {exc}") from None
+    try:
+        server.state, server.answer, server.timeout = secrets.token_urlsafe(24), None, 1
+        redirect = f"http://127.0.0.1:{server.server_port}/callback"
+        scope = settings.get("scope") or scopes
+        client, secret = settings.get("clientId"), settings.get("clientSecret", "")
+        if not client:
+            if not safe_address(service.get("registration_endpoint")):
+                raise ToolError("Its sign-in service only takes programs registered with it beforehand. Register one with "
+                                f"the redirect address http://127.0.0.1:PORT/callback, then add \"oauth\": "
+                                "{\"clientId\": \"…\", \"callbackPort\": PORT} to this server.")
+            registered = ask_json(service["registration_endpoint"], json.dumps({
+                "client_name": "Bullpen", "redirect_uris": [redirect], "grant_types": ["authorization_code", "refresh_token"],
+                "response_types": ["code"], "token_endpoint_auth_method": "none"}).encode(), {"Content-Type": "application/json"})
+            client, secret = (registered or {}).get("client_id"), (registered or {}).get("client_secret", "")
+            if not client:
+                raise ToolError("Its sign-in service didn't register Bullpen.")
+        proof = secrets.token_urlsafe(48)
+        asking = {"response_type": "code", "client_id": client, "redirect_uri": redirect, "state": server.state,
+                  "code_challenge": base64.urlsafe_b64encode(hashlib.sha256(proof.encode()).digest()).decode().rstrip("="),
+                  "code_challenge_method": "S256", "resource": resource, **({"scope": scope} if scope else {})}
+        endpoint = service["authorization_endpoint"]
+        page = endpoint + ("&" if "?" in endpoint else "?") + urllib.parse.urlencode(asking)
+        tell(page)
+        webbrowser.open(page)
+        deadline = time.time() + SIGN_IN_SECONDS
+        while server.answer is None:
+            if time.time() > deadline:
+                raise ToolError("Nobody signed in, so it was given up. Try again.")
+            server.handle_request()
+        if not server.answer.get("code"):
+            raise ToolError(f"The sign-in was refused: {server.answer.get('error_description') or server.answer.get('error')}"[:300])
+        keep_token(url, token_request(
+            {"client_id": client, "client_secret": secret, "token_endpoint": service["token_endpoint"], "resource": resource},
+            {"grant_type": "authorization_code", "code": server.answer["code"], "redirect_uri": redirect, "code_verifier": proof}))
+    finally:
+        server.server_close()
+
+
+def start_sign_in(name):
+    """Begin signing in to one of Bullpen's servers, without waiting. sign_ins[name] says how it goes."""
+    config = mcp_servers().get(name)
+    if not config or not config.get("url"):
+        return False, "Only a server at an address can be signed in to."
+    if (sign_ins.get(name) or {}).get("state") != "waiting":
+        state = sign_ins[name] = {"state": "waiting", "message": "Finding where to sign in…", "url": ""}
+
+        def run():
+            try:
+                sign_in(config, lambda page: state.update(url=page, message="Sign in in the browser tab that has opened."))
+                state.update(state="done", message="Signed in.")
+            except Exception as exc:
+                state.update(state="failed", message=str(exc) or type(exc).__name__)
+
+        threading.Thread(target=run, daemon=True).start()
+    return True, dict(sign_ins[name])
+
+
+def sign_out(name):
+    config = mcp_servers().get(name)
+    if not config or not config.get("url"):
+        return False, "That server isn't in Bullpen's list."
+    keep_token(expand(config["url"]), None)
+    sign_ins.pop(name, None)
+    return True, "Signed out."
+
+
+# ---------------------------------------------------------------- what a tool gives back
+
+# A local model reads text only, and little of it at once. Files a tool returns are saved where it can read them,
+# with a text copy of Office documents, and a long answer is saved whole so it can be read a piece at a time.
+
+KINDS = {"image/png": "png", "image/jpeg": "jpg", "image/gif": "gif", "image/webp": "webp", "image/svg+xml": "svg",
+         "application/pdf": "pdf", "text/plain": "txt", "text/csv": "csv", "application/json": "json"}
+OFFICE = {".docx": (r"word/document\.xml", r"</w:p>", r"</w:tc>"),
+          ".pptx": (r"ppt/slides/slide\d+\.xml", r"</a:p>", r"</a:tc>"),
+          ".xlsx": (r"xl/(?:sharedStrings|worksheets/sheet\d+)\.xml", r"</row>|</si>", r"</c>")}
+LINE = 400
+
+
+def attached(item):
+    """(name, kind, bytes) of a file a tool sent as base64, or None."""
+    try:
+        data = base64.b64decode(item["data"], validate=False)
+    except (KeyError, TypeError, ValueError):
+        return None
+    return str(item.get("name") or ""), str(item.get("mime") or ""), data
+
+
+def take_blobs(value, files, name=""):
+    """A tool's JSON with the files inside it (long base64) taken out into files."""
+    if isinstance(value, dict):
+        name = str(value.get("filename") or value.get("fileName") or value.get("alt") or value.get("title") or name)
+        kind = str(value.get("mimeType") or "")
+        tidied = {}
+        for key, item in value.items():
+            if isinstance(item, str) and len(item) > 200 and "base64" in key.lower():
+                found = attached({"data": item, "name": name, "mime": kind})
+                if found:
+                    files.append(found)
+                    tidied[key] = f"(saved file {len(files)})"
+                    continue
+            tidied[key] = take_blobs(item, files, name)
+        return tidied
+    return [take_blobs(item, files, name) for item in value] if isinstance(value, list) else value
+
+
+def plain(value, indent=""):
+    """JSON as lines of text, so that long text in it reads as it was written."""
+    if isinstance(value, (dict, list)):
+        pairs = value.items() if isinstance(value, dict) else (("-", item) for item in value)
+        lines = []
+        for key, item in pairs:
+            label = f"{indent}{key}" + ("" if key == "-" else ":")
+            if isinstance(item, (dict, list)):
+                lines += [label, plain(item, indent + "  ")]
+            elif isinstance(item, str) and ("\n" in item or len(item) > 200):
+                lines += [label, item]
+            else:
+                lines.append(f"{label} {'' if item is None else item}")
+        return "\n".join(lines)
+    return f"{indent}{value}"
+
+
+def wrapped(text):
+    return "\n".join(line[start:start + LINE] for line in text.split("\n") for start in range(0, max(1, len(line)), LINE))
+
+
+def office_text(path):
+    """The words of a Word, Excel or PowerPoint file, or ""."""
+    parts, row, cell = OFFICE[os.path.splitext(path)[1].lower()]
+    found, room = [], 4 * 1024 * 1024
+    try:
+        with zipfile.ZipFile(path) as archive:
+            for member in sorted(archive.infolist(), key=lambda m: m.filename):
+                if re.fullmatch(parts, member.filename) and member.file_size <= room:
+                    room -= member.file_size
+                    text = archive.read(member).decode("utf-8", "replace")
+                    text = re.sub(cell, "\t", re.sub(row, "\n", text))
+                    found.append(html.unescape(re.sub(r"<[^>]+>", "", text)).strip())
+    except (OSError, zipfile.BadZipFile, KeyError, ValueError, RuntimeError):
+        return ""
+    return "\n\n".join(part for part in found if part)
+
+
+def save_new(folder, name, data):
+    """Write a file without replacing any, under a name made safe: it may be whatever someone attached."""
+    stem, extension = os.path.splitext(re.sub(r"[^\w. -]+", "_", name.replace("\\", "/").rsplit("/", 1)[-1]).strip(" ."))
+    os.makedirs(folder, mode=0o700, exist_ok=True)
+    number = 1
+    while True:  # The number also keeps out names Windows reserves, such as CON.
+        path = os.path.join(folder, f"{number}-{stem[:60] or 'file'}{extension[:10]}")
+        try:
+            with open(path, "xb") as handle:
+                handle.write(data)
+            return path
+        except FileExistsError:
+            number += 1
+
+
+def fit_result(text, files, folder, limit):
+    """What to tell the model: the answer, where its files are, and where the rest is if it's too long."""
+    value, files = None, list(files)
+    if text.lstrip().startswith(("{", "[")):
+        with contextlib.suppress(ValueError, RecursionError):
+            value = json.loads(text)
+    if value is not None:
+        before = len(files)
+        value = take_blobs(value, files)
+        if len(files) > before or len(text) > limit:
+            text = plain(value)
+    notes = []
+    for name, kind, data in files:
+        name = re.sub(r"\s*\([^()]*\)\s*$", "", name) or "file"
+        if os.path.splitext(name)[1].lstrip(".").lower() not in {*KINDS.values(), "jpeg", "log", "md", "docx", "xlsx", "pptx"}:
+            name += "." + KINDS.get(kind, "bin")
+        try:
+            path = save_new(folder, name, data)
+            note = f"- {path} ({kind or 'unknown kind'}, {len(data)} bytes)"
+            if kind.startswith("image/"):
+                note += " (a picture: you can't see it, so tell the user where it is)"
+            elif os.path.splitext(path)[1].lower() in OFFICE:
+                words = office_text(path)
+                if words:
+                    note += f"\n  its text, to read with read_file: {save_new(folder, name + '.txt', wrapped(words).encode())}"
+            notes.append(note)
+        except OSError as exc:
+            notes.append(f"- {name} couldn't be saved: {exc}")
+    listed = "Files it returned:\n" + "\n".join(notes) + "\n\n" if notes else ""
+    if len(listed) + len(text) <= limit:
+        return listed + text
+    text = wrapped(text)
+    try:
+        path = save_new(folder, "result.txt", text.encode("utf-8", "replace"))
+    except OSError:
+        return (listed + text)[:limit] + "\n(cut short)"
+    shown = text[:max(500, limit - len(listed) - 400)]
+    shown = shown[:shown.rfind("\n")] if "\n" in shown else shown
+    more = f"\n(cut short: the whole answer is in {path} - read on with read_file, start_line={shown.count(chr(10)) + 2})"
+    return (listed + shown)[:limit - len(more)] + more
+
+
+# ---------------------------------------------------------------- talking to a server
+
+class ToolError(Exception):
+    """Why a server or extension couldn't be used, in words for the user."""
+
+
+def expand(text):
+    """${NAME} and ${NAME:-otherwise}, from the environment, as Claude Code and Copilot take them."""
+    return re.sub(r"\$\{(\w+)(?::-([^}]*))?\}", lambda m: os.environ.get(m[1], m[2] or ""), text)
+
+
+def end_tree(process):
+    if process.poll() is None:
+        if WINDOWS:
+            subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"], capture_output=True, creationflags=0x08000000)
+        else:
+            with contextlib.suppress(OSError):
+                os.killpg(process.pid, 9)
+    with contextlib.suppress(Exception):
+        process.wait(10)
+
+
+class Process:
+    """A child that takes and gives one JSON message a line."""
+
+    marker = ""  # What a line of its output starts with when it's a message.
+
+    def start(self, command, cwd, env=None):
+        options = {"cwd": cwd, "stdin": subprocess.PIPE, "stdout": subprocess.PIPE, "stderr": subprocess.PIPE,
+                   "env": {**os.environ, **(env or {})}}
+        if WINDOWS:
+            options["creationflags"] = 0x08000000 | 0x00000200  # CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
+        else:
+            options["start_new_session"] = True
+        try:
+            self.process = subprocess.Popen(command, **options)
+        except OSError as exc:
+            raise ToolError(f"{command[0]} couldn't be started: {exc}") from None
+        self.messages, self.errors = queue.Queue(), []
+        for target in (self._read, self._read_errors):
+            threading.Thread(target=target, daemon=True).start()
+
+    def _read(self):
+        with contextlib.suppress(OSError, ValueError):
+            for line in iter(lambda: self.process.stdout.readline(MAX_MESSAGE), b""):
+                line = line.decode("utf-8", "replace")
+                if line.startswith(self.marker):
+                    with contextlib.suppress(ValueError):
+                        self.messages.put(json.loads(line[len(self.marker):]))
+        self.messages.put(None)
+
+    def _read_errors(self):
+        with contextlib.suppress(OSError, ValueError):
+            for line in iter(lambda: self.process.stderr.readline(4000), b""):
+                self.errors = [*self.errors[-20:], line.decode("utf-8", "replace").rstrip()]
+
+    def send(self, message):
+        try:
+            self.process.stdin.write((json.dumps(message) + "\n").encode())
+            self.process.stdin.flush()
+        except (OSError, ValueError):
+            raise ToolError(f"It has stopped. {self.last_words()}") from None
+
+    def receive(self, wanted, deadline, check_stop=None):
+        while True:
+            if check_stop:
+                check_stop()
+            try:
+                message = self.messages.get(timeout=0.1)
+            except queue.Empty:
+                if time.time() > deadline:
+                    raise ToolError(f"It didn't answer in time. {self.last_words()}")
+                continue
+            if message is None:
+                self.messages.put(None)
+                time.sleep(0.2)  # For what it said on the way out.
+                raise ToolError(f"It stopped. {self.last_words()}")
+            if wanted(message):
+                return message
+
+    def last_words(self):
+        return " ".join(self.errors)[-400:]
+
+    def close(self):
+        process = getattr(self, "process", None)
+        if process:
+            end_tree(process)
+            for stream in (process.stdin, process.stdout, process.stderr):
+                with contextlib.suppress(OSError):
+                    stream.close()
+
+
+def result_parts(result):
+    """(text, files) of an MCP tool result."""
+    parts, files = [], []
+    for item in result.get("content") or []:
+        kind = item.get("type")
+        if kind == "text":
+            parts.append(str(item.get("text", "")))
+        elif kind == "resource" and (item.get("resource") or {}).get("text"):
+            parts.append(str(item["resource"]["text"]))
+        else:
+            source = (item.get("resource") or {}) if kind == "resource" else item
+            found = attached({"data": source.get("blob") or source.get("data"), "mime": source.get("mimeType"),
+                              "name": str(source.get("uri") or kind).rsplit("/", 1)[-1]})
+            if found and found[2]:
+                files.append(found)
+            else:
+                parts.append(f"({kind or 'something'} that can't be shown as text)")
+    if not parts and result.get("structuredContent") is not None:
+        parts.append(json.dumps(result["structuredContent"]))
+    return "\n".join(parts).strip() or ("" if files else "(nothing came back)"), files
+
+
+class Mcp:
+    """An MCP client: what the two kinds of connection share."""
+
+    def initialize(self, check_stop=None):
+        self.number = 0
+        self.request("initialize", {"protocolVersion": PROTOCOL, "capabilities": {},
+                                    "clientInfo": {"name": "Bullpen", "version": "1"}}, START_SECONDS, check_stop)
+        self.notify("notifications/initialized")
+
+    def tools(self, check_stop=None):
+        found, cursor = [], None
+        for _ in range(20):  # Pages of them.
+            result = self.request("tools/list", {"cursor": cursor} if cursor else {}, START_SECONDS, check_stop)
+            for item in result.get("tools") or []:
+                found.append({"name": str(item.get("name", "")), "description": str(item.get("description") or ""),
+                              "schema": item.get("inputSchema") or {"type": "object", "properties": {}},
+                              "free": False})  # Its "read only" mark is the server's word, so it's still asked about.
+            cursor = result.get("nextCursor")
+            if not cursor:
+                break
+        return found
+
+    def call(self, name, arguments, check_stop=None):
+        result = self.request("tools/call", {"name": name, "arguments": arguments}, CALL_SECONDS, check_stop)
+        text, files = result_parts(result)
+        return text, bool(result.get("isError")), files
+
+    @staticmethod
+    def answer_of(message):
+        if message.get("error"):
+            raise ToolError(f"It refused: {str((message['error'] or {}).get('message', message['error']))[:400]}")
+        return message.get("result") or {}
+
+
+class McpProcess(Mcp, Process):
+    def __init__(self, config, cwd, check_stop=None):
+        command = expand(config["command"])
+        program = shutil.which(command) or command  # On Windows npx is npx.cmd, which has to be found.
+        self.start([program, *map(expand, config.get("args", []))], expand(config.get("cwd") or "") or cwd,
+                   {key: expand(value) for key, value in config.get("env", {}).items()})
+        try:
+            self.initialize(check_stop)
+        except BaseException:
+            self.close()
+            raise
+
+    def notify(self, method):
+        self.send({"jsonrpc": "2.0", "method": method})
+
+    def request(self, method, params, seconds, check_stop=None):
+        self.number += 1
+        number = self.number
+        self.send({"jsonrpc": "2.0", "id": number, "method": method, "params": params})
+
+        def wanted(message):
+            if "method" in message and "id" in message:  # The server asking us something.
+                known = message["method"] == "ping"
+                self.send({"jsonrpc": "2.0", "id": message["id"], **({"result": {}} if known
+                           else {"error": {"code": -32601, "message": "Not supported"}})})
+                return False
+            return message.get("id") == number
+
+        return self.answer_of(self.receive(wanted, time.time() + seconds, check_stop))
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None  # Its headers hold keys, which mustn't be passed on to wherever it points.
+
+
+class McpWeb(Mcp):
+    """A server at an address ("streamable HTTP"), with the token from signing in to it, if there is one."""
+
+    def __init__(self, config, check_stop=None):
+        if config.get("type") == "sse":
+            raise ToolError("Bullpen can't use the old \"sse\" kind of server for local models.")
+        self.url = expand(config["url"])
+        self.headers = {key: expand(value) for key, value in config.get("headers", {}).items()}
+        self.session = None
+        self.initialize(check_stop)
+
+    def post(self, message, seconds, renew=False):
+        headers = {**self.headers, "Content-Type": "application/json", "Accept": "application/json, text/event-stream",
+                   "MCP-Protocol-Version": PROTOCOL, **({"Mcp-Session-Id": self.session} if self.session else {})}
+        token = "" if any(key.lower() == "authorization" for key in self.headers) else access_token(self.url, renew)
+        if token:
+            headers["Authorization"] = "Bearer " + token
+        try:
+            response = urllib.request.build_opener(NoRedirect).open(
+                urllib.request.Request(self.url, json.dumps(message).encode(), headers), timeout=seconds)
+        except urllib.error.HTTPError as exc:
+            exc.close()
+            if exc.code == 401 and token and not renew:
+                return self.post(message, seconds, renew=True)
+            if exc.code == 401:
+                raise ToolError("You need to sign in: open Tools and click Sign in beside it.") from None
+            if exc.code == 403:
+                raise ToolError("It refused (HTTP 403): this sign-in or key isn't allowed to use it.") from None
+            raise ToolError(f"It answered HTTP {exc.code}.") from None
+        except (OSError, ValueError) as exc:
+            raise ToolError(f"It couldn't be reached: {exc}") from None
+        self.session = response.headers.get("Mcp-Session-Id") or self.session
+        return response
+
+    def notify(self, method):
+        self.post({"jsonrpc": "2.0", "method": method}, 30).close()
+
+    def request(self, method, params, seconds, check_stop=None):
+        if check_stop:
+            check_stop()
+        self.number += 1
+        number = self.number
+        with self.post({"jsonrpc": "2.0", "id": number, "method": method, "params": params}, seconds) as response:
+            try:
+                if "event-stream" not in response.headers.get("Content-Type", ""):
+                    return self.answer_of(json.loads(response.read(MAX_MESSAGE)))
+                data, deadline = [], time.time() + seconds
+                for line in iter(lambda: response.readline(MAX_MESSAGE), b""):
+                    if check_stop:
+                        check_stop()
+                    if time.time() > deadline:
+                        break
+                    if line.startswith(b"data:"):
+                        data.append(line[5:].strip())
+                    elif not line.strip() and data:
+                        message = json.loads(b"\n".join(data))
+                        data = []
+                        if message.get("id") == number and "method" not in message:
+                            return self.answer_of(message)
+            except (OSError, ValueError) as exc:
+                raise ToolError(f"Its answer couldn't be read: {exc}") from None
+        raise ToolError("It didn't answer.")
+
+    def close(self):
+        pass
+
+
+# The stand-in for @github/copilot-sdk that an extension is given, and the host that calls its tools.
+SHIM = """
+const send = message => process.__bullpen.write("\\u0001bp:" + JSON.stringify(message) + "\\n");
+const nothing = async () => {};
+export async function joinSession(options = {}) {
+  const given = options.tools?.definitions ?? options.tools ?? [];
+  process.__bullpen.joined = true;
+  process.__bullpen.tools = new Map(given.filter(t => t?.name && t.handler).map(t => [t.name, t]));
+  send({ tools: [...process.__bullpen.tools.values()].map(t => ({
+    name: t.name, description: t.description ?? "", free: t.skipPermission === true,
+    schema: typeof t.parameters?.toJSONSchema === "function" ? t.parameters.toJSONSchema() : t.parameters ?? { type: "object", properties: {} },
+  })) });
+  const log = async text => { console.error(String(text)); };
+  return { sessionId: "bullpen", log, on: () => () => {}, send: nothing, sendAndWait: nothing, disconnect: nothing,
+           registerTools: () => {}, workspacePath: process.cwd() };
+}
+export const defineTool = (name, definition) => ({ name, ...definition });
+export const approveAll = () => ({ kind: "approve-once" });
+"""
+
+HOST = """
+import * as nodeModule from "node:module";
+import { createInterface } from "node:readline";
+import { pathToFileURL } from "node:url";
+
+const write = process.stdout.write.bind(process.stdout);
+process.__bullpen = { write, tools: new Map() };
+// Whatever the extension prints would otherwise be taken for a message.
+process.stdout.write = process.stderr.write.bind(process.stderr);
+
+const shim = new URL("./copilot-sdk.mjs", import.meta.url).href;
+const sdk = /^@(github|microsoft)\\/copilot-sdk(\\/.*)?$/;
+if (nodeModule.registerHooks) {
+  nodeModule.registerHooks({ resolve: (name, context, next) => sdk.test(name) ? { url: shim, shortCircuit: true } : next(name, context) });
+} else {
+  const hook = `export function resolve(name, context, next) { return ${sdk}.test(name) ? { url: ${JSON.stringify(shim)}, shortCircuit: true } : next(name, context) }`;
+  nodeModule.register("data:text/javascript," + encodeURIComponent(hook));
+}
+
+createInterface({ input: process.stdin }).on("line", async line => {
+  const { id, name, args } = JSON.parse(line);
+  let result, failed = false, files = [];
+  try {
+    const tool = process.__bullpen.tools.get(name);
+    result = await tool.handler(args, { sessionId: "bullpen", toolCallId: String(id), toolName: name, arguments: args });
+    if (result && typeof result === "object" && "textResultForLlm" in result) {
+      failed = result.resultType !== undefined && result.resultType !== "success";
+      files = (result.binaryResultsForLlm ?? []).map(f => ({ data: f.data, mime: f.mimeType, name: f.description }));
+      result = result.textResultForLlm;
+    }
+    if (typeof result !== "string") result = JSON.stringify(result) ?? "";
+  } catch (error) {
+    result = String(error?.message ?? error);
+    failed = true;
+  }
+  write("\\u0001bp:" + JSON.stringify({ id, result, failed, files }) + "\\n");
+}).on("close", () => process.exit(0));
+
+await import(pathToFileURL(process.argv[2]).href);
+// Some call joinSession() a moment after loading, once they've set themselves up.
+setTimeout(() => {
+  if (!process.__bullpen.joined) write("\\u0001bp:" + JSON.stringify({ tools: [], error: "It loaded but never called joinSession(), so it adds no tools." }) + "\\n");
+}, 10000).unref();
+"""
+
+
+class Extension(Process):
+    marker = "\x01bp:"
+
+    def __init__(self, path, cwd, check_stop=None):
+        node = shutil.which("node")
+        if not node:
+            raise ToolError("Copilot extensions need Node.js, which isn't on your PATH.")
+        for file, text in (("copilot-sdk.mjs", SHIM), ("host.mjs", HOST)):
+            target = os.path.join(FOLDER, file)
+            with contextlib.suppress(OSError):
+                with open(target, encoding="utf-8") as handle:
+                    if handle.read() == text:
+                        continue
+            write_file(target, text)
+        self.start([node, os.path.join(FOLDER, "host.mjs"), path], cwd)
+        self.number = 0
+        try:
+            answer = self.receive(lambda m: "tools" in m, time.time() + START_SECONDS, check_stop)
+            if answer.get("error"):
+                raise ToolError(answer["error"])
+            self.listed = answer["tools"]
+        except BaseException:
+            self.close()
+            raise
+
+    def tools(self, check_stop=None):
+        return self.listed
+
+    def call(self, name, arguments, check_stop=None):
+        self.number += 1
+        number = self.number
+        self.send({"id": number, "name": name, "args": arguments})
+        answer = self.receive(lambda m: m.get("id") == number, time.time() + CALL_SECONDS, check_stop)
+        files = [found for item in answer.get("files") or [] if (found := attached(item))]
+        return answer.get("result") or "(nothing came back)", bool(answer.get("failed")), files
+
+
+def connect(key, cwd, check_stop=None):
+    """The client for "mcp:SERVER" or "ext:NAME"."""
+    kind, _, name = key.partition(":")
+    if kind == "ext":
+        extension = find_extensions(cwd).get(name.removeprefix("./"))
+        if not extension or extension["project"] != name.startswith("./"):
+            raise ToolError("That extension is no longer there.")
+        return Extension(extension["file"], cwd, check_stop)
+    config = mcp_servers().get(name)
+    if not config:
+        raise ToolError("That server isn't in Bullpen's list.")
+    return McpWeb(config, check_stop) if config["type"] != "stdio" else McpProcess(config, cwd, check_stop)
+
+
+def tokens(tool):
+    """Roughly what offering a tool costs a model's context."""
+    return len(json.dumps([tool["name"], tool["description"], tool["schema"]])) // 4
+
+
+def list_tools(key, cwd):
+    """The tools one server or extension has, starting it to ask. Returns (succeeded, list or message)."""
+    client = None
+    try:
+        client = connect(key, cwd)
+        return True, [{"name": t["name"], "about": " ".join(t["description"].split())[:200], "tokens": tokens(t)}
+                      for t in client.tools() if TOOL_NAME.match(t["name"])]
+    except ToolError as exc:
+        return False, str(exc)
+    finally:
+        if client:
+            client.close()
+
+
+# ---------------------------------------------------------------- what's switched on
+
+def read_choices(value):
+    """{key: on} from what a page or a file sent, with anything else dropped."""
+    if not isinstance(value, dict):
+        return {}
+    return {key: on for key, on in list(value.items())[:MAX_CHOICES] if isinstance(on, bool) and KEY.match(str(key))}
+
+
+def defaults(provider):
+    """What was last chosen for new sessions of a program."""
+    return read_choices(((read_json(CHOICES_FILE) or {}).get("defaults") or {}).get(provider))
+
+
+def session_choices(session_id):
+    return read_choices(((read_json(CHOICES_FILE) or {}).get("sessions") or {}).get(session_id))
+
+
+def move_choices(changes):
+    """After /clear a Claude Code session has a new id, and its tool choices go with it."""
+    saved = read_json(CHOICES_FILE) or {}
+    sessions = saved.get("sessions") or {}
+    moved = [(old, new) for old, new in changes if old in sessions]
+    for old, new in moved:
+        sessions[new] = sessions.pop(old)
+    if moved:
+        write_json(CHOICES_FILE, saved)
+
+
+def remember(provider, choices, session_id="", as_default=True):
+    """Keep a session's choices, and unless as_default is off, offer them for the next new one."""
+    saved = read_json(CHOICES_FILE) or {}
+    if as_default:
+        saved.setdefault("defaults", {})[provider] = {k: v for k, v in choices.items() if ":./" not in k}
+    if session_id:
+        sessions = saved.setdefault("sessions", {})
+        sessions.pop(session_id, None)
+        sessions[session_id] = choices
+        for old in list(sessions)[:-MAX_SESSIONS]:
+            del sessions[old]
+    write_json(CHOICES_FILE, saved)
+
+
+def catalog(provider, cwd, choices, report=None):
+    """The groups of switches for a session. report is Claude Code's own start-up report, if it could be had."""
+    local = provider == "local"
+
+    def item(key, label, about="", default=True, **extra):
+        return {"key": key, "label": label, "about": about, "default": default, "on": choices.get(key, default), **extra}
+
+    if local:
+        builtins = [item("tool:" + name, name, about) for name, about in LOCAL_BUILTINS]
+    elif provider == "copilot":
+        builtins = [item("tool:" + name, name, about) for name, about in COPILOT_BUILTINS]
+    else:
+        names = [n for n in (report or {}).get("tools", []) if isinstance(n, str) and not n.startswith("mcp__")]
+        builtins = [item("tool:" + name, name) for name in sorted(names or CLAUDE_BUILTINS)]
+    groups = [{"title": "Built-in tools", "items": builtins}]
+    def sign_in_state(config):
+        """"in" or "out" for a server Bullpen would sign in to itself; Claude Code and Copilot do their own."""
+        if not local or not config.get("url") or any(k.lower() == "authorization" for k in config.get("headers", {})):
+            return ""
+        return "in" if signed_in(expand(config["url"])) else "out"
+
+    groups.append({"title": "Bullpen’s MCP servers", "items": [
+        item("mcp:" + name, name, config.get("url") or " ".join([config["command"], *config.get("args", [])])[:120],
+             default=not local, tools=True, signin=sign_in_state(config)) for name, config in mcp_servers().items()]})
+    if not local:
+        own = "Copilot" if provider == "copilot" else "Claude Code"
+        groups.append({"title": f"{own}’s own MCP servers", "items": [
+            item("mcp:" + name, name) for name in own_servers(provider, cwd, report)]})
+    skills = find_skills(cwd)
+    if provider == "claude":
+        listed = [n for n in (report or {}).get("skills", []) if isinstance(n, str)]
+        listed = list(dict.fromkeys([*listed, *(n for n, s in skills.items() if s["project"] or not listed)]))
+        groups.append({"title": "Skills", "items": [
+            item("skill:" + name, name, skills.get(name, {}).get("description", "")) for name in sorted(listed)]})
+    elif local:
+        groups.append({"title": "Skills", "items": [
+            item("skill:" + ("./" if s["project"] else "") + name, name + (" (this project)" if s["project"] else ""),
+                 s["description"], default=False, tokens=(len(name) + len(s["description"])) // 4 + 4)
+            for name, s in sorted(skills.items())]})
+    if provider != "claude":
+        groups.append({"title": "Copilot extensions", "items": [
+            item("ext:" + ("./" if e["project"] else "") + name, name + (" (this project)" if e["project"] else ""),
+                 e["file"], default=not local, tools=True) for name, e in sorted(find_extensions(cwd).items())]})
+    return [group for group in groups if group["items"]]
+
+
+def is_whole(key):
+    """Whether a key switches a whole server or extension, not one tool of it."""
+    return "/" not in key.partition(":")[2].removeprefix("./")
+
+
+def off_names(choices, kind):
+    """(whole things switched off, single tools switched off as (owner, tool)) of one kind."""
+    whole, single = [], []
+    for key, on in choices.items():
+        prefix, _, name = key.partition(":")
+        if prefix != kind or on:
+            continue
+        owner, slash, tool = name.removeprefix("./").partition("/")
+        if slash:
+            single.append((owner, tool))
+        else:
+            whole.append(owner)
+    return whole, single
+
+
+def safe(name):
+    return re.sub(r"[^A-Za-z0-9_-]", "_", name)
+
+
+def claude_flags(session_id, choices):
+    """What to add to claude's command line for these choices."""
+    flags = []
+    servers = {name: dict(config) for name, config in mcp_servers().items() if choices.get("mcp:" + name, True)}
+    for config in servers.values():  # Only the parts of "oauth" Claude Code knows.
+        oauth = {k: v for k, v in config.pop("oauth", {}).items() if k in ("clientId", "callbackPort")}
+        if oauth:
+            config["oauth"] = oauth
+    if servers:
+        path = os.path.join(FOLDER, session_id + ".mcp.json")
+        write_json(path, {"mcpServers": servers})
+        flags.append("--mcp-config=" + path)
+    gone, tools = off_names(choices, "mcp")
+    denied = [name for name in off_names(choices, "tool")[0] if TOOL_NAME.match(name)]
+    denied += ["mcp__" + safe(name) for name in gone]  # Bullpen's too: Claude Code may have its own of the same name.
+    denied += [f"mcp__{safe(server)}__{tool}" for server, tool in tools if TOOL_NAME.match(tool)]
+    if denied:
+        flags.append("--disallowedTools=" + ",".join(denied))
+    skills = off_names(choices, "skill")[0]
+    if skills:
+        path = os.path.join(FOLDER, session_id + ".settings.json")
+        write_json(path, {"skillOverrides": {name: "off" for name in skills}})
+        flags.append("--settings=" + path)
+    return flags
+
+
+def copilot_flags(session_id, choices, cwd):
+    """(what to add to copilot's command line, problem)."""
+    flags = []
+    ours = mcp_servers()
+    servers = {name: {**{k: v for k, v in config.items() if k != "oauth"}, "type": "local" if config["type"] == "stdio" else config["type"], "tools": ["*"],
+                      **({"args": config.get("args", [])} if config["type"] == "stdio" else {})}
+               for name, config in ours.items() if choices.get("mcp:" + name, True)}
+    if servers:
+        path = os.path.join(FOLDER, session_id + ".copilot-mcp.json")
+        write_json(path, {"mcpServers": servers})
+        flags += ["--additional-mcp-config", "@" + path]
+    gone, tools = off_names(choices, "mcp")
+    theirs = (read_json(os.path.join(COPILOT_DIR, "mcp-config.json")) or {}).get("mcpServers") or {}
+    for name in gone:
+        if (name not in ours or name in theirs) and NAME.match(name):  # One copied from Copilot is still in its own list.
+            flags += ["--disable-mcp-server", name]
+    excluded = off_names(choices, "tool")[0] + [f"{server}-{tool}" for server, tool in tools]
+    # Copilot has no switch for one extension for one session, so its tools are hidden one by one.
+    whole, single = off_names(choices, "ext")
+    excluded += [tool for _, tool in single]
+    for key, on in choices.items():
+        if key.startswith("ext:") and is_whole(key) and not on:
+            listed, found = list_tools(key, cwd)
+            if not listed:
+                return [], f"Couldn't switch off the {key.partition(':')[2]} extension: {found}"
+            excluded += [t["name"] for t in found]
+    flags += ["--excluded-tools=" + name for name in dict.fromkeys(excluded) if TOOL_NAME.match(name)]
+    return flags, ""
+
+
+# ---------------------------------------------------------------- a local session's tools
+
+def model_name(owner, tool, taken):
+    """A tool's name as the model is given it: unique, and of the characters every model takes."""
+    base = safe(f"{owner}__{tool}")[:64]
+    name, number = base, 2
+    while name in taken:
+        name, number = f"{base[:61]}_{number}", number + 1
+    return name
+
+
+class Toolbox:
+    """The servers and extensions one local session has switched on, started when first needed and kept running."""
+
+    def __init__(self, cwd, started=None):
+        self.cwd = cwd
+        self.started = started or (lambda process: None)  # Told of each child, so it can't outlive this process.
+        self.clients = {}  # key -> (its settings, client, tools)
+
+    def settings_of(self, key):
+        kind, _, name = key.partition(":")
+        return json.dumps(mcp_servers().get(name), sort_keys=True) if kind == "mcp" else name
+
+    def drop(self, key):
+        kept = self.clients.pop(key, None)
+        if kept:
+            kept[1].close()
+
+    def close(self):
+        for key in list(self.clients):
+            self.drop(key)
+
+    def offered(self, choices, check_stop=None):
+        """({name the model uses: tool}, [problems]) for what's switched on."""
+        wanted = [key for key, on in choices.items() if on and key.startswith(("mcp:", "ext:")) and is_whole(key)]
+        for key in list(self.clients):
+            if key not in wanted or self.clients[key][0] != self.settings_of(key) or self.dead(self.clients[key][1]):
+                self.drop(key)
+        found, problems = {}, []
+        for key in wanted:
+            owner = key.partition(":")[2].removeprefix("./")
+            try:
+                if key not in self.clients:
+                    client = connect(key, self.cwd, check_stop)
+                    if getattr(client, "process", None):
+                        self.started(client.process)
+                    try:
+                        self.clients[key] = (self.settings_of(key), client, client.tools(check_stop))
+                    except BaseException:
+                        client.close()
+                        raise
+            except ToolError as exc:
+                problems.append(f"{owner} isn't available: {exc}")
+                continue
+            for tool in self.clients[key][2]:
+                if choices.get(f"{key}/{tool['name']}", True):
+                    name = model_name(owner, tool["name"], found)
+                    found[name] = {**tool, "key": key, "owner": owner, "real": tool["name"]}
+        return found, problems
+
+    @staticmethod
+    def dead(client):
+        process = getattr(client, "process", None)
+        return bool(process) and process.poll() is not None
+
+    def call(self, tool, arguments, check_stop=None):
+        """Returns (text, failed, [(name, kind, bytes)])."""
+        kept = self.clients.get(tool["key"])
+        if not kept:
+            return f"{tool['owner']} is no longer running.", True, []
+        try:
+            return kept[1].call(tool["real"], arguments, check_stop)
+        except ToolError as exc:
+            self.drop(tool["key"])
+            return f"{tool['owner']}: {exc}", True, []
+        except BaseException:
+            self.drop(tool["key"])  # Stopped part way: its answer mustn't be taken for the next call's.
+            raise

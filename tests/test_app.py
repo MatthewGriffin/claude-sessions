@@ -34,6 +34,8 @@ import unittest
 from unittest import mock
 import zipfile
 import zlib
+import urllib.parse
+import urllib.request
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SOURCE = os.path.join(ROOT, "claude-monitor")
@@ -2835,6 +2837,81 @@ class LocalSessionTests(unittest.TestCase):
         self.assertTrue(local.save_llama({"threads": "auto", "context": ""})[0])
         self.assertEqual(local.llama_options(), ["-c", str(local.CONTEXT_TOKENS), "-ngl", "99"])
 
+    def test_only_one_taker_gets_each_thing_in_the_inbox(self):
+        session_id = local.create(self.project, self.model, "x")
+        self.addCleanup(local.delete, session_id)
+        local.take_inbox(session_id, only=("message",))
+        together = threading.Barrier(2)
+        read = local.read_json
+
+        def both_read_it_first(path, *args):
+            value = read(path, *args)
+            with contextlib.suppress(threading.BrokenBarrierError):
+                together.wait(5)
+            return value
+
+        def take():
+            got.extend(local.take_inbox(session_id, only=("set",)))
+
+        with mock.patch.object(local, "read_json", both_read_it_first):
+            for attempt in range(200):  # Deleting alone let both have it only now and then.
+                local.post(session_id, "set", mode="read")
+                got = []
+                takers = [threading.Thread(target=take) for _ in range(2)]
+                for taker in takers:
+                    taker.start()
+                for taker in takers:
+                    taker.join(10)
+                self.assertEqual(len(got), 1, f"attempt {attempt}: {got}")
+        local.post(session_id, "message", text="queued")
+        item = local.queued(session_id)[0]["id"]
+        self.assertEqual((local.unqueue(session_id, item), local.unqueue(session_id, item)), (True, False))
+        self.assertEqual(local.take_inbox(session_id), [])
+
+    def outside_tools(self):
+        self.addCleanup(local.remove, tools.MCP_FILE)
+        self.addCleanup(local.remove, tools.CHOICES_FILE)
+        self.assertTrue(tools.save_mcp(json.dumps({"calc": {"command": sys.executable, "args": [FAKE_MCP]}}))[0])
+        write_text(os.path.join(self.project, ".claude", "skills", "greet", "SKILL.md"),
+                   "---\nname: greet\ndescription: Say hello.\n---\nAlways say ahoy.\n")
+
+    def results(self, session_id, turns):
+        self.ended_with(session_id, "assistant", turns=turns)
+        return [e["result"] for e in local.read_events(local.events_path(session_id)) if e["type"] == "tool"]
+
+    def test_an_mcp_tool_and_a_skill_are_used_once_switched_on(self):
+        self.outside_tools()
+        session_id = self.start("offered")
+        offered = self.ended_with(session_id, "assistant")[-1]["text"].split()
+        self.assertNotIn("calc__add", offered)
+        self.assertNotIn("use_skill", offered)
+        self.assertEqual(app.set_tools(self.monitor, {"id": session_id, "tools": {
+            "mcp:calc": True, "skill:./greet": True, "tool:run_command": False}})[0], True)
+        app.send_reply(self.monitor, {"id": session_id, "text": "offered"})
+        offered = self.ended_with(session_id, "assistant", turns=2)[-1]["text"].split()
+        self.assertTrue({"calc__add", "calc__where", "use_skill"} <= set(offered), offered)
+        self.assertNotIn("run_command", offered)
+        app.send_reply(self.monitor, {"id": session_id, "text": 'call calc__add {"a": 2, "b": 3}'})
+        session = self.asked(session_id)
+        self.assertEqual(session["attention"]["message"], "Use add from calc")
+        self.answer(session, "allow")
+        self.assertEqual(self.results(session_id, 3)[-1], "5")
+        app.send_reply(self.monitor, {"id": session_id, "text": 'call use_skill {"name": "greet"}'})
+        self.assertIn("Always say ahoy.", self.results(session_id, 4)[-1])
+        app.send_reply(self.monitor, {"id": session_id, "text": 'call run_command {"command": "echo no"}'})
+        self.assertEqual(self.results(session_id, 5)[-1], "run_command is switched off for this session.")
+
+    def test_a_skill_can_be_asked_for_by_name(self):
+        self.outside_tools()
+        session_id = self.start("hello")
+        self.ended_with(session_id, "assistant")
+        self.assertTrue(wait_for(lambda: self.monitor.current(session_id)))
+        self.assertIn("greet", [c["name"] for c in self.monitor.commands(session_id)])
+        self.assertTrue(app.send_reply(self.monitor, {"id": session_id, "text": "/greet the crew"})[0])
+        self.ended_with(session_id, "assistant", turns=2)
+        sent = [e for e in local.read_events(local.events_path(session_id)) if e["type"] == "user"][-1]
+        self.assertEqual((sent["text"], sent["files"][0]["content"].strip()), ("/greet the crew", "Always say ahoy."))
+
     def test_a_finished_local_session_says_so(self):
         session_id = self.start("hello")
         self.ended_with(session_id, "assistant")
@@ -3081,16 +3158,304 @@ class ModelDownloadTests(unittest.TestCase):
             self.assertEqual((installer.problem, os.listdir(target)), ("", ["m.gguf"]))
 
 
+tools = app.bullpen_tools
+FAKE_MCP = os.path.join(ROOT, "tests", "fake_mcp.py")
+
+
+def write_text(path, text):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write(text)
+
+
+class ToolSettingsTests(unittest.TestCase):
+    def setUp(self):
+        self.addCleanup(shutil.rmtree, tools.FOLDER, True)
+        for path in (tools.MCP_FILE, tools.CHOICES_FILE):
+            self.addCleanup(app.bullpen_local.remove, path)
+        self.project = tempfile.mkdtemp(prefix="tool-project-")
+        self.addCleanup(shutil.rmtree, self.project, True)
+
+    def servers(self):
+        done, message = tools.save_mcp(json.dumps({"mcpServers": {
+            "calc": {"command": sys.executable, "args": [FAKE_MCP], "env": {"GREETING": "${NO_SUCH_VARIABLE:-hello}"}},
+            "web": {"type": "http", "url": "https://example.com/mcp"}}}))
+        self.assertTrue(done, message)
+
+    def test_a_bad_list_of_servers_is_refused_and_the_old_one_kept(self):
+        self.servers()
+        for text in ("{", '{"mcpServers":{"a b":{"command":"x"}}}', '{"mcpServers":{"a":{}}}',
+                     '{"mcpServers":{"a":{"url":"file:///etc"}}}', '{"mcpServers":{"a":{"command":"x","args":"y"}}}'):
+            self.assertFalse(tools.save_mcp(text)[0], text)
+        self.assertEqual(list(tools.mcp_servers()), ["calc", "web"])
+
+    def test_servers_are_taken_from_copilot_without_replacing_any(self):
+        write_text(os.path.join(tools.COPILOT_DIR, "mcp-config.json"), json.dumps({"mcpServers": {
+            "calc": {"type": "local", "command": "theirs"}, "browser": {"type": "local", "command": "npx", "args": ["b"]}}}))
+        self.addCleanup(os.remove, os.path.join(tools.COPILOT_DIR, "mcp-config.json"))
+        self.servers()
+        self.assertEqual(tools.import_mcp("copilot"), (True, "Added browser."))
+        self.assertEqual(tools.mcp_servers()["calc"]["command"], sys.executable)
+        self.assertEqual(tools.mcp_servers()["browser"], {"type": "stdio", "command": "npx", "args": ["b"]})
+
+    def test_claude_and_copilot_are_given_the_servers_and_what_is_off(self):
+        self.assertEqual(tools.claude_flags("s1", {}), [])
+        self.servers()
+        choices = {"mcp:web": False, "mcp:theirs": False, "mcp:calc/where": False, "tool:Bash": False, "skill:daily": False}
+        flags = dict(flag.split("=", 1) for flag in tools.claude_flags("s1", choices))
+        self.assertEqual(list(tools.read_json(flags["--mcp-config"])["mcpServers"]), ["calc"])
+        self.assertEqual(flags["--disallowedTools"], "Bash,mcp__web,mcp__theirs,mcp__calc__where")
+        self.assertEqual(tools.read_json(flags["--settings"]), {"skillOverrides": {"daily": "off"}})
+        flags, problem = tools.copilot_flags("s2", {**choices, "tool:view": False}, self.project)
+        self.assertEqual(problem, "")
+        given = tools.read_json(flags[flags.index("--additional-mcp-config") + 1][1:])["mcpServers"]
+        self.assertEqual((list(given), given["calc"]["type"], given["calc"]["tools"]), (["calc"], "local", ["*"]))
+        self.assertEqual(flags[flags.index("--disable-mcp-server") + 1], "theirs")
+        self.assertIn("--excluded-tools=view", flags)
+        self.assertIn("--excluded-tools=calc-where", flags)
+        self.assertNotIn("web", flags)
+        write_text(os.path.join(tools.COPILOT_DIR, "mcp-config.json"), json.dumps({"mcpServers": {"web": {"url": "https://example.com"}}}))
+        self.addCleanup(os.remove, os.path.join(tools.COPILOT_DIR, "mcp-config.json"))
+        self.assertIn("web", tools.copilot_flags("s2", choices, self.project)[0])
+
+    def test_choices_are_remembered_but_not_a_projects_own(self):
+        tools.remember("local", {"ext:./theirs": True, "mcp:calc": True}, "s1")
+        self.assertEqual(tools.defaults("local"), {"mcp:calc": True})
+        self.assertEqual(tools.session_choices("s1"), {"ext:./theirs": True, "mcp:calc": True})
+        self.assertEqual(tools.read_choices({"mcp:a": "yes", "--flag": True, "tool:x": False}), {"tool:x": False})
+
+    def test_changing_a_running_sessions_tools_restarts_it_when_idle(self):
+        session = {"id": "s9", "provider": "copilot", "status": "busy", "tmux": "s9", "hosted": True, "cwd": self.project}
+        monitor = mock.Mock(current=mock.Mock(side_effect=lambda i: session))
+        calls = []
+
+        def kill(name):
+            calls.append("kill")
+            monitor.current.side_effect = lambda i: None
+            return True
+
+        with mock.patch.object(app, "hosted_session", lambda m, r: session), mock.patch.object(app, "local_session", lambda m, r: None), \
+                mock.patch.object(app, "kill_terminal", kill), \
+                mock.patch.object(app, "resume_copilot_session", lambda m, r: calls.append("resume " + r["id"]) or (True, "Started.")):
+            request = {"id": "s9", "tools": {"tool:view": False}}
+            self.assertFalse(app.set_tools(monitor, request)[0])
+            self.assertEqual((calls, tools.session_choices("s9")), ([], {}))
+            session["status"] = "idle"
+            self.assertEqual(app.set_tools(monitor, request), (True, "Restarted with those tools."))
+        self.assertEqual(calls, ["kill", "resume s9"])
+        self.assertEqual((tools.session_choices("s9"), tools.defaults("copilot")), ({"tool:view": False}, {}))
+        tools.move_choices([("s9", "s10")])
+        self.assertEqual((tools.session_choices("s9"), tools.session_choices("s10")), ({}, {"tool:view": False}))
+
+    def test_a_local_session_starts_with_only_its_own_tools_on(self):
+        self.servers()
+        write_text(os.path.join(self.project, ".claude", "skills", "greet", "SKILL.md"),
+                   "---\nname: greet\ndescription: >\n  Say hello\n  nicely.\n---\nSay hello.\n")
+        groups = {g["title"]: {i["key"]: i for i in g["items"]} for g in tools.catalog("local", self.project, {})}
+        self.assertTrue(all(i["on"] for i in groups["Built-in tools"].values()))
+        self.assertFalse(any(i["on"] for i in groups["Bullpen\u2019s MCP servers"].values()))
+        self.assertEqual((groups["Skills"]["skill:./greet"]["on"], groups["Skills"]["skill:./greet"]["about"]), (False, "Say hello nicely."))
+        claude = {g["title"]: g["items"] for g in tools.catalog("claude", self.project, {}, {"tools": ["Read", "mcp__a__b"], "skills": ["x"]})}
+        self.assertEqual([i["label"] for i in claude["Built-in tools"]], ["Read"])
+        self.assertEqual([(i["label"], i["on"]) for i in claude["Skills"]], [("greet", True), ("x", True)])
+
+    def test_a_servers_tools_are_listed(self):
+        self.servers()
+        done, found = tools.list_tools("mcp:calc", self.project)
+        self.assertTrue(done, found)
+        self.assertEqual([t["name"] for t in found], ["add", "where"])
+        self.assertFalse(tools.list_tools("mcp:nothing", self.project)[0])
+
+    def test_a_server_at_an_address_is_used_whether_it_replies_in_json_or_events(self):
+        class Server(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                sent = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                if self.headers.get("Authorization") != "Bearer k":
+                    self.send_response(401)
+                    self.end_headers()
+                    return
+                if "id" not in sent:
+                    self.send_response(202)
+                    self.end_headers()
+                    return
+                results = {"initialize": {}, "tools/list": {"tools": [{"name": "ping"}]},
+                           "tools/call": {"content": [{"type": "text", "text": "pong " + str(self.headers.get("Mcp-Session-Id"))}]}}
+                body = json.dumps({"jsonrpc": "2.0", "id": sent["id"], "result": results[sent["method"]]})
+                events = sent["method"] == "tools/call"
+                body = (f"event: message\ndata: {body}\n\n" if events else body).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream" if events else "application/json")
+                self.send_header("Mcp-Session-Id", "abc")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Server)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        address = f"http://127.0.0.1:{server.server_port}/mcp"
+        client = tools.McpWeb({"url": address, "headers": {"Authorization": "Bearer k"}})
+        self.assertEqual([t["name"] for t in client.tools()], ["ping"])
+        self.assertEqual(client.call("ping", {}), ("pong abc", False, []))
+        with self.assertRaisesRegex(tools.ToolError, "sign in"):
+            tools.McpWeb({"url": address})
+
+    def test_signing_in_through_the_browser_and_renewing_the_token(self):
+        self.addCleanup(app.bullpen_local.remove, tools.TOKENS_FILE)
+        seen = {"tokens": 0, "challenge": "", "good": "", "resource": None}
+
+        class Server(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def reply(self, status, value=None, headers=()):
+                body = json.dumps(value).encode() if value is not None else b""
+                self.send_response(status)
+                for name, text in headers:
+                    self.send_header(name, text)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                parts = urllib.parse.urlsplit(self.path)
+                query = dict(urllib.parse.parse_qsl(parts.query))
+                if parts.path == "/about":
+                    self.reply(200, {"resource": seen["resource"] or base + "/mcp", "authorization_servers": [base + "/auth"]})
+                elif parts.path == "/.well-known/oauth-authorization-server/auth":
+                    self.reply(200, {"authorization_endpoint": base + "/authorize", "token_endpoint": base + "/token",
+                                     "registration_endpoint": base + "/register"})
+                elif parts.path == "/authorize":
+                    seen["challenge"] = query["code_challenge"]
+                    back = query["redirect_uri"] + "?" + urllib.parse.urlencode({"code": "c1", "state": query["state"]})
+                    self.reply(302, headers=[("Location", back)])
+                else:
+                    self.reply(404)
+
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers["Content-Length"]))
+                if self.path == "/register":
+                    self.reply(201, {"client_id": "bp"})
+                elif self.path == "/token":
+                    sent = dict(urllib.parse.parse_qsl(body.decode()))
+                    if sent["grant_type"] == "authorization_code":
+                        proved = base64.urlsafe_b64encode(hashlib.sha256(sent["code_verifier"].encode()).digest()).decode().rstrip("=")
+                        if proved != seen["challenge"]:
+                            return self.reply(400, {"error": "invalid_grant"})
+                    seen["tokens"] += 1
+                    seen["good"] = f"t{seen['tokens']}"
+                    self.reply(200, {"access_token": seen["good"], "refresh_token": "r", "expires_in": 3600})
+                elif self.headers.get("Authorization") != "Bearer " + seen["good"] or not seen["good"]:
+                    self.reply(401, headers=[("WWW-Authenticate", f'Bearer resource_metadata="{base}/about"')])
+                else:
+                    sent = json.loads(body)
+                    if "id" not in sent:
+                        return self.reply(202)
+                    self.reply(200, {"jsonrpc": "2.0", "id": sent["id"], "result": {"tools": [{"name": "ping"}]}})
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Server)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        base = f"http://127.0.0.1:{server.server_port}"
+        self.assertTrue(tools.save_mcp(json.dumps({"web": {"url": base + "/mcp"}}))[0])
+
+        def browser(page):
+            threading.Thread(target=lambda: urllib.request.urlopen(page, timeout=10).close(), daemon=True).start()
+
+        def state():
+            return next(g for g in tools.catalog("local", "", {}) if "MCP" in g["title"])["items"][0]["signin"]
+
+        self.assertEqual(state(), "out")
+        with mock.patch.object(tools.webbrowser, "open", browser):
+            self.assertTrue(tools.start_sign_in("web")[0])
+            self.assertTrue(wait_for(lambda: tools.sign_ins["web"]["state"] != "waiting"))
+        self.assertEqual((tools.sign_ins["web"]["message"], state()), ("Signed in.", "in"))
+        self.assertTrue(tools.list_tools("mcp:web", self.project)[0])
+        seen["good"] = "taken back"  # Refused now, so it's renewed and tried again.
+        self.assertTrue(tools.list_tools("mcp:web", self.project)[0])
+        self.assertEqual(seen["tokens"], 2)
+        self.assertEqual(tools.sign_out("web"), (True, "Signed out."))
+        self.assertIn("sign in", tools.list_tools("mcp:web", self.project)[1])
+        seen["resource"] = "https://elsewhere.example/mcp"
+        with self.assertRaisesRegex(tools.ToolError, "different site"):
+            tools.sign_in({"url": base + "/mcp"})
+
+    @unittest.skipUnless(shutil.which("node"), "needs node")
+    def test_files_an_extension_returns_are_saved_with_the_words_of_documents(self):
+        document = io.BytesIO()
+        with zipfile.ZipFile(document, "w") as archive:
+            archive.writestr("word/document.xml", "<w:p><w:t>Fish &amp; chips</w:t></w:p><w:p><w:t>Friday</w:t></w:p>")
+        files = [{"type": "resource", "mimeType": "application/octet-stream", "description": "../../menu.docx (Jira attachment 1)",
+                  "data": base64.b64encode(document.getvalue()).decode()},
+                 {"type": "image", "mimeType": "image/png", "description": "CON", "data": base64.b64encode(b"png").decode()}]
+        write_text(os.path.join(self.project, ".github", "extensions", "get", "extension.mjs"),
+                   'import { joinSession } from "@microsoft/copilot-sdk/extension";\n'
+                   'await joinSession({ tools: { definitions: [{ name: "get", handler: async () => (\n'
+                   f'  {{ textResultForLlm: "Two files", resultType: "success", binaryResultsForLlm: {json.dumps(files)} }}) }}] }} }});\n')
+        box = tools.Toolbox(self.project)
+        self.addCleanup(box.close)
+        found = box.offered({"ext:./get": True})[0]
+        text, failed, returned = box.call(found["get__get"], {})
+        saved = os.path.join(self.project, "saved")
+        told = tools.fit_result(text, returned, saved, 6000)
+        self.assertEqual(sorted(os.listdir(saved)), ["1-CON.png", "1-menu.docx", "1-menu.docx.txt"])
+        with open(os.path.join(saved, "1-menu.docx.txt"), encoding="utf-8") as handle:
+            self.assertEqual(handle.read(), "Fish & chips\nFriday")
+        self.assertIn("you can't see it", told)
+        self.assertTrue(told.endswith("Two files"), told)
+
+    def test_a_long_answer_can_be_read_to_its_end(self):
+        page = json.dumps({"title": "T", "content": "\n".join(f"line {n}" for n in range(3000)),
+                           "images": [{"alt": "shot", "blob": {"mimeType": "image/png", "dataBase64": base64.b64encode(b"x" * 600).decode()}}]})
+        told = tools.fit_result(page, [], self.project, 6000)
+        self.assertLessEqual(len(told), 6000)
+        self.assertIn("1-shot.png", told)
+        self.assertNotIn("eHh4", told)
+        path, start = re.search(r"whole answer is in (.*) - read on with read_file, start_line=(\d+)", told).groups()
+        read = app.bullpen_local.Files(tempfile.gettempdir() + "/nowhere", readable=[self.project])
+        following = read.read_file(path, int(start)).split("\n")[0]
+        last = [line for line in told.split("\n") if line.startswith("line ")][-1]
+        self.assertEqual(int(following.split()[-1]), int(last.split()[-1]) + 1)
+
+    def test_only_safe_addresses_are_signed_in_at(self):
+        for address in ("file:///c:/x", "http://example.com", "ms-settings:x", None):
+            self.assertFalse(tools.safe_address(address), address)
+
+    @unittest.skipUnless(shutil.which("node"), "needs node")
+    def test_a_copilot_extension_runs_without_copilot(self):
+        write_text(os.path.join(self.project, ".github", "extensions", "shout", "extension.mjs"),
+                   'import { joinSession } from "@github/copilot-sdk/extension";\n'
+                   'console.log("starting");\n'
+                   'const session = await joinSession({ tools: [{ name: "shout", description: "Louder", skipPermission: true,\n'
+                   '  handler: async ({ text }) => { await session.log("hi"); return text ? text.toUpperCase()\n'
+                   '    : { textResultForLlm: "nothing to say", resultType: "failure" }; } }] });\n')
+        box = tools.Toolbox(self.project)
+        self.addCleanup(box.close)
+        found, problems = box.offered({"ext:./shout": True})
+        self.assertEqual((list(found), problems, found["shout__shout"]["free"]), (["shout__shout"], [], True))
+        self.assertEqual(box.call(found["shout__shout"], {"text": "ok"}), ("OK", False, []))
+        self.assertEqual(box.call(found["shout__shout"], {}), ("nothing to say", True, []))
+        self.assertEqual(box.offered({"ext:./shout": True, "ext:./shout/shout": False}), ({}, []))
+        self.assertEqual(box.offered({}), ({}, []))
+        self.assertEqual(box.clients, {})
+
+
 class LocalBundleTests(unittest.TestCase):
-    """The Linux release is one file, with bullpen_local.py put inside it."""
+    """The Linux release is one file, with the app's modules put inside it."""
 
     def test_the_bundled_app_runs_on_its_own(self):
         folder = tempfile.mkdtemp(prefix="local-bundle-")
         self.addCleanup(shutil.rmtree, folder, True)
         copy = os.path.join(folder, "claude-monitor")
         shutil.copy(SOURCE, copy)
-        subprocess.run([sys.executable, os.path.join(ROOT, ".github", "bundle_local.py"), copy, os.path.join(ROOT, "bullpen_local.py")],
-                       check=True, capture_output=True)
+        subprocess.run([sys.executable, os.path.join(ROOT, ".github", "bundle_local.py"), copy,
+                        os.path.join(ROOT, "bullpen_tools.py"), os.path.join(ROOT, "bullpen_local.py")], check=True, capture_output=True)
         code = ("import importlib.machinery as m, sys; a = m.SourceFileLoader('x', sys.argv[1]).load_module(); "
                 "print(a.bullpen_local.TOOLS[0]['function']['name'], len(a.own_files()))")
         done = subprocess.run([sys.executable, "-W", "ignore", "-c", code, copy], cwd=folder, capture_output=True, text=True)
