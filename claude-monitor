@@ -24,6 +24,7 @@ import argparse
 import atexit
 import base64
 import collections
+import concurrent.futures
 import contextlib
 import datetime
 import glob
@@ -49,6 +50,7 @@ import shutil
 import signal
 import ssl
 import struct
+import stat
 import subprocess
 import sys
 import tempfile
@@ -3590,6 +3592,44 @@ def given_answers(asked, result, text, failed):
     return {"list": found}
 
 
+def copilot_questions(arguments):
+    """The questions of Copilot's ask_user, as asked_questions gives Claude Code's."""
+    if not isinstance(arguments, dict):
+        return []
+
+    def choices(field):
+        field = field if isinstance(field, dict) else {}
+        items = field.get("items") if isinstance(field.get("items"), dict) else {}
+        listed = field.get("oneOf") or field.get("enum") or items.get("anyOf") or items.get("enum") or []
+        named = [o.get("title") or o.get("const") if isinstance(o, dict) else o for o in listed if o is not None]
+        return [clean(str(o))[:200] for o in named if o not in (None, "")][:10], field.get("type") == "array"
+
+    def item(header, question, field):
+        options, many = choices(field)
+        return {"header": clean(str(header or ""))[:60], "question": history_text(question, 4000), "options": options, "multi": many}
+
+    message = str(arguments.get("message") or arguments.get("question") or "")
+    schema = arguments.get("requestedSchema") if isinstance(arguments.get("requestedSchema"), dict) else {}
+    fields = [f for f in (schema.get("properties") or {}).values() if isinstance(f, dict)]
+    if len(fields) > 1:  # A form: the message, then each thing it wants filled in.
+        asked = [item("", message, {})]
+        asked += [item(f.get("title"), ": ".join(filter(None, (f.get("title"), f.get("description")))), f) for f in fields]
+    else:
+        asked = [item("", message, fields[0] if fields else {"enum": arguments.get("choices")})]
+    return [a for a in asked if a["question"]][:8]
+
+
+def copilot_answers(text, failed):
+    """What came back for a question: the user's answer, or why there was none."""
+    if text.startswith("User responded:"):
+        return {"list": [history_text(text[len("User responded:"):].strip(), 4000)]}
+    if text.startswith("The user is not available"):
+        # In Autopilot, Copilot answers for you and carries on, so the question is easily missed.
+        return {"note": "Autopilot didn't wait for you: Copilot was told you weren't there, and carried on. Reply to answer it.",
+                "unasked": True}
+    return {"note": "Not answered" + (": " + history_text(text, 300) if text else ".")}
+
+
 PASTED_CONTENT = re.compile(r'<pasted_content id="([^"]*)">\n?(.*?)\n?</pasted_content(?: id="\1")?>', re.S)
 PASTE_LINES, PASTE_CHARS = 4, 800  # Claude Code folds a paste this long into "[Pasted text]", and so does the page.
 
@@ -5313,6 +5353,8 @@ class CopilotHistoryReader(HistoryReader):
             "result": "", "error": False, "images": 0, "more": len(text) > HISTORY_TOOL_TEXT, "pending": True, "starts_agent": starts_agent,
             "why": "" if starts_agent else stated_reason(arguments),
         }
+        if name == "ask_user":
+            message["question"] = copilot_questions(arguments)  # Shown as chat, not as a tool.
         self._place(message, agent)
         self.tools[call_id] = {"message": message, "use_at": position, "result_at": None, "name": name, "arguments": arguments}
         command = str(arguments.get("command", "")) if isinstance(arguments, dict) and name in COPILOT_SHELL_TOOLS else ""
@@ -5348,6 +5390,8 @@ class CopilotHistoryReader(HistoryReader):
         message["more"] = message["more"] or len(text) > HISTORY_TOOL_TEXT
         tool["pictures"] = [] if message["error"] else copilot_screenshots(tool["name"], text, self.cwd)
         message["images"] = len(tool["pictures"])
+        if message.get("question"):
+            message["answers"] = copilot_answers(text, message["error"])
         if tool["name"] in COPILOT_AGENT_TOOLS:
             self.results[data.get("toolCallId")] = text
         if data.get("success") is not False and (tool["name"] in COPILOT_EDIT_TOOLS or data.get("fileEdits")):
@@ -6928,7 +6972,8 @@ def session_reviews(session_id):
     for review in found:
         if review["state"] == "running":
             now = review_progress.get(review["id"], {})
-            review.update(stage=now.get("stage", "Starting"), text=now.get("text", ""), seconds=max(0, int(time.time() - review["at"])))
+            review.update(stage=now.get("stage", "Starting"), text=now.get("text", ""), steps=now.get("steps", []),
+                          seconds=max(0, int(time.time() - review["at"])))
         if review["state"] == "running" and review["id"] not in reviews_running:
             review.update(state="failed", text="Bullpen restarted before it finished.")
             save_review(session_id, review)
@@ -7063,6 +7108,47 @@ def review_changes(cwd, base=None):
     return diff, files, "" if files else "There are no changes to review on this branch."
 
 
+REVIEW_STEPS = 300  # The latest steps of a review that are kept.
+
+
+def note_review(review_id, stage, written=""):
+    """What a running review is doing now, added to the list of what it has done."""
+    steps = review_progress.get(review_id, {}).get("steps", [])
+    if stage not in ("Thinking", "Waiting for a reply") and (not steps or steps[-1][1] != stage):
+        steps = [*steps, [round(time.time()), stage]][-REVIEW_STEPS:]
+    review_progress[review_id] = {"stage": stage, "text": written[-20000:], "steps": steps}
+
+
+def in_copy(text):
+    """A step's paths as they are in the project, not in the throwaway copy."""
+    return re.sub(r"[^\s\"']*" + HELPER_FOLDER + r"[^\\/\s\"']+[\\/]?", "", str(text))
+
+
+def follow_copilot_steps(folder, since, finished, note):
+    """Copilot prints only its answer, so what it does is read from the log it keeps of the session in `folder`."""
+    log, offset, name = "", 0, os.path.basename(folder)
+    while not finished.wait(1):
+        if not log:
+            for about in glob.glob(os.path.join(glob.escape(COPILOT_STATE_DIR), "*", "workspace.yaml")):
+                with contextlib.suppress(OSError):
+                    if os.path.getmtime(about) >= since - 5:
+                        with open(about, encoding="utf-8", errors="replace") as handle:
+                            if name in handle.read(4000):
+                                log = os.path.join(os.path.dirname(about), "events.jsonl")
+            continue
+        with contextlib.suppress(OSError):
+            with open(log, "rb") as handle:
+                handle.seek(offset)
+                for line in handle:
+                    if not line.endswith(b"\n"):
+                        break  # Still being written.
+                    offset += len(line)
+                    with contextlib.suppress(ValueError, KeyError, TypeError, AttributeError):
+                        entry = json.loads(line)
+                        if entry["type"] == "tool.execution_start":
+                            note(in_copy(copilot_describe_tool(entry["data"]["toolName"], entry["data"].get("arguments")))[:160])
+
+
 def claude_review_line(line, written):
     """One line of Claude's stream-json: (stage or None, whole answer or None). Text so far is added to written."""
     try:
@@ -7078,7 +7164,7 @@ def claude_review_line(line, written):
                 if block.get("type") == "tool_use":
                     given = block.get("input") or {}
                     what = given.get("command") or given.get("file_path") or given.get("pattern") or ""
-                    return clean(f"{block.get('name')}: {os.path.basename(str(what)) if 'file_path' in given else what}")[:120], None
+                    return clean(in_copy(f"{block.get('name')}: {what}"))[:160], None
         if delta.get("type") == "text_delta":
             written.append(delta["text"])
             return "Writing the review", None
@@ -7097,12 +7183,16 @@ def follow_reviewer(review, command, text, folder):
         late = threading.Event()
         timer = threading.Timer(TOOL_REVIEW_SECONDS if review.get("look") else REVIEW_SECONDS, lambda: (late.set(), process.kill()))
         timer.start()
+        finished = threading.Event()
+        if review.get("reviewer") == "copilot":
+            threading.Thread(target=follow_copilot_steps, daemon=True,
+                             args=(folder, time.time(), finished, lambda step: note_review(review["id"], step))).start()
         try:
             with contextlib.suppress(OSError):
                 process.stdin.write(text)
                 process.stdin.close()
             written, answer = [], None
-            review_progress[review["id"]] = {"stage": "Waiting for a reply", "text": ""}
+            note_review(review["id"], "Waiting for a reply")
             for line in process.stdout:
                 if claude:
                     stage, whole = claude_review_line(line, written)
@@ -7111,9 +7201,10 @@ def follow_reviewer(review, command, text, folder):
                     written.append(line)
                     stage = "Writing the review"
                 if stage:
-                    review_progress[review["id"]] = {"stage": stage, "text": "".join(written)[-20000:]}
+                    note_review(review["id"], stage, "".join(written))
             process.wait()
         finally:
+            finished.set()
             timer.cancel()
             helper_pids.discard(process.pid)
         errors.seek(0)
@@ -7198,8 +7289,9 @@ TOOL_REVIEWERS = ("claude", "copilot", "local")
 # the rule would allow anything at all, so they aren't given to it.
 COPILOT_SUBCOMMAND_TOOLS = ("dotnet", "npm", "cargo", "go", "mvn", "gradle", "pnpm", "yarn")
 TOOL_REVIEW_SECONDS = 1800
-COPY_BYTES = 300 * 1024 * 1024
-COPY_FILES = 20000
+COPY_BYTES = 2 * 1024 ** 3
+COPY_FILES = 100_000
+LINK_FILES = 300_000
 SHELL_JOINS = re.compile(r"[;&|<>`$\n\r\\()*?{}\[\]'\"~]")
 
 
@@ -7256,30 +7348,55 @@ def allowed_checks(text):
     return commands, ""
 
 
-def copy_project(cwd, folder):
-    """Copy what git knows of the project (not ignored or hidden files, bar .gitignore) into folder. Returns "" or why not."""
+def copy_project(cwd, folder, link=False):
+    """Copy what git knows of the project (not ignored or hidden files, bar .gitignore) into folder. Returns "" or why not.
+
+    link: for a reviewer that can only read. Each file is linked, not copied, which is many times quicker and takes no
+    space, so a big project can be reviewed. Never when anything may write there: it would write to the project."""
     found, top = git(cwd, "rev-parse", "--show-toplevel")
     if not found:
         return "This folder isn't in a git project."
     top = os.path.realpath(top.strip())
     listed, out = git(top, "ls-files", "-z", "--cached", "--others", "--exclude-standard")
     names = [n for n in out.split("\0") if n] if listed else []
-    total = 0
-    for name in names[:COPY_FILES]:
+    if len(names) > (LINK_FILES if link else COPY_FILES):
+        return f"The project has too many files for the reviewer ({len(names):,})."
+    files, total, checked = [], 0, {}
+    for name in names:
         parts = name.split("/")
         if any(p.startswith(".") and p != ".gitignore" for p in parts):
             continue
         source = os.path.join(top, *parts)
-        if os.path.islink(source) or not os.path.isfile(source) or not os.path.realpath(source).startswith(top + os.sep):
+        try:
+            about = os.lstat(source)
+        except OSError:
+            continue  # Deleted, and git hasn't been told.
+        parent = os.path.dirname(source)
+        if parent not in checked:  # A folder that is a link elsewhere must not be followed out of the project.
+            checked[parent] = os.path.realpath(parent) == top or os.path.realpath(parent).startswith(top + os.sep)
+        if not stat.S_ISREG(about.st_mode) or not checked[parent]:
             continue
-        total += os.path.getsize(source)
-        if total > COPY_BYTES:
-            return "The project is too big to copy for the reviewer."
-        target = os.path.join(folder, *parts)
-        os.makedirs(os.path.dirname(target), exist_ok=True)
+        total += about.st_size
+        # A read-only one is copied: clearing the copy away could otherwise change the real file's setting.
+        files.append((source, os.path.join(folder, *parts), link and bool(about.st_mode & stat.S_IWRITE)))
+    if not link and total > COPY_BYTES:
+        return (f"The project is too big to copy for the reviewer ({total / 1e9:.1f} GB). Review it with no commands to run: "
+                "it's then read without being copied.")
+    for parent in {os.path.dirname(target) for _, target, _ in files}:
+        os.makedirs(parent, exist_ok=True)
+
+    def place(item):
+        source, target, linking = item
+        if linking:
+            try:
+                os.link(source, target)
+                return
+            except OSError:
+                pass  # Another drive, or one without links.
         shutil.copyfile(source, target)
-    if len(names) > COPY_FILES:
-        return "The project has too many files to copy for the reviewer."
+
+    with concurrent.futures.ThreadPoolExecutor(8) as pool:
+        list(pool.map(place, files))
     return ""
 
 
@@ -7320,18 +7437,27 @@ def copilot_tool_options(rules):
             "--deny-tool=write", "--deny-tool=url", "--deny-tool=memory", *(f"--allow-tool={rule}" for rule in rules)]
 
 
+def sweep_helper_folders(older=2 * TOOL_REVIEW_SECONDS):
+    """Remove throwaway copies left behind, as when the app was closed during a review. Nothing running is that old."""
+    for folder in glob.glob(os.path.join(glob.escape(tempfile.gettempdir()), HELPER_FOLDER + "*")):
+        with contextlib.suppress(OSError):
+            if os.path.isdir(folder) and not os.path.islink(folder) and time.time() - os.path.getmtime(folder) > older:
+                shutil.rmtree(folder, ignore_errors=True)
+
+
 def run_reviewer(session_id, review, command, text):
     """Ask the reviewer, with no tools. Claude and Copilot run from an empty folder so that no project's settings apply;
     a local model is asked directly, so none of them opens a session."""
     def progress(stage, written=""):
-        review_progress[review["id"]] = {"stage": stage, "text": written[-20000:]}
+        note_review(review["id"], in_copy(stage), written)
 
+    folder = ""
     try:
-        with tempfile.TemporaryDirectory(prefix=HELPER_FOLDER, ignore_cleanup_errors=True) as folder:
+        with contextlib.nullcontext(tempfile.mkdtemp(prefix=HELPER_FOLDER)) as folder:
             source, commands = review.pop("source", ""), review.get("commands", [])
             if source:
-                progress("Copying the project")
-                problem = copy_project(source, folder)
+                progress("Copying the project" if commands else "Preparing the project to be read")
+                problem = copy_project(source, folder, link=not commands)
                 if problem:
                     raise OSError(problem)
             if command is None and source:
@@ -7349,9 +7475,13 @@ def run_reviewer(session_id, review, command, text):
     for key in ("stage", "seconds"):
         review.pop(key, None)
     review["took"] = max(0, int(time.time() - review["at"]))
+    review["steps"] = review_progress.get(review["id"], {}).get("steps", [])
     save_review(session_id, review)
     reviews_running.discard(review["id"])
     review_progress.pop(review["id"], None)
+    # After the answer is saved, as clearing a big project takes a while. If it's cut off, the next start finishes it.
+    if folder:
+        shutil.rmtree(folder, ignore_errors=True)
 
 
 def listed_session(monitor, session_id):
@@ -11364,6 +11494,7 @@ html:has(#hist[open]){overflow:hidden}
 details.detail pre{margin:4px 0 0;white-space:pre-wrap;overflow-wrap:anywhere;font-size:12px;color:var(--dim);max-height:40vh;overflow:auto}
 .trunning{color:var(--busy);margin-left:8px}
 #screen{margin:0;white-space:pre-wrap;overflow-wrap:anywhere;background:#14161f;border:1px solid var(--warn);border-radius:4px;padding:8px;max-height:40vh;overflow:auto;font-size:12px}
+.qmissed{color:var(--warn)}
 #keys{display:flex;flex-wrap:wrap;gap:8px}
 .planview{flex:1 1 100%;min-width:0;overflow-wrap:anywhere;max-height:50vh;overflow:auto;border:1px solid var(--warn);border-radius:4px;padding:10px 14px;line-height:1.45}#keys .break{flex:1 1 100%;height:0}
 button.deny{color:var(--bad)}
@@ -11443,6 +11574,7 @@ button.deny{color:var(--bad)}
 #explainBox{background:var(--card);border:1px solid var(--line);border-radius:4px;padding:8px 10px}#explainBox[hidden]{display:none}#explainHead{display:flex;gap:8px;align-items:center;justify-content:space-between}#explainHead select{width:auto}#explainText{overflow-wrap:anywhere;max-height:28vh;overflow:auto;margin-top:6px}#explainText:empty{display:none}
 #reviewsBox{overflow:auto;padding:8px;display:grid;gap:10px;align-content:start}#reviewsBox[hidden]{display:none}.reviewrow{background:var(--card);border:1px solid var(--line);border-radius:4px;padding:8px 10px;min-width:0}.verdict{display:inline-block;font-weight:700;font-size:12px;border-radius:999px;padding:0 8px;margin-right:6px}.verdict.pass{background:#1d3129;color:#a8e6c4}.verdict.fail{background:#3d2022;color:#f5b5b3}
 .reviewrow .said{max-height:45vh;overflow:auto;margin:8px 0;line-height:1.45;overflow-wrap:anywhere}.reviewrow pre{white-space:pre-wrap;overflow-wrap:anywhere}
+.rvsteps{max-height:32vh;overflow:auto;font-size:12px;overflow-wrap:anywhere;margin-top:4px}.rvat{color:var(--dim);margin-right:8px}
 .reviewreply{display:grid;gap:6px;margin-top:8px}.reviewreply textarea{width:100%;resize:vertical}
 #reviewChecks[hidden]{display:none}#reviewCommands{width:100%;font-family:ui-monospace,monospace;resize:vertical}#reviewChecks p,#reviewLeft{margin:6px 0 0;color:#ffd98a}
 #reviewDlg{width:min(620px,calc(100vw - 32px))}.reviewform{padding:18px;display:grid;gap:14px}.reviewform h2{margin:0;font-size:18px}
@@ -11933,6 +12065,11 @@ async function loadReviews(){
   el('b','',head,[REVIEW_BY[r.reviewer],r.reviewer==='local'?r.model.split(/[\\/]/).pop():r.model,r.effort].filter(Boolean).join(' \u00b7 '));
   el('div','note state',head,(r.state==='running'?'Reviewing\u2026':r.state==='done'?'Finished':'Failed')+(r.took!==undefined?' in '+spanText(r.took):'')+' \u00b7 '+ageText(r.at)+(r.reply?' \u00b7 answers your reply':r.follows?' \u00b7 checks the earlier review':''));
   if(r.reply){const sent=el('details','',row);el('summary','',sent,'The reply it was sent');formatted(el('div','',sent),r.reply)}
+  if(r.state==='running'||r.steps&&r.steps.length){
+   // Open while it runs, to be watched; folded away once there's an answer to read.
+   const log=el('details','rvlog',row);log.open=r.state==='running';
+   el('summary','',log);el('div','rvsteps',log);showSteps(log,r);
+  }
   if(r.text||r.state==='running'){const said=el('div','said',row);formatted(said,r.text||'');said.hidden=!r.text}
   if(r.left&&r.left.length)el('div','note',row,'Not sent whole, changes left out: '+r.left.join(', '));
   if(r.skipped&&r.skipped.length)el('div','note',row,'Couldn\u2019t be allowed for this reviewer, so not run: '+r.skipped.join('; '));
@@ -11996,11 +12133,27 @@ function lockReviewButtons(){
 function formatted(box,text){
  box.classList.add('md');box.dataset.text=text;box.replaceChildren();markdown(text,box);
 }
+function showSteps(log,r){
+ const steps=r.steps||[],box=log.querySelector('.rvsteps');
+ log.querySelector('summary').textContent=(r.state==='running'?'What it\u2019s doing':'What it did')+' ('+steps.length+' step'+(steps.length===1?'':'s')+')';
+ const sig=steps.length+':'+(steps.length?steps[steps.length-1].join():'');
+ if(box.dataset.sig===sig)return;
+ const atEnd=!box.dataset.sig||box.scrollHeight-box.scrollTop-box.clientHeight<24;
+ box.dataset.sig=sig;
+ box.replaceChildren(...steps.map(([at,what])=>{
+  const line=el('div');
+  const s=Math.max(0,Math.round(at-r.at));
+  el('span','rvat',line,Math.floor(s/60)+':'+String(s%60).padStart(2,'0'));line.append(what);
+  return line;
+ }));
+ if(atEnd)box.scrollTop=box.scrollHeight;
+}
 // A running review: what it's doing, for how long, and what it has written, updated where it stands.
 function showProgress(r){
  const row=[...$('reviewsBox').children].find(d=>d.dataset.id===r.id);
  if(!row)return;
- const state=row.querySelector('.state'),said=row.querySelector('.said');
+ const state=row.querySelector('.state'),said=row.querySelector('.said'),log=row.querySelector('.rvlog');
+ if(log)showSteps(log,r);
  if(state)state.textContent=r.stage+'\u2026 \u00b7 running '+spanText(r.seconds);
  if(said&&said.dataset.text!==r.text){
   const atEnd=said.scrollHeight-said.scrollTop-said.clientHeight<24;
@@ -13089,11 +13242,11 @@ function questionRow(m){
  addStamp(el('b','',q,who()+' asked'),m);
  for(const item of m.question){
   const d=el('div','qitem',q);
-  el('div','qtext',d,item.question);
+  markdown(item.question,el('div','qtext md',d));
   if(item.options.length)el('div','qopts',d,(item.multi?'Pick any: ':'Options: ')+item.options.join(' \u00b7 '));
  }
  if(!m.answers){if(m.pending)el('div','qwait',q,'Waiting for your answer\u2026');return box}
- const a=el('div','msg you',box);el('b','',a,'You answered');
+ const unasked=m.answers.unasked,a=el('div',unasked?'msg claude qmissed':'msg you',box);el('b','',a,unasked?'Not answered':'You answered');
  if(m.answers.note){el('div','',a,m.answers.note);return box}
  m.answers.list.forEach((answer,i)=>{
   const item=m.question[i],line=el('div','',a);
@@ -15289,6 +15442,7 @@ def run_web(monitor, port, open_browser, app_browser_command=None, browser_pid=N
     threading.Thread(target=run_schedules, args=(monitor,), daemon=True).start()
     threading.Thread(target=installed_commands, daemon=True).start()  # Reading Claude Code takes a few seconds.
     threading.Thread(target=run_skill_trimming, daemon=True).start()
+    threading.Thread(target=sweep_helper_folders, daemon=True).start()
     phone["handler"] = type("PhoneHandler", (Handler,), {"on_phone": True})
     if phone_settings()["enabled"]:
         threading.Thread(target=start_phone_on_launch, daemon=True).start()

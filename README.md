@@ -125,7 +125,10 @@ one back for it to work on, after you confirm. Every reviewer reads the
 project itself, and may run only the build and test commands listed in the Review window (remembered per project).
 Copilot's limits go by program and subcommand (`dotnet run` with any arguments), and it isn't given `python`, `node`
 or shell commands.
-It works in a throwaway copy without ignored or hidden files, so your project isn't changed, but those
+While it runs, the review lists each step as it happens: what it reads, searches and runs.
+It works in a throwaway copy in your temporary folder (`bullpen-helper-…`; linked files rather than copied ones when it
+has no commands to run), removed when the review ends, or at a
+later start if the app was closed first. It has no ignored or hidden files, so your project isn't changed, but those
 commands run the code under review as you, which the copy doesn't confine. Long changes are left out file by file, and
 you're told which; the review's words never approve a change or a command there. Each
 review folds away. A later review is given the earlier ones, says which of their points are now fixed, and compares

@@ -6681,6 +6681,25 @@ class ClaimWhileReadTests(unittest.TestCase):
         self.assertFalse(os.path.exists(path))
 
 
+class CopilotQuestionTests(unittest.TestCase):
+    """Copilot's questions are shown as chat, and one it answered itself says so."""
+
+    def test_the_question_its_choices_and_the_reply(self):
+        asked = app.copilot_questions({"message": "Which route?", "requestedSchema": {"properties": {
+            "route": {"type": "string", "oneOf": [{"const": "a", "title": "The menu"}, {"const": "b"}]}}}})
+        self.assertEqual((asked[0]["question"], asked[0]["options"]), ("Which route?", ["The menu", "b"]))
+        self.assertEqual(app.copilot_answers("User responded: b", False), {"list": ["b"]})
+        missed = app.copilot_answers("The user is not available to respond and will review your work later.", False)
+        self.assertTrue(missed["unasked"])
+        self.assertEqual(app.copilot_answers("User cancelled the request.", False)["note"], "Not answered: User cancelled the request.")
+
+    def test_a_form_lists_each_thing_it_wants(self):
+        asked = app.copilot_questions({"message": "Tell me:", "requestedSchema": {"properties": {
+            "scope": {"title": "Scope", "enum": ["mine", "all"]}, "slug": {"title": "Slug", "description": "The organisation"}}}})
+        self.assertEqual([a["question"] for a in asked], ["Tell me:", "Scope", "Slug: The organisation"])
+        self.assertEqual(asked[1]["options"], ["mine", "all"])
+
+
 class LocalTestRunTests(unittest.TestCase):
     """/tests: after changes the command is run, and failures go back to the model a limited number of times."""
 
@@ -7441,7 +7460,85 @@ class ReviewProgressTests(unittest.TestCase):
             kept = app.session_reviews("s")[0]
         self.assertEqual((kept["state"], kept["text"]), ("done", "a bug\nanother"))
         self.assertIn("took", kept)
+        self.assertEqual([what for _, what in kept["steps"]], ["Writing the review"])
         self.assertNotIn("p", app.review_progress)
+
+
+class ReviewStepTests(unittest.TestCase):
+    """What a reviewer does is listed as it goes, and copies left behind are cleared."""
+
+    def test_each_step_is_kept_once_with_the_projects_own_paths(self):
+        self.addCleanup(app.review_progress.pop, "steps", None)
+        copy = os.path.join(tempfile.gettempdir(), app.HELPER_FOLDER + "ab12", "src", "a.cs")
+        for stage in ("Reading the changes", "Thinking", app.in_copy("Read: " + copy), "Thinking", "Writing the review", "Writing the review"):
+            app.note_review("steps", stage)
+        self.assertEqual([what for _, what in app.review_progress["steps"]["steps"]],
+                         ["Reading the changes", "Read: " + os.path.join("src", "a.cs"), "Writing the review"])
+
+    def test_copilot_steps_are_read_from_its_log(self):
+        state = tempfile.mkdtemp(dir=CONFIG)
+        folder = os.path.join(CONFIG, app.HELPER_FOLDER + "cd34")
+        session = os.path.join(state, "one")
+        os.makedirs(session)
+        with open(os.path.join(session, "workspace.yaml"), "w", encoding="utf-8") as handle:
+            handle.write("cwd: " + folder)
+        with open(os.path.join(session, "events.jsonl"), "w", encoding="utf-8") as handle:
+            handle.write(json.dumps({"type": "tool.execution_start", "data": {"toolName": "view", "arguments": {"path": os.path.join(folder, "a.py")}}}) + "\n")
+        seen, finished = [], threading.Event()
+        with mock.patch.object(app, "COPILOT_STATE_DIR", state):
+            thread = threading.Thread(target=app.follow_copilot_steps, args=(folder, time.time(), finished, seen.append))
+            thread.start()
+            self.assertTrue(wait_for(lambda: seen, 15))
+            finished.set()
+            thread.join(5)
+        self.assertEqual(seen, ["view: a.py"])
+
+    def test_only_old_copies_are_cleared(self):
+        temp = tempfile.mkdtemp(dir=CONFIG)
+        old, new, other = (os.path.join(temp, n) for n in (app.HELPER_FOLDER + "old", app.HELPER_FOLDER + "new", "someone-elses"))
+        for folder in (old, new, other):
+            os.makedirs(folder)
+        for folder in (old, other):
+            os.utime(folder, (1000, 1000))
+        with mock.patch.object(tempfile, "gettempdir", lambda: temp):
+            app.sweep_helper_folders()
+        self.assertEqual(sorted(os.listdir(temp)), sorted([os.path.basename(new), "someone-elses"]))
+
+
+class ReviewCopyTests(unittest.TestCase):
+    """A reviewer that only reads gets links to the files; one that may run commands gets copies."""
+
+    def setUp(self):
+        self.project = os.path.realpath(tempfile.mkdtemp(prefix="review-copy-"))
+        self.addCleanup(shutil.rmtree, self.project, ignore_errors=True)
+        subprocess.run(["git", "-C", self.project, "init", "-q"], check=True, capture_output=True)
+        os.makedirs(os.path.join(self.project, "src"))
+        for name in ("src/a.py", ".env"):
+            with open(os.path.join(self.project, name), "w") as handle:
+                handle.write("real")
+
+    def made(self, link):
+        folder = os.path.realpath(tempfile.mkdtemp(prefix="review-made-"))
+        self.addCleanup(shutil.rmtree, folder, ignore_errors=True)
+        self.assertEqual(app.copy_project(self.project, folder, link=link), "")
+        self.assertFalse(os.path.exists(os.path.join(folder, ".env")))
+        return folder
+
+    def test_linked_to_read_and_copied_to_run(self):
+        real = os.path.join(self.project, "src", "a.py")
+        linked, copied = self.made(True), self.made(False)
+        self.assertTrue(os.path.samefile(os.path.join(linked, "src", "a.py"), real))
+        self.assertFalse(os.path.samefile(os.path.join(copied, "src", "a.py"), real))
+        shutil.rmtree(linked)
+        with open(real) as handle:
+            self.assertEqual(handle.read(), "real")
+
+    def test_too_big_to_copy_can_still_be_read(self):
+        with mock.patch.object(app, "COPY_BYTES", 1):
+            folder = tempfile.mkdtemp(dir=CONFIG)
+            self.assertIn("with no commands", app.copy_project(self.project, folder))
+            self.assertEqual(os.listdir(folder), [])
+            self.made(True)
 
 
 class RemovedWorktreeTests(unittest.TestCase):
