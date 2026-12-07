@@ -2627,6 +2627,19 @@ class LocalSessionTests(unittest.TestCase):
         roles = [m["role"] for m in self.monitor.history(session_id)["messages"]]
         self.assertIn("thinking", roles)
 
+    def test_send_now_stops_the_turn_and_takes_that_message_next(self):
+        session_id = self.start("slow")
+        self.assertTrue(wait_for(lambda: (local.agent_state(session_id) or {}).get("state") == "working", 30))
+        local.post(session_id, "message", text="first")
+        local.post(session_id, "message", text="second")
+        self.assertTrue(self.monitor.current(session_id))
+        wanted = local.queued(session_id)[1]["id"]
+        ok, message = app.send_queued_now(self.monitor, {"id": session_id, "item": wanted})
+        self.assertTrue(ok, message)
+        events = self.ended_with(session_id, "assistant", turns=2)
+        self.assertEqual([e["text"] for e in events if e["type"] == "user"], ["slow", "second", "first"])
+        self.assertIn("stopped", [e["type"] for e in events])
+
     def test_two_empty_replies_running_are_an_error(self):
         session_id = self.start("mute")
         events = self.ended_with(session_id, "error")

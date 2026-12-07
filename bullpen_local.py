@@ -2424,6 +2424,14 @@ def unqueue(session_id, item_id):
     return True
 
 
+def send_now(session_id, item_id):
+    """Have a waiting message sent straight away, stopping what the agent is doing. False if it's gone."""
+    if not any(item["id"] == item_id for item in queued(session_id)):
+        return False
+    post(session_id, "now", item=item_id)
+    return True
+
+
 def live_text(session_id):
     """What the model has written so far of the reply it's on."""
     return (read_json(os.path.join(session_dir(session_id), "live.json"), {}) or {}).get("text", "")
@@ -2919,6 +2927,7 @@ class Agent:
         self.context = 0
         self.context_limit = settings()["context"]
         self.stop_turn = threading.Event()
+        self.turn = ""
         self.ending = threading.Event()
         self.finished = threading.Event()
         self.wanting_since = 0
@@ -2948,9 +2957,12 @@ class Agent:
         beaten = 0
         while not self.finished.wait(POLL_SECONDS):
             with contextlib.suppress(OSError):
-                for item in take_inbox(self.id, only=("stop", "end", "set")):
+                for item in take_inbox(self.id, only=("stop", "end", "set", "now")):
                     if item["type"] == "set":
                         self.apply(item)
+                        continue
+                    if item["type"] == "now":
+                        self.jump(str(item.get("item", "")))
                         continue
                     if item["type"] == "end":
                         self.ending.set()
@@ -2961,6 +2973,24 @@ class Agent:
                 if time.time() - beaten >= HEARTBEAT_SECONDS:
                     beaten = time.time()
                     self.beat()
+
+    def jump(self, item_id):
+        """Put one waiting message ahead of the rest and stop the turn under way, so it's taken up next."""
+        if not re.fullmatch(r"[0-9a-f-]+", item_id):
+            return
+        folder = os.path.join(self.folder, "inbox")
+        path = os.path.join(folder, item_id + ".json")
+        message, turn = read_json(path), self.turn
+        if not message or message.get("type") != "message":
+            return
+        try:
+            os.unlink(path)  # Fails if it has just been taken up, which is as good.
+        except OSError:
+            return
+        # "next", not "message": the turn being stopped mustn't take it in between its tools.
+        write_json(os.path.join(folder, f"{0:020d}-{secrets.token_hex(4)}.json"), {**message, "type": "next"})
+        if self.state != "idle" and self.turn == turn:
+            self.stop_turn.set()
 
     def drop_connection(self):
         """Closing the connection is what makes llama.cpp stop writing."""
@@ -3589,7 +3619,7 @@ class Agent:
             while not self.ending.is_set() and time.time() - last < AGENT_IDLE_SECONDS and os.path.isdir(self.folder):
                 items = take_inbox(self.id)
                 for item in items:
-                    if item.get("type") == "message" and (str(item.get("text", "")).strip() or item.get("files")):
+                    if item.get("type") in ("message", "next") and (str(item.get("text", "")).strip() or item.get("files")):
                         self.set_state("working")
                         self.stop_turn.clear()
                         self.answer(str(item.get("text", "")), item.get("files") or (), bool(item.get("advice")))

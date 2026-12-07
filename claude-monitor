@@ -8369,6 +8369,12 @@ def send_queued_now(monitor, request):
     at any moment, where Enter would pick an answer, so the box is checked just before typing and
     again before each key.
     """
+    local = local_session(monitor, request)
+    if local and local["provider"] == "local":
+        if not bullpen_local.send_now(local["id"], request.get("item")):
+            return False, "That message has already been taken up."
+        monitor.invalidate()
+        return True, "Sending it now."
     with queue_locked() as state:
         session = hosted_session(monitor, request)
         if not session:
@@ -12497,7 +12503,7 @@ function renderQueue(s){
  box.hidden=!items.length;
  box.replaceChildren();
  if(!items.length)return;
- el('div','',box,items.length+' queued. Sent one at a time when the session is idle'+(s.provider==='local'?'.':', while this app is open.')+(s.status==='busy'&&s.provider!=='local'?' Send now interrupts '+who()+' and sends that message straight away'+(who()==='Claude'?', like Claude Code\u2019s own send now':'')+'.':'')).id='queueTitle';
+ el('div','',box,items.length+' queued. Sent one at a time when the session is idle'+(s.provider==='local'?'.':', while this app is open.')+(s.status==='busy'?' Send now interrupts '+who()+' and sends that message straight away'+(who()==='Claude'?', like Claude Code\u2019s own send now':'')+'.':'')).id='queueTitle';
  for(const item of items){
   const row=el('div','queued',box),text=el('span','',row);
   if(item.label)el('b','',text,item.label);else text.append(item.text);
@@ -12525,9 +12531,9 @@ function renderQueue(s){
    b.addEventListener('click',()=>act('resend',{id:s.id,item:item.id}));
   }
   const firstRefresh=item.refresh&&!item.guard&&items.find(i=>i.refresh)===item;
-  if(s.status==='busy'&&!item.local&&(!item.refresh||firstRefresh)&&!item.retry&&!item.error){
+  if(s.status==='busy'&&(!item.refresh||firstRefresh)&&!item.retry&&!item.error){
    const b=el('button','primary',row,'Send now');b.type='button';
-   b.title=item.refresh?'Interrupt '+who()+' and have it write its notes now. The chat is cleared once it confirms they\u2019re saved, then it carries on.':item.text.startsWith('/')?'Interrupt '+who()+', then run this command':'Interrupt '+who()+' and send this now'+(who()==='Claude'?', like Ctrl+X Ctrl+S in Claude Code':'');
+   b.title=item.local?'Stop what it\u2019s doing, including any command running, and send this now':item.refresh?'Interrupt '+who()+' and have it write its notes now. The chat is cleared once it confirms they\u2019re saved, then it carries on.':item.text.startsWith('/')?'Interrupt '+who()+', then run this command':'Interrupt '+who()+' and send this now'+(who()==='Claude'?', like Ctrl+X Ctrl+S in Claude Code':'');
    b.addEventListener('click',()=>{b.disabled=true;act('sendnow',{id:s.id,item:item.id})});
   }
   if(!item.refresh)button('Remove');
