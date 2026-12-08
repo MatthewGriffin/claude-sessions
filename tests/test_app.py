@@ -7967,7 +7967,7 @@ class UndoPreviewTests(unittest.TestCase):
         self.write("a.py", "three\n")
         self.write("new.py", "made\n")
         edited = self.write("b.py", "model's\n")
-        with open(edited, "w") as handle:
+        with open(edited, "w", newline="") as handle:
             handle.write("then mine\n")
         found = self.local.undo_preview(self.folder)
         self.assertEqual([(os.path.basename(f["full"]), f["action"], f["then"]) for f in found["files"]],
