@@ -84,8 +84,9 @@ from before a restart aren't resumed by it), desktop notifications, whether Clau
 reason with each tool call, what **New session** starts with, llama.cpp and local tool settings, MCP servers, and model
 sharing.
 
-**Reload local model** (Settings, Local models, or `/reload` in a local session) loads it afresh with the current
-settings. A reply being written finishes first, and sessions wait, including other computers'. Sessions using another
+Changing how a loaded model is loaded (context size, layers, threads) reloads it a few seconds later.
+**Reload local model** (Settings, Local models, or `/reload` in a local session) does the same on demand, such as after
+replacing llama.cpp or the model file. A reply being written finishes first, and sessions wait, including other computers'. Sessions using another
 computer's model don't offer it, or the settings for how that model is loaded. When a local session's conversation is
 summarised to make room, its notes are only added to (`log.md` in the session's folder), and the latest steps are kept
 word for word.

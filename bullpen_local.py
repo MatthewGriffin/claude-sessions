@@ -1252,7 +1252,12 @@ def save_llama(values):
     write_json(SETTINGS_FILE, saved)
     now = llama_values()
     changed = ", ".join(f"{key} {now[key] if now[key] is not None else 'auto'}" for key in values)
-    when = "from the next message" if values and set(values) <= set(REPLY_SETTINGS) else "when the model next loads"
+    if values and set(values) <= set(REPLY_SETTINGS):
+        when = "from the next message"
+    elif values and set(values) <= {"keep_loaded_seconds", *REPLY_SETTINGS}:
+        when = "from now"
+    else:
+        when = "by reloading a loaded model in a few seconds, once any reply being written has finished"
     return True, f"Saved{': ' + changed if changed else ''}. It applies {when}, to every local session."
 
 
@@ -1576,6 +1581,7 @@ def healthy(port, key):
 
 
 RELOAD_MOST = 2 * 3600  # A request older than this is given up.
+RELOAD_AFTER = 5  # Seconds a changed setting must stand before the model is reloaded with it, as more may follow.
 RELOAD_SETTLE = 2  # Seconds for a request already on its way to arrive, before looking whether the model is busy.
 
 
@@ -1650,7 +1656,8 @@ class Manager:
         self.options = []  # What the running server was started with, from the settings.
         self.context = 0
         self.used = time.time()
-        self.reloaded = ""  # The model being reloaded because the user asked, until it's ready or fails.
+        self.reloaded = ""  # The model being reloaded, until it's ready or fails.
+        self.changed = (None, 0)  # Settings that differ from the loaded model's, and when they were first seen.
         self.errors = {}  # Model path -> (when, why) it couldn't be run.
         self.log_path = os.path.join(BASE, "llama-server.log")
 
@@ -1723,8 +1730,13 @@ class Manager:
             code = self.process.returncode
             what = "stopped" if self.ready else "couldn't load the model"
             why = f"llama.cpp {what} (exit code {code}). {self.log_tail()}".strip()
-            # A crash may be the settings' doing, so they go back to the defaults. Being asked to stop is not one.
-            was = reset_settings() if code not in (0, -signal.SIGINT, -signal.SIGTERM) else ""
+            # A crash may be the settings' doing, so they go back to the defaults. Being asked to stop is not one, and
+            # nor is being killed once loaded: the settings had worked. (Windows gives 1 for a process ended by hand.)
+            killed = self.ready and code == (1 if WINDOWS else -9)
+            was = reset_settings() if not killed and code not in (0, -signal.SIGINT, -signal.SIGTERM) else ""
+            if killed:
+                why += ("\nYour settings are unchanged. If you didn't end it yourself, the computer may have run out of memory: "
+                        "try a smaller context size.")
             if was:
                 why += (f"\nThe settings have been reset to their defaults in case they caused this. They were: {was}. "
                         "Send your message again; set any of them again with /llama or /rounds.")
@@ -1750,8 +1762,19 @@ class Manager:
             write_json(reload_file("reloaded.json"), {"state": "failed", "message": failed[1]} if failed else
                        {"state": "done", "message": f"Reloaded, with a context of {self.context} tokens."})
             self.reloaded = ""
-        if self.process and not busy and not asked and not self.reloaded and self.options != llama_options():
-            self.stop()  # Changed settings apply from the next load, never in the middle of a request.
+        wanted = llama_options() if self.process else None
+        if self.process and not asked and not self.reloaded and self.options != wanted:
+            if self.ready:
+                # Reloaded as if asked: the reply being written finishes, and new requests wait.
+                if self.changed[0] != wanted:
+                    self.changed = (wanted, now)
+                elif now - self.changed[1] >= RELOAD_AFTER:
+                    write_json(reload_file(), {"at": now})
+                    self.changed = (None, 0)
+            elif not busy:
+                self.stop()  # Still loading, for nobody: the next request loads it as the settings now are.
+        else:
+            self.changed = (None, 0)
         # The model in use stays while anyone is using it; otherwise the one that has waited longest is loaded.
         if busy and not any(lease.get("model") == self.model for lease in busy):
             first = min(busy, key=lambda lease: lease.get("since", 0))

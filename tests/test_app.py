@@ -7886,6 +7886,44 @@ class ReloadTests(unittest.TestCase):
         self.assertEqual(self.local.reload_state()["state"], "done")
         self.assertIn("128000", self.local.reload_state()["message"])
 
+    def test_a_changed_setting_reloads_the_model_once_it_has_stood_a_moment(self):
+        manager = self.local.Manager()
+        loaded, options = [], [["-c", "4096"]]
+
+        def load(model):
+            loaded.append(model)
+            manager.process, manager.model, manager.ready, manager.context = mock.Mock(poll=lambda: None), model, True, 128000
+            manager.port, manager.key, manager.started, manager.options = 1, "k", time.time(), options[0]
+
+        manager.load = load
+        load("/m/tiny.gguf")
+        manager.save()
+        loaded.clear()
+        self.busy = False
+        with mock.patch.object(self.local, "llama_options", lambda: options[0]), mock.patch.object(self.local, "RELOAD_AFTER", 60):
+            options[0] = ["-c", "128000"]
+            manager.step()
+            manager.step()
+            self.assertEqual((loaded, self.local.reloading()), ([], False))  # More changes may follow.
+            with mock.patch.object(self.local, "RELOAD_AFTER", 0):
+                manager.step()  # Asks for the reload.
+                manager.step()  # Does it.
+            self.assertEqual(loaded, ["/m/tiny.gguf"])
+            manager.step()
+            self.assertEqual((loaded, self.local.reloading()), (["/m/tiny.gguf"], False))
+
+    def test_only_a_failed_load_or_a_crash_resets_the_settings(self):
+        killed = 1 if sys.platform == "win32" else -9
+        for ready, code, reset in ((True, killed, False), (False, killed, True), (True, -11, True), (False, 3, True)):
+            manager = self.local.Manager()
+            manager.process = mock.Mock(poll=lambda: code, returncode=code, wait=lambda *a: code)
+            manager.model, manager.ready, manager.started = "/m/tiny.gguf", ready, time.time()
+            with mock.patch.object(self.local, "reset_settings", return_value="context 128000") as was, \
+                    mock.patch.object(manager, "log_tail", lambda: ""):
+                manager.step()
+            self.assertEqual(was.called, reset, (ready, code))
+            self.assertEqual("settings are unchanged" in manager.errors["/m/tiny.gguf"][1], not reset)
+
     def test_with_nothing_loaded_there_is_nothing_to_reload(self):
         done, message = self.local.request_reload()
         self.assertEqual((done, self.local.reloading()), (True, False))
