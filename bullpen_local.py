@@ -795,23 +795,26 @@ class ShareHandler(http.server.BaseHTTPRequestHandler):
             private_folder(LEASES)
             want()
             threading.Thread(target=keep_wanting, daemon=True).start()
-            checked = 0
+            checked, waiting_since = 0, since
             while True:
                 state = read_json(SERVER_FILE, {})
+                if reloading():
+                    waiting_since = time.time()
                 if fresh(state):
                     error = (state.get("errors") or {}).get(model)
                     if error and error.get("at", 0) >= since:
                         fail(error.get("message"))
                         return
-                    if state.get("ready") and state.get("model") == model and healthy(state["port"], state["key"]):
+                    if not reloading() and state.get("ready") and state.get("model") == model and healthy(state["port"], state["key"]):
                         break
-                if time.time() - since > LOAD_SECONDS:
+                if time.time() - waiting_since > LOAD_SECONDS:
                     fail("The model didn't become ready in time.")
                     return
                 if progress and time.time() - told >= 2:
                     told = time.time()
                     other = fresh(state) and state.get("ready") and state.get("model") not in ("", None, model)
-                    tell({"bullpen": "waiting for another session's model" if other else "loading the model"})
+                    tell({"bullpen": "reloading the model" if reloading() else
+                          "waiting for another session's model" if other else "loading the model"})
                 if time.time() - checked > 3:
                     checked = time.time()
                     ensure_manager()
@@ -1189,10 +1192,10 @@ def llama_values():
 TUNING_SETTINGS = (*LLAMA_SETTINGS, *REPLY_SETTINGS, "tool_rounds")
 
 
-def reset_settings():
+def reset_settings(keys=TUNING_SETTINGS):
     """Put the tuning settings back to their defaults. Returns what they were, as text, or "" if none was set."""
     saved = read_json(SETTINGS_FILE, {}) or {}
-    was = [f"{key} {saved.pop(key)}" for key in TUNING_SETTINGS if key in saved]
+    was = [f"{key} {saved.pop(key)}" for key in keys if key in saved]
     if was:
         write_json(SETTINGS_FILE, saved)
     return ", ".join(was)
@@ -1378,9 +1381,9 @@ def ask_once(messages, wanted="", timeout=180, progress=None, tools=None):
                     error = (state.get("errors") or {}).get(model)
                     if error and error.get("at", 0) >= since:
                         raise ModelError(error.get("message") or "The model couldn't be loaded.")
-                    if state.get("ready") and state.get("model") == model and healthy(state["port"], state["key"]):
+                    if not reloading() and state.get("ready") and state.get("model") == model and healthy(state["port"], state["key"]):
                         break
-                if time.time() - since > 180:
+                if time.time() - since > 180 and not reloading():
                     raise ModelError("The local model didn't become ready in time.")
                 ensure_manager()
                 time.sleep(1)
@@ -1558,6 +1561,54 @@ def healthy(port, key):
         connection.close()
 
 
+RELOAD_MOST = 2 * 3600  # A request older than this is given up.
+RELOAD_SETTLE = 2  # Seconds for a request already on its way to arrive, before looking whether the model is busy.
+
+
+def reload_file(name="reload.json"):
+    return os.path.join(os.path.dirname(SERVER_FILE), name)
+
+
+def reloading():
+    """Whether a reload has been asked for and not yet started: new requests wait for it."""
+    asked = read_json(reload_file()) or {}
+    # However long the reply in progress takes. A manager that has gone will never do it, so then nothing waits.
+    return bool(asked) and time.time() - asked.get("at", 0) < RELOAD_MOST and fresh(read_json(SERVER_FILE))
+
+
+def request_reload():
+    """Load the model afresh, with the settings, llama.cpp and files as they are now. Returns (succeeded, message)."""
+    state = read_json(SERVER_FILE) or {}
+    if not fresh(state) or not state.get("model"):
+        return True, "No model is loaded, so there's nothing to reload. It loads with the current settings when next used."
+    if not state.get("reloads"):
+        return False, ("The model was loaded before this version of Bullpen, which can't reload it. It loads afresh once it "
+                       "has been idle, or after this computer restarts.")
+    remove(reload_file("reloaded.json"))
+    write_json(reload_file(), {"at": time.time()})
+    return True, "Reloading. A reply being written finishes first, and sessions wait."
+
+
+def reload_state():
+    """{"state": "reloading"|"done"|"failed", "message"} for the last reload asked for, or {}."""
+    if reloading():
+        return {"state": "reloading", "message": "Reloading the model\u2026"}
+    return read_json(reload_file("reloaded.json")) or {}
+
+
+def processing(port, key):
+    """Whether llama.cpp is part way through a reply. False if it won't say."""
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+    try:
+        connection.request("GET", "/slots", headers={"Authorization": "Bearer " + key})
+        response = connection.getresponse()
+        return response.status == 200 and any(slot.get("is_processing") for slot in json.loads(response.read(8 * 1024 * 1024)))
+    except (OSError, http.client.HTTPException, ValueError, AttributeError, TypeError):
+        return False
+    finally:
+        connection.close()
+
+
 def leases():
     """What each live session's agent has said it wants."""
     found = {}
@@ -1585,12 +1636,13 @@ class Manager:
         self.options = []  # What the running server was started with, from the settings.
         self.context = 0
         self.used = time.time()
+        self.reloaded = ""  # The model being reloaded because the user asked, until it's ready or fails.
         self.errors = {}  # Model path -> (when, why) it couldn't be run.
         self.log_path = os.path.join(BASE, "llama-server.log")
 
     def save(self):
         write_json(SERVER_FILE, {"beat": time.time(), "model": self.model, "port": self.port, "key": self.key, "ready": self.ready,
-                                 "context": self.context or settings()["context"], "pid": os.getpid(),
+                                 "context": self.context or settings()["context"], "pid": os.getpid(), "reloads": True,
                                  "errors": {model: {"at": at, "message": why} for model, (at, why) in self.errors.items()}})
 
     def stop(self):
@@ -1668,7 +1720,23 @@ class Manager:
                 self.ready = True
             elif now - self.started > LOAD_SECONDS:
                 self.fail(self.model, "The model took too long to load.")
-        if self.process and not busy and self.options != llama_options():
+        asked = read_json(reload_file())
+        if asked and self.process and self.ready:
+            if now - asked.get("at", 0) >= RELOAD_SETTLE and not processing(self.port, self.key):
+                self.reloaded = self.model
+                self.errors.pop(self.model, None)
+                self.load(self.model)
+                self.used = now
+                self.save()  # Before the request goes, so nothing is sent to the server just ended.
+                remove(reload_file())
+        elif asked and not self.process:
+            remove(reload_file())
+        if self.reloaded and (self.ready or not self.process):
+            failed = None if self.ready else self.errors.get(self.reloaded)
+            write_json(reload_file("reloaded.json"), {"state": "failed", "message": failed[1]} if failed else
+                       {"state": "done", "message": f"Reloaded, with a context of {self.context} tokens."})
+            self.reloaded = ""
+        if self.process and not busy and not asked and not self.reloaded and self.options != llama_options():
             self.stop()  # Changed settings apply from the next load, never in the middle of a request.
         # The model in use stays while anyone is using it; otherwise the one that has waited longest is loaded.
         if busy and not any(lease.get("model") == self.model for lease in busy):
@@ -1676,7 +1744,7 @@ class Manager:
             failed = self.errors.get(first.get("model"))
             if not failed or first.get("since", 0) > failed[0]:  # Not the same request again, which failed.
                 self.load(str(first.get("model")))
-        idle = not busy and now - self.used >= settings()["keep_loaded_seconds"]
+        idle = not busy and not asked and not self.reloaded and now - self.used >= settings()["keep_loaded_seconds"]
         if idle and self.process:
             self.stop()
         self.save()
@@ -2870,10 +2938,13 @@ def with_files(text, files):
     return text.strip()
 
 
-SUMMARY_PROMPT = """You are keeping notes on a coding session whose conversation has grown too long to go on with. \
-Write what is needed to carry on: what the user asked for, what has been done (name the files changed and commands run, \
-with their results), what was found out, and what is left to do. Be brief and exact. Write the notes only, in plain \
-words. You are not carrying on the work now: you have no tools, so do not call or write out any."""
+SUMMARY_PROMPT = """You are keeping the log of a coding session, whose conversation has grown too long to go on with. \
+You are given the log so far and what happened since. Write only what to ADD to the log: don't repeat what is already in \
+it, as it is kept exactly as it is. Use these headings, leaving out any with nothing new: Asked for (and any limits the \
+user set), Decided, Found out (exact names, numbers, ids, file paths and line numbers, so they never have to be looked up \
+again), Done, Tried that failed, Left to do. Be exact and brief. Write the notes only, in plain words. You are not \
+carrying on the work now: you have no tools, so do not call or write out any."""
+NOTES_TOKENS = 3000  # The most one addition to the log may take, whatever the user allows a reply.
 SUMMARY_AGAIN = ("That was not notes. Do not continue the work and do not write a tool call. Write plain sentences under these "
                  "headings: Asked for, Done, Found out, Left to do.")
 TEXT_CALL = re.compile(r"<tool_call>.*?(?:</tool_call>|$)|<function=.*?(?:</function>|$)", re.S)
@@ -2898,12 +2969,58 @@ def plain_notes(messages):
             + "\n\nYour latest actions:\n- " + "\n- ".join(did[-12:]))
 
 
-def transcript_text(messages, room):
+NOTES_MARK = "Notes on this session so far, in place of the earlier conversation:\n"
+
+
+def session_log(events):
+    """The notes kept through summaries since the last /clear, oldest first."""
+    log = []
+    for event in events:
+        if event.get("type") == "clear":
+            log = []
+        elif event.get("type") == "summary":
+            # A summary from before the log was kept holds its notes only as text.
+            log = list(event["log"]) if isinstance(event.get("log"), list) else [str(event.get("text", ""))]
+    return log
+
+
+def fit_log(log, room):
+    """The log within its room. Entries are dropped whole, never rewritten: the first, which holds what was asked for,
+    and the latest stay longest."""
+    log = [entry for entry in log if entry]
+    dropped = "(Some notes from the middle of the session were dropped for room.)"
+    while len(log) > 2 and sum(map(len, log)) > room:
+        log = [log[0], dropped, *[e for e in log[2:] if e != dropped]] if log[1] != dropped else [log[0], dropped, *log[3:]]
+        if len(log) <= 3:
+            break
+    return [entry[:room] for entry in log]
+
+
+def latest_exchanges(messages, room, most=3):
+    """The last few requests the model made with its tools, and what came back, word for word, to carry on from. Whole
+    exchanges only, so that every request still has its answer. What the user said is given with the notes instead."""
+    kept = []
+    for start in reversed([n for n, m in enumerate(messages) if m.get("tool_calls")][-most:]):
+        group = [messages[start]]
+        for message in messages[start + 1:]:
+            if message["role"] != "tool":
+                break
+            content = str(message.get("content") or "")
+            if len(content) > room // 3:
+                content = content[:room // 3] + "\n(cut short to save room)"
+            group.append({**message, "content": content})
+        if len(json.dumps(group + kept)) > room:
+            break
+        kept = group + kept
+    return kept
+
+
+def transcript_text(messages, room, each=1500):
     """The conversation as plain text, keeping its start and its latest part when it's too long."""
     lines = []
     for message in messages:
         calls = "".join(f"\n[used {c['function']['name']} {without_reason(c['function']['arguments'])[:200]}]" for c in message.get("tool_calls") or [])
-        lines.append(f"{message['role']}: {str(message.get('content') or '')[:1500]}{calls}")
+        lines.append(f"{message['role']}: {str(message.get('content') or '')[:each]}{calls}")
     text = "\n\n".join(lines)
     return text if len(text) <= room else text[:room // 4] + "\n\n(...)\n\n" + text[-(room - room // 4):]
 
@@ -3060,12 +3177,12 @@ def conversation(events):
             messages.clear()
             shown.clear()
             waiting.clear()
-            messages.append({"role": "user", "content": "Notes on this session so far, in place of the earlier conversation:\n"
-                             f"{event.get('text', '')}"
+            messages.append({"role": "user", "content": NOTES_MARK + f"{event.get('text', '')}"
                              + (f"\n\nThe user's first request in this session:\n{first[:1500]}" if first and first != latest else "")
                              # "3" or "yes" means nothing without what it answers.
                              + (f"\n\nWhat you had said, which the latest request answers:\n{answering[-2500:]}" if answering else "")
                              + f"\n\nThe latest request, which you are working on:\n{latest[:4000]}"})
+            messages.extend(dict(m) for m in event.get("tail") or [])
         elif kind == "assistant":
             close()
             calls = event.get("calls") or []
@@ -3222,16 +3339,20 @@ class Agent:
                 if error and error.get("at", 0) >= since:
                     raise ModelError(error.get("message") or "The model couldn't be loaded.")
                 # Asked, as the record can outlive its server by a few seconds.
-                if state.get("ready") and state.get("model") == self.about["model"] and healthy(state["port"], state["key"]):
+                if not reloading() and state.get("ready") and state.get("model") == self.about["model"] \
+                        and healthy(state["port"], state["key"]):
                     self.context_limit = state.get("context") or self.context_limit
                     return state
                 other = state.get("model") and state.get("model") != self.about["model"] and state.get("ready")
-                self.set_state("waiting for another session's model" if other else "loading the model")
+                self.set_state("reloading the model" if reloading() else
+                               "waiting for another session's model" if other else "loading the model")
             else:
                 self.set_state("loading the model")
             if time.time() - checked > 3:
                 checked = time.time()
                 ensure_manager()
+            if reloading():
+                deadline = time.time() + LOAD_SECONDS  # The wait to load starts once the reload does.
             if time.time() > deadline:
                 raise ModelError("The model didn't become ready in time.")
             time.sleep(POLL_SECONDS)
@@ -3252,31 +3373,54 @@ class Agent:
             remote["context"] = size
             write_json(SETTINGS_FILE, saved)
 
-    def compact(self):
-        """Replace the conversation so far with the model's own notes on it, to make room."""
+    def write_notes(self, asked):
+        """The model's notes; "" if it answered with something else; None if it couldn't answer whole."""
+        try:
+            reply = self.ask(asked, tools=None, shown_live=False,
+                             limits={"max_tokens": NOTES_TOKENS, "chat_template_kwargs": {"enable_thinking": False}})[0]
+        except Full:
+            return None
+        if not reply or getattr(self, "cut", False):
+            return None
+        return notes_from(reply)
+
+    def compact(self, keep=True):
+        """Make room: add what has happened to the session's log, and carry on from the log and the latest exchanges.
+        keep: False when even that was too much, to start again from the log alone."""
         events = read_events(events_path(self.id))
+        log = session_log(events)
         messages = conversation(events)
-        room = max(4000, (self.context_limit - REPLY_TOKENS - 1000) * 2)  # Characters, on the safe side of tokens.
-        asked = [{"role": "system", "content": SUMMARY_PROMPT}, {"role": "user", "content": transcript_text(messages, room)}]
-        reply = self.ask(asked, tools=None, shown_live=False)[0]
-        if not reply:
-            raise Full
-        text = notes_from(reply)
-        if not text:
-            text = notes_from(self.ask([*asked, {"role": "assistant", "content": reply[:500]},
-                                        {"role": "user", "content": SUMMARY_AGAIN}], tools=None, shown_live=False)[0])
+        if log and messages and str(messages[0].get("content", "")).startswith(NOTES_MARK):
+            messages = messages[1:]  # Already in the log, and given to the model whole.
+        # Characters, at about 3.5 a token: a share of the context for the log and another for what is kept word for word.
+        share = max(4000, int(self.context_limit * 0.5))
+        room = max(4000, (self.context_limit - NOTES_TOKENS - 1000) * 2)  # On the safe side of tokens.
+        so_far = "\n\n".join(log)[-room // 3:] or "(empty)"
+        happened = transcript_text(messages, room - len(so_far), each=max(1500, min(8000, room // 8)))
+        asked = [{"role": "system", "content": SUMMARY_PROMPT},
+                 {"role": "user", "content": f"The log so far:\n{so_far}\n\nWhat happened since:\n{happened}"}]
+        text = self.write_notes(asked)
+        if text == "":  # It wrote something, but not notes: once more, told how.
+            text = self.write_notes([*asked, {"role": "user", "content": SUMMARY_AGAIN}])
         text = text or plain_notes(messages)
-        append_event(self.id, "summary", text=text[:8000] + done_so_far(events) + read_so_far(events))
+        log = fit_log([*log, text[:8000]], share)
+        write_file = os.path.join(session_dir(self.id), "log.md")  # For the user to read; the record is what's used.
+        with contextlib.suppress(OSError):
+            with open(write_file, "w", encoding="utf-8") as handle:
+                handle.write("\n\n---\n\n".join(log) + "\n")
+        append_event(self.id, "summary", text="\n\n".join(log) + done_so_far(events) + read_so_far(events), log=log,
+                     tail=latest_exchanges(messages, share) if keep else [])
         self.context = 0
 
-    def ask(self, messages, tools=True, shown_live=True):
+    def ask(self, messages, tools=True, shown_live=True, limits=None):
         """One reply from the model, as (text, calls, usage). What's written shows while it's being written."""
         server = self.server()
         away = server.get("host")  # Another computer's model, whose loading and reading happen out of sight here.
         self.set_state(f"waiting for {away}" if away else "working")
         offered = {"tools": self.offered()} if tools else {}
         messages = with_pictures(messages, can_see(self.about["model"]))
-        body = json.dumps({"messages": messages, **offered, **reply_options(), "stream": True,
+        self.cut = False  # Whether the reply stopped at its length limit.
+        body = json.dumps({"messages": messages, **offered, **reply_options(), **(limits or {}), "stream": True,
                            "stream_options": {"include_usage": True}, "cache_prompt": True}).encode()
         thought = self.thought = []  # What it reasoned before replying, if it does.
         text, calls, usage, finish, shown = [], {}, {}, "", 0
@@ -3351,6 +3495,7 @@ class Agent:
             connection.close()
         calls = [{**call, "id": call["id"] or "call-" + secrets.token_hex(6)} for _, call in sorted(calls.items())]
         if finish == "length":
+            self.cut = True
             if calls:
                 raise ModelError("The model's reply was cut off part way through asking for a tool. Allow longer replies with "
                                  "/llama reply_tokens 8192, or ask for something smaller.")
@@ -3834,7 +3979,7 @@ class Agent:
                     if compacted:  # Once for each message: if that didn't help, nothing will.
                         raise
                     compacted = True
-                    self.compact()
+                    self.compact(keep=False)
                     asked.clear()
                     repeats = 0
                     continue

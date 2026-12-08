@@ -7325,6 +7325,22 @@ class SharedModelTests(unittest.TestCase):
         self.assertIn("refused", self.local.set_remote(address, old)[1])
         self.assertTrue(self.local.set_remote(address, own)[0])
 
+    def test_a_session_on_another_computers_model_offers_only_what_it_can_set(self):
+        def keys(commands):
+            return [o["value"] for c in commands if c["name"] == "llama" for o in c["options"]]
+
+        self.assertIn("context", keys(app.local_commands(model="/m/tiny.gguf")))
+        self.assertEqual(keys(app.local_commands(model="remote:tiny")), list(self.local.REPLY_SETTINGS))
+        with mock.patch.object(self.local, "meta", lambda i: {"model": "remote:tiny"}), \
+                mock.patch.object(self.local, "agent_state", lambda i: None):
+            done, message = app.local_command(None, {"id": "x"}, "llama", "context 128000")
+            self.assertEqual((done, "computer running the model" in message), (False, True))
+            self.assertTrue(app.local_command(None, {"id": "x"}, "llama", "temperature 0.5")[0])
+            self.assertNotIn("context", app.local_command(None, {"id": "x"}, "llama", "")[1])
+            self.local.write_json(self.local.SETTINGS_FILE, {"context": 32000, "temperature": 0.5})
+            self.assertTrue(app.local_command(None, {"id": "x"}, "reset", "")[0])
+        self.assertEqual(self.local.read_json(self.local.SETTINGS_FILE), {"context": 32000})
+
     def test_a_name_without_the_key_is_still_asked_about(self):
         address = f"127.0.0.1:{self.port}"
         self.pair_and_allow(address)
@@ -7620,6 +7636,122 @@ class SummaryTests(unittest.TestCase):
         _, kept = self.compact(["notes"])
         for part in ("make the story better", "3. choices", "which you are working on:\n3"):
             self.assertIn(part, kept)
+
+
+class ReloadTests(unittest.TestCase):
+    def setUp(self):
+        self.local = app.bullpen_local
+        folder = tempfile.mkdtemp(dir=CONFIG)
+        self.busy = True
+        for name, value in (("SERVER_FILE", os.path.join(folder, "server.json")), ("LEASES", os.path.join(folder, "leases")),
+                            ("healthy", lambda port, key: True), ("processing", lambda port, key: self.busy),
+                            ("llama_options", lambda: ["-c", "4096"]), ("RELOAD_SETTLE", 0)):
+            patcher = mock.patch.object(self.local, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_a_reload_waits_for_the_reply_being_written_then_loads_again(self):
+        manager = self.local.Manager()
+        loaded = []
+
+        def load(model):
+            loaded.append(model)
+            manager.process, manager.model, manager.ready, manager.context = mock.Mock(poll=lambda: None), model, False, 128000
+            manager.port, manager.key, manager.started = 1, "k", time.time()
+            manager.options = ["-c", "4096"]
+
+        manager.load = load
+        load("/m/tiny.gguf")
+        manager.ready = True
+        manager.save()
+        loaded.clear()
+        self.assertEqual(self.local.request_reload()[0], True)
+        manager.step()
+        self.assertEqual((loaded, self.local.reloading()), ([], True))  # Still replying, and new requests are held.
+        self.busy = False
+        manager.step()
+        self.assertEqual((loaded, self.local.reloading()), (["/m/tiny.gguf"], False))
+        self.assertFalse(self.local.read_json(self.local.SERVER_FILE)["ready"])
+        manager.step()
+        self.assertEqual(self.local.reload_state()["state"], "done")
+        self.assertIn("128000", self.local.reload_state()["message"])
+
+    def test_with_nothing_loaded_there_is_nothing_to_reload(self):
+        done, message = self.local.request_reload()
+        self.assertEqual((done, self.local.reloading()), (True, False))
+        self.assertIn("nothing to reload", message)
+
+
+class SessionLogTests(unittest.TestCase):
+    def agent(self, events, notes):
+        local = app.bullpen_local
+        agent = local.Agent.__new__(local.Agent)
+        agent.__dict__.update(id="log", context=9, context_limit=64000)
+        asked = []
+        replies = iter(notes)
+        agent.ask = lambda messages, **options: asked.append(messages[1]["content"]) or (next(replies), [], {})
+        patches = (mock.patch.object(local, "read_events", lambda path: events),
+                   mock.patch.object(local, "append_event", lambda i, kind, **f: events.append({"type": kind, **f})),
+                   mock.patch.object(local, "session_dir", lambda i: tempfile.mkdtemp(dir=CONFIG)))
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+        return local, agent, asked
+
+    def step(self, number, result):
+        return [{"type": "assistant", "text": "", "calls": [{"id": str(number), "name": "run_command",
+                                                            "arguments": '{"command": "step %d"}' % number}]},
+                {"type": "tool", "id": str(number), "name": "run_command", "result": result}]
+
+    def test_notes_are_kept_whole_through_summary_after_summary(self):
+        events = [{"type": "user", "text": "investigate PROJ-1"}, *self.step(1, "first result")]
+        long = "Found out: " + "x" * 3000 + " the-id-is-4471"
+        local, agent, asked = self.agent(events, [long, "Done: second look", "Done: third look"])
+        agent.compact()
+        events += self.step(2, "second result")
+        agent.compact()
+        events += self.step(3, "third result")
+        agent.compact()
+        messages = local.conversation(events)
+        for part in ("the-id-is-4471", "second look", "third look", "investigate PROJ-1"):
+            self.assertIn(part, messages[0]["content"])  # Past 1500 characters, and still there two summaries later.
+        self.assertIn("the-id-is-4471", asked[2])  # The one writing notes sees all of what is already noted.
+
+    def test_the_latest_steps_are_carried_on_word_for_word(self):
+        events = [{"type": "user", "text": "go"}]
+        for number in range(1, 7):
+            events += self.step(number, f"result {number}")
+        local, agent, _ = self.agent(events, ["notes", "notes"])
+        agent.compact()
+        messages = local.conversation(events)
+        self.assertEqual([m["role"] for m in messages], ["user", "assistant", "tool", "assistant", "tool", "assistant", "tool"])
+        self.assertEqual([m["content"] for m in messages if m["role"] == "tool"], ["result 4", "result 5", "result 6"])
+        agent.compact(keep=False)
+        self.assertEqual([m["role"] for m in local.conversation(events)], ["user"])
+
+    def test_a_reply_cut_off_or_empty_is_never_kept_as_notes(self):
+        for reply, cut in (("(The reply reached its length limit.)", True), ("", False)):
+            events = [{"type": "user", "text": "investigate PROJ-1"}, *self.step(1, "first result")]
+            local, agent, _ = self.agent(events, [])
+            limits = []
+
+            def ask(messages, **options):
+                limits.append(options["limits"])
+                agent.cut = cut
+                return reply, [], {}
+
+            agent.ask = ask
+            agent.compact()
+            self.assertEqual(events[-1]["type"], "summary")
+            self.assertNotIn("length limit", events[-1]["text"])
+            self.assertIn("step 1", events[-1]["text"])  # Bullpen's own record of what was done.
+            self.assertEqual(limits[0]["chat_template_kwargs"], {"enable_thinking": False})
+            self.assertLessEqual(limits[0]["max_tokens"], local.NOTES_TOKENS)
+
+    def test_a_log_out_of_room_drops_whole_entries_from_the_middle(self):
+        log = app.bullpen_local.fit_log(["asked " + "a" * 100, "b" * 100, "c" * 100, "latest " + "d" * 100], 260)
+        self.assertTrue(log[0].startswith("asked ") and log[-1].startswith("latest "), log)
+        self.assertNotIn("b" * 100, log)
 
 
 class ReviewProgressTests(unittest.TestCase):

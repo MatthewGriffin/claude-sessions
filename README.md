@@ -84,6 +84,12 @@ from before a restart aren't resumed by it), desktop notifications, whether Clau
 reason with each tool call, what **New session** starts with, llama.cpp and local tool settings, MCP servers, and model
 sharing.
 
+**Reload local model** (Settings, Local models, or `/reload` in a local session) loads it afresh with the current
+settings. A reply being written finishes first, and sessions wait, including other computers'. Sessions using another
+computer's model don't offer it, or the settings for how that model is loaded. When a local session's conversation is
+summarised to make room, its notes are only added to (`log.md` in the session's folder), and the latest steps are kept
+word for word.
+
 **Use one computer's model from another** (say, a desktop's model from a work laptop). In **New session**, with
 **Local model** chosen, open **Models over your network** (**Settings**, **Model sharing**). On the computer with the model, press **Share this computer's
 models**. On the other, press **Find computers sharing models** and **Connect**. A request then appears at the top of
