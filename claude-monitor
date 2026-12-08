@@ -1422,7 +1422,7 @@ class Monitor:
                            for t in transcript.background_tasks(None, None)],
             "job": "", "hosted": False, "tmux": None, "attention": attention, "heldBusy": False, "panel": False,
             "waitingFor": "", "draft": "", "mode": bullpen_local.MODES.get(state.get("mode"), "Auto"),
-            "canUndo": bool(bullpen_local.checkpoints(bullpen_local.session_dir(session["sessionId"]))),
+            "undo": undo_offer(session["sessionId"]),
         }
 
     @staticmethod
@@ -5870,7 +5870,8 @@ def local_commands(cwd="", model=""):
                else "llama.cpp settings, kept for every local session", [
                   {"value": key, "description": text} for key, text in
                   [*(() if away else ((k, v[0]) for k, v in bullpen_local.LLAMA_SETTINGS.items())), *bullpen_local.REPLY_SETTINGS.items()]]),
-              *([] if away else [("reload", "", "Load the model afresh with the current settings", [])]),
+              *([] if away else [("reload", "", "Load the model afresh with the current settings", []),
+                                 ("unload", "", "Free the graphics card now; the next message loads the model again", [])]),
               ("memory", "", "Show what is remembered between sessions, and the file to edit", []),
               ("skills", "", "List your skills, and the folder they go in", []),
               ("help", "", "List these commands", [])]
@@ -5924,10 +5925,10 @@ def local_command(monitor, session, name, value):
                                + ", ".join(f"{k} {now[k] if now[k] is not None else 'auto'}" for k in now)
                                + ". Use /llama SETTING NUMBER, or auto.")
         return bullpen_local.save_llama({key: number.strip()})
-    if name == "reload":
+    if name in ("reload", "unload"):
         if away:
-            return False, "The model runs on another computer: reload it there, under Settings, Local models."
-        return bullpen_local.request_reload()
+            return False, f"The model runs on another computer: {name} it there, under Settings, Local models."
+        return bullpen_local.request_reload() if name == "reload" else bullpen_local.request_unload()
     if name == "rename":
         done, message = rename_session(monitor, {"id": session["id"], "name": value})
         return done, message
@@ -7674,6 +7675,44 @@ def has_answered(session, since):
     return done.get("kind") == "done" and at >= since and time.time() - at >= ANSWER_SETTLE_SECONDS
 
 
+REVIEW_SENT = "Here is a second-opinion review of the changes"
+
+
+def undo_offer(session_id):
+    """What the Undo button says: whose changes it would put back, and in how many files. None with nothing to undo."""
+    turns = bullpen_local.checkpoints(bullpen_local.session_dir(session_id))
+    if not turns:
+        return None
+    asked = str(turns[-1].get("asked", ""))
+    count = len({entry.get("path") for entry in turns[-1].get("files") or []})
+    whose = ("the review\u2019s changes" if asked.startswith(REVIEW_SENT) else
+             "the pull request fixes" if asked.startswith("Here is feedback on pull request") else "last message\u2019s changes")
+    return {"turn": str(turns[-1].get("turn", "")), "label": f"Undo {whose} ({count} file{'' if count == 1 else 's'})"}
+
+
+def preview_undo(monitor, request):
+    """The lines undoing would take out and put back, file by file, for the user to read before agreeing."""
+    local = local_session(monitor, request)
+    if not local or local["provider"] != "local":
+        return False, "Undo is only for local model sessions."
+    found = bullpen_local.undo_preview(bullpen_local.session_dir(local["id"]))
+    if not found:
+        return False, "There are no file changes to undo."
+    cwd, files = local.get("cwd") or "", []
+    for item in found["files"]:
+        path = item["full"]
+        with contextlib.suppress(ValueError):
+            relative = os.path.relpath(path, cwd) if cwd else path
+            path = path if relative.startswith("..") else relative
+        diff = None
+        if item["action"] != "keep":
+            record = bullpen_local.change_record(item["full"], item["now"], item["then"] or "")
+            diff = edit_diff(record, MAX_DIFF_LINES_PER_FILE)
+        files.append({"path": path, "action": item["action"], "diff": diff})
+    asked = clean(found["asked"].split("\n")[0])[:200]
+    return True, {"asked": asked, "files": files}
+
+
 def send_review(monitor, request):
     """Give a finished review to the session it is of, when the user asks. It approves nothing there."""
     session_id = str(request.get("id", ""))
@@ -7687,7 +7726,7 @@ def send_review(monitor, request):
         return False, "That review has already been sent to the session."
     if still_working(monitor, session_id):
         return False, STILL_WORKING
-    text = ("Here is a second-opinion review of the changes, from another model, which I'm passing to you. Check "
+    text = (REVIEW_SENT + ", from another model, which I'm passing to you. Check "
             "each point before acting on it. Fix the real blocking ones first, then the minor ones worth doing, and say which "
             "you disagree with.\n\n" + review["text"])
     text = text.encode()[:MAX_REPLY_BYTES - 100].decode("utf-8", "ignore")
@@ -10496,6 +10535,7 @@ POST_ROUTES = {
     "/api/sessions/tool-list": list_server_tools,
     "/api/sessions/mcp": mcp_settings,
     "/api/sessions/send": send_reply,
+    "/api/sessions/undo-preview": preview_undo,
     "/api/sessions/unqueue": remove_queued,
     "/api/sessions/sendnow": send_queued_now,
     "/api/sessions/upload": save_upload,
@@ -11278,8 +11318,8 @@ def refresh_autostart():
 def app_settings(monitor, request):
     """Read the app's settings, or change one. Only from this computer."""
     action, name, value = request.get("action"), str(request.get("name", "")), request.get("value")
-    if action == "reload":
-        succeeded, message = bullpen_local.request_reload()
+    if action in ("reload", "unload"):
+        succeeded, message = bullpen_local.request_reload() if action == "reload" else bullpen_local.request_unload()
         if not succeeded:
             return False, message
         return True, {"message": message, "reload": bullpen_local.reload_state()}
@@ -12079,6 +12119,10 @@ textarea{min-height:110px;resize:vertical}
 .row{display:flex;gap:8px;justify-content:flex-end}
 .note{color:var(--dim);font-size:12px;margin:0}
 #toolsDlg{width:min(600px,calc(100vw - 32px))}
+#undoDlg{width:min(900px,calc(100vw - 24px));max-height:calc(100vh - 24px)}#undoDlg[open]{display:flex;flex-direction:column}#undoDlg h2{font-size:15px;margin:0}
+#undoBody{flex:1;min-height:0;overflow:auto;padding:12px 16px;display:grid;gap:10px;grid-template-columns:minmax(0,1fr);grid-auto-rows:max-content}#undoBody p{margin:0}
+#undoBody .diff{border:1px solid var(--line);border-radius:4px;overflow:auto;max-height:45vh;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:12px}#undoBody .diff div{white-space:pre}
+.undofoot{padding:10px 16px;border-top:1px solid var(--line)}
 #setDlg{width:min(760px,calc(100vw - 24px));height:min(720px,calc(100vh - 24px))}#setDlg[open]{display:flex;flex-direction:column}
 #setDlg>.dhead{align-items:center}#setDlg h2{font-size:15px;margin:0}
 #setTabs{display:flex;flex-wrap:wrap;gap:4px;padding:8px 16px;border-bottom:1px solid var(--line)}#setTabs button[aria-selected="true"]{border-color:#7aa2f7;color:var(--text);font-weight:700}
@@ -12113,11 +12157,12 @@ label.setCheck{display:flex;gap:8px;align-items:center;color:var(--text);font-si
 <dialog id="picDlg" aria-label="Picture"><div id="picBar"><span id="picName"></span><a id="picSave" download>Save</a><button id="picClose" type="button">Close</button></div><div id="picBox"><img id="picImg" alt=""></div></dialog>
 <dialog id="viewDlg" aria-labelledby="viewName"><div class="dhead"><h2 id="viewName"></h2><button id="viewClose">Close</button></div><div id="viewInfo"></div><img id="viewImg" alt="Live screen of the device"></dialog>
 <dialog id="toolsDlg" aria-labelledby="toolsTitle"><div class="dlgbody"><h2 id="toolsTitle">Tools for this session</h2><p id="toolsNote" class="note"></p><div id="toolsBox"></div><p id="toolsSaid" class="note" role="status"></p><div class="row"><button type="button" id="toolsCancel">Close</button><button type="button" id="toolsApply" class="primary">Apply</button></div></div></dialog>
-<dialog id="setDlg" aria-labelledby="setTitle"><div class="dhead"><h2 id="setTitle">Settings</h2><span class="note">Changes save as you make them.</span><button type="button" id="setClose" style="margin-left:auto">Close</button></div><div id="setTabs" role="tablist" aria-label="Settings"><button type="button" role="tab" data-tab="general">General</button><button type="button" role="tab" data-tab="sessions">New sessions</button><button type="button" role="tab" data-tab="local">Local models</button><button type="button" role="tab" data-tab="mcp">MCP servers</button><button type="button" role="tab" data-tab="sharing">Model sharing</button><button type="button" role="tab" data-tab="phone">Phone access</button></div><p id="setSaid" class="note" role="status"></p><section class="setPane" data-pane="general" aria-label="General" hidden><label class="setCheck"><input type="checkbox" data-set="autostart"> Start Bullpen when I sign in to this computer</label><p class="note">It starts without its window, as an icon by the clock. Sessions that were running before a restart aren’t resumed by this.</p><label class="setCheck"><input type="checkbox" data-set="notify"> Desktop notifications when a Claude session needs you or finishes</label><label class="setCheck"><input type="checkbox" data-set="narrate"> Ask Claude and Copilot to give a reason with every tool call</label><p class="note">Applies to sessions started or resumed from now on. Local models always give one.</p><label>Who explains permission prompts<select id="setExplain"></select></label></section><section class="setPane" data-pane="sessions" aria-label="New sessions" hidden><p class="note">What New session starts with. “Last used” follows what you picked last time.</p><label>Program<select data-set="program"><option value="">Last used</option><option value="claude">Claude Code</option><option value="copilot">GitHub Copilot CLI</option><option value="local">Local model</option></select></label><label>Claude model<select data-set="claudeModel"></select></label><label>Claude permissions<select data-set="claudeMode"></select></label><label>Copilot model<select data-set="copilotModel"></select></label><label>Copilot effort<select data-set="copilotEffort"></select></label><label>Copilot permissions<select data-set="copilotMode"></select></label><label>Local model<select data-set="localModel"></select></label><label>Local model permissions<select data-set="localMode"></select></label></section><section class="setPane" data-pane="local" aria-label="Local models" hidden><h3>llama.cpp</h3><p class="note">For every local model. Empty means automatic.</p><div id="newLlamaFields"></div><div><button type="button" id="setReload">Reload local model</button> <span id="setReloadSaid" class="note" role="status"></span></div><p class="note">A change to how the model is loaded does this by itself after a few seconds. Use the button after changing llama.cpp or the model file. A reply being written finishes first; sessions here and on other computers wait.</p><h3>Tools and the web</h3><label>Times it can use tools for one message<input type="number" data-set="rounds" min="10" max="1000" placeholder="100"></label><label class="setCheck"><input type="checkbox" data-set="web"> Let local models open web pages and search</label><label>Your SearXNG server, for web search<input data-set="searchUrl" autocomplete="off" placeholder="Empty: no web search"></label></section><section class="setPane" data-pane="mcp" aria-label="MCP servers" hidden><p class="note">Claude Code, Copilot and local models are all given these, as well as the ones each program has already. Each needs a “command” (with “args” and “env”) or a “url” (with “headers”). If one needs you to sign in, local models use the Sign in button beside it under Tools. A server’s command runs on this computer, so only add ones you trust.</p><textarea id="mcpText" spellcheck="false" aria-label="MCP servers, as JSON"></textarea><p id="mcpSaid" class="note" role="status"></p><div class="row"><button type="button" data-import="copilot">Add Copilot’s</button><button type="button" data-import="claude">Add Claude Code’s</button></div></section><section class="setPane" data-pane="sharing" aria-label="Model sharing" hidden><p class="note">Share this computer's models, or use another's. Only the model runs on the other computer: files and commands stay where the session is. What's sent isn't encrypted, so only do this on a network you trust.</p><p id="shareText" class="note"></p><button type="button" id="findModels">Find computers sharing models</button><div id="foundModels"></div><p id="pairText" class="note" role="status"></p><label class="setCheck"><input type="checkbox" id="shareToggle"> Share this computer’s models</label> <div id="peers"></div><details><summary>Enter an address or key by hand</summary><button type="button" id="pairByAddress">Pair with the address below</button><label>Another computer's address<input id="remoteAddress" autocomplete="off" placeholder="192.168.1.10:8790"></label><label>Its key<input id="remoteKey" type="password" autocomplete="off"></label><button type="button" id="remoteUse">Use its models</button></details><button type="button" id="remoteOff" hidden>Stop using them</button><p id="remoteText" class="note" role="status"></p></section><section class="setPane" data-pane="phone" aria-label="Phone access" hidden><div id="phoneBody"><p>Use this app from your phone while it's on the same Wi-Fi as this computer, including taking photos for Claude with its camera.</p>
+<dialog id="setDlg" aria-labelledby="setTitle"><div class="dhead"><h2 id="setTitle">Settings</h2><span class="note">Changes save as you make them.</span><button type="button" id="setClose" style="margin-left:auto">Close</button></div><div id="setTabs" role="tablist" aria-label="Settings"><button type="button" role="tab" data-tab="general">General</button><button type="button" role="tab" data-tab="sessions">New sessions</button><button type="button" role="tab" data-tab="local">Local models</button><button type="button" role="tab" data-tab="mcp">MCP servers</button><button type="button" role="tab" data-tab="sharing">Model sharing</button><button type="button" role="tab" data-tab="phone">Phone access</button></div><p id="setSaid" class="note" role="status"></p><section class="setPane" data-pane="general" aria-label="General" hidden><label class="setCheck"><input type="checkbox" data-set="autostart"> Start Bullpen when I sign in to this computer</label><p class="note">It starts without its window, as an icon by the clock. Sessions that were running before a restart aren’t resumed by this.</p><label class="setCheck"><input type="checkbox" data-set="notify"> Desktop notifications when a Claude session needs you or finishes</label><label class="setCheck"><input type="checkbox" data-set="narrate"> Ask Claude and Copilot to give a reason with every tool call</label><p class="note">Applies to sessions started or resumed from now on. Local models always give one.</p><label>Who explains permission prompts<select id="setExplain"></select></label></section><section class="setPane" data-pane="sessions" aria-label="New sessions" hidden><p class="note">What New session starts with. “Last used” follows what you picked last time.</p><label>Program<select data-set="program"><option value="">Last used</option><option value="claude">Claude Code</option><option value="copilot">GitHub Copilot CLI</option><option value="local">Local model</option></select></label><label>Claude model<select data-set="claudeModel"></select></label><label>Claude permissions<select data-set="claudeMode"></select></label><label>Copilot model<select data-set="copilotModel"></select></label><label>Copilot effort<select data-set="copilotEffort"></select></label><label>Copilot permissions<select data-set="copilotMode"></select></label><label>Local model<select data-set="localModel"></select></label><label>Local model permissions<select data-set="localMode"></select></label></section><section class="setPane" data-pane="local" aria-label="Local models" hidden><h3>llama.cpp</h3><p class="note">For every local model. Empty means automatic.</p><div id="newLlamaFields"></div><div><button type="button" id="setReload">Reload local model</button> <button type="button" id="setUnload" title="Frees the graphics card and memory, such as for a game. The next message loads it again.">Unload model</button> <span id="setReloadSaid" class="note" role="status"></span></div><p class="note">A change to how the model is loaded does this by itself after a few seconds. Use the button after changing llama.cpp or the model file. A reply being written finishes first; sessions here and on other computers wait.</p><h3>Tools and the web</h3><label>Times it can use tools for one message<input type="number" data-set="rounds" min="10" max="1000" placeholder="100"></label><label class="setCheck"><input type="checkbox" data-set="web"> Let local models open web pages and search</label><label>Your SearXNG server, for web search<input data-set="searchUrl" autocomplete="off" placeholder="Empty: no web search"></label></section><section class="setPane" data-pane="mcp" aria-label="MCP servers" hidden><p class="note">Claude Code, Copilot and local models are all given these, as well as the ones each program has already. Each needs a “command” (with “args” and “env”) or a “url” (with “headers”). If one needs you to sign in, local models use the Sign in button beside it under Tools. A server’s command runs on this computer, so only add ones you trust.</p><textarea id="mcpText" spellcheck="false" aria-label="MCP servers, as JSON"></textarea><p id="mcpSaid" class="note" role="status"></p><div class="row"><button type="button" data-import="copilot">Add Copilot’s</button><button type="button" data-import="claude">Add Claude Code’s</button></div></section><section class="setPane" data-pane="sharing" aria-label="Model sharing" hidden><p class="note">Share this computer's models, or use another's. Only the model runs on the other computer: files and commands stay where the session is. What's sent isn't encrypted, so only do this on a network you trust.</p><p id="shareText" class="note"></p><button type="button" id="findModels">Find computers sharing models</button><div id="foundModels"></div><p id="pairText" class="note" role="status"></p><label class="setCheck"><input type="checkbox" id="shareToggle"> Share this computer’s models</label> <div id="peers"></div><details><summary>Enter an address or key by hand</summary><button type="button" id="pairByAddress">Pair with the address below</button><label>Another computer's address<input id="remoteAddress" autocomplete="off" placeholder="192.168.1.10:8790"></label><label>Its key<input id="remoteKey" type="password" autocomplete="off"></label><button type="button" id="remoteUse">Use its models</button></details><button type="button" id="remoteOff" hidden>Stop using them</button><p id="remoteText" class="note" role="status"></p></section><section class="setPane" data-pane="phone" aria-label="Phone access" hidden><div id="phoneBody"><p>Use this app from your phone while it's on the same Wi-Fi as this computer, including taking photos for Claude with its camera.</p>
 <label class="setCheck"><input id="phoneOn" type="checkbox"> Let my phone connect</label>
 <div id="phoneLink" hidden><div id="phoneQr" role="img" aria-label="QR code with the link for your phone"></div><p>Scan this with your phone's camera. It stays signed in afterwards.</p><p class="note">Or type: <code id="phoneUrl"></code></p><button id="phoneRenew" type="button">Make a new link</button> <span class="note">Signs out every phone using the current one.</span></div>
 <p id="phoneErr" role="alert"></p>
 <p class="note">Anyone on your network who gets this link can control your sessions, so only share it with your own devices. The connection isn't encrypted, so use it on your home Wi-Fi, not public Wi-Fi. Turning this off stops the app listening on the network.</p></div></section></dialog>
+<dialog id="undoDlg" aria-labelledby="undoTitle"><div class="dhead"><h2 id="undoTitle"></h2></div><div id="undoBody"></div><div class="row undofoot"><button type="button" id="undoCancel">Cancel</button><button type="button" id="undoGo" class="deny">Undo these changes</button></div></dialog>
 <dialog id="newDlg" aria-labelledby="newTitle"><form id="newForm"><h2 id="newTitle">New session</h2>
 <label>Program<select id="newProg"><option value="claude">Claude Code</option><option value="copilot">GitHub Copilot CLI</option><option value="local">Local model</option></select></label>
 <div id="newLocalBox" hidden><label>Model<select id="newLocalModel"></select></label>
@@ -13547,7 +13592,7 @@ function localFoot(s){
  $('replyText').placeholder=question?'Type your answer\u2026':busy?'It\u2019s working. A message sent now reaches it after its current step.':'Reply\u2026 (Enter to send, Shift+Enter for a new line)';
  const asking=s.status==='waiting'&&s.attention&&s.attention.ask?s.attention:null;
  $('replyNote').textContent=asking?'':(s.away?'This model runs on another computer. ':'This model runs on your computer. ')+(s.mode==='Allow everything'?'It changes files and runs commands without asking.':s.mode==='Plan only'?'It reads files and plans, but changes nothing.':s.mode==='Accept edits'?'It changes files in this folder without asking, and asks before running a command.':s.mode==='Ask me first'?'It asks before every change and command.':'It asks before changing a file or running a command, unless your message asked for exactly that.')+' Type / to change settings.';
- const want=asking?'ask'+asking.ask:busy?'busy':s.canUndo?'undo':'';
+ const want=asking?'ask'+asking.ask:busy?'busy':s.undo?'undo'+s.undo.turn+s.undo.label:'';
  if(want===keysFor)return;
  keysFor=want;$('keys').replaceChildren();
  if(question){
@@ -13568,13 +13613,31 @@ function localFoot(s){
   });
  }
  if(busy||asking)keyButton('Interrupt','deny',{action:'interrupt'});
- else if(s.canUndo){
-  const undo=el('button','',$('keys'),'Undo last changes');undo.type='button';
-  undo.addEventListener('click',async()=>{
-   if(await ask('Put back the files the last message\u2019s edits changed? Changes made by commands stay.',{yes:'Undo'}))act('send',{id:histSession,text:'/undo'});
-  });
+ else if(s.undo){
+  const undo=el('button','',$('keys'),s.undo.label+'\u2026');undo.type='button';
+  undo.title='Shows what would change before anything does';
+  undo.addEventListener('click',()=>showUndo(histSession,s.undo.label));
  }
 }
+// What undoing would do, line by line, before it's done: red lines are taken out and green ones put back.
+async function showUndo(id,label){
+ const d=await post('undo-preview',{id});
+ if(d.error){tell(d.error);return}
+ const {asked,files}=d.message,body=$('undoBody');
+ $('undoTitle').textContent=label+'?';
+ body.replaceChildren();
+ if(asked)el('p','note',body,'Changes made while answering: \u201c'+asked+'\u201d');
+ el('p','note',body,'Red lines will be removed and green lines put back. Anything commands did stays as it is.');
+ const says={restore:'will be put back',delete:'was created then, and will be deleted',keep:'has changed since, so it will be left alone'};
+ for(const f of files){
+  const head=el('p','',body);el('b','',head,f.path);head.append(' '+says[f.action]);
+  if(f.diff)diffLines(el('div','diff',body),f.diff);
+ }
+ $('undoGo').disabled=!files.some(f=>f.action!=='keep');
+ $('undoGo').onclick=()=>{$('undoDlg').close();act('send',{id,text:'/undo'})};
+ $('undoDlg').showModal();$('undoCancel').focus();
+}
+$('undoCancel').addEventListener('click',()=>$('undoDlg').close());
 function updateFoot(s){
  showMoved(s);
  loadReviews();
@@ -15167,7 +15230,7 @@ let reloadTimer=0;
 function showReload(state){
  clearTimeout(reloadTimer);
  $('setReloadSaid').textContent=state&&state.message||'';
- $('setReload').disabled=!!state&&state.state==='reloading';
+ $('setReload').disabled=$('setUnload').disabled=!!state&&state.state==='reloading';
  // Looked at again until it's done, while Settings is open.
  if($('setReload').disabled&&$('setDlg').open)reloadTimer=setTimeout(async()=>{
   const d=await post('settings',{action:'get'});
@@ -15175,10 +15238,12 @@ function showReload(state){
   if(!d.error)showReload(d.message.reload.state?d.message.reload:{state:'reloading',message:'Reloading the model\u2026'});
  },1500);
 }
-$('setReload').addEventListener('click',async()=>{
- const d=await post('settings',{action:'reload'});
+for(const [button,action] of [['setReload','reload'],['setUnload','unload']])$(button).addEventListener('click',async()=>{
+ const d=await post('settings',{action});
  if(d.error){$('setReloadSaid').textContent=d.error;return}
- showReload(d.message.reload.state?d.message.reload:{message:d.message.message});
+ const {reload,message}=d.message;
+ // What was just said stays up while it waits, as it may warn that a working session will load it again.
+ showReload(reload.state?{state:reload.state,message}:{message});
 });
 $('setExplain').addEventListener('change',async()=>{
  const d=await post('explainer',{by:$('setExplain').value});

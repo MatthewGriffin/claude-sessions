@@ -1609,10 +1609,27 @@ def request_reload():
     return True, "Reloading. A reply being written finishes first, and sessions wait."
 
 
+def request_unload():
+    """Free the graphics card and memory now. The next request loads the model again. Returns (succeeded, message)."""
+    state = read_json(SERVER_FILE) or {}
+    if not fresh(state) or not state.get("model"):
+        return True, "No model is loaded."
+    if not state.get("unloads"):
+        return False, ("The model was loaded before this version of Bullpen, which can't unload it on request. It unloads "
+                       "once it has been idle, or when this computer restarts.")
+    working = any(lease.get("busy") for lease in leases().values())
+    remove(reload_file("reloaded.json"))
+    write_json(reload_file(), {"at": time.time(), "unload": True})
+    return True, ("Unloading, once the reply being written has finished. A session is still working, so it will load the "
+                  "model again at once: interrupt that first to keep the graphics card free." if working else
+                  "Unloading. It loads again when next used.")
+
+
 def reload_state():
-    """{"state": "reloading"|"done"|"failed", "message"} for the last reload asked for, or {}."""
+    """{"state": "reloading"|"done"|"failed", "message"} for the last reload or unload asked for, or {}."""
     if reloading():
-        return {"state": "reloading", "message": "Reloading the model\u2026"}
+        unload = (read_json(reload_file()) or {}).get("unload")
+        return {"state": "reloading", "message": "Unloading the model\u2026" if unload else "Reloading the model\u2026"}
     return read_json(reload_file("reloaded.json")) or {}
 
 
@@ -1663,7 +1680,7 @@ class Manager:
 
     def save(self):
         write_json(SERVER_FILE, {"beat": time.time(), "model": self.model, "port": self.port, "key": self.key, "ready": self.ready,
-                                 "context": self.context or settings()["context"], "pid": os.getpid(), "reloads": True,
+                                 "context": self.context or settings()["context"], "pid": os.getpid(), "reloads": True, "unloads": True,
                                  "errors": {model: {"at": at, "message": why} for model, (at, why) in self.errors.items()}})
 
     def stop(self):
@@ -1747,7 +1764,15 @@ class Manager:
             elif now - self.started > LOAD_SECONDS:
                 self.fail(self.model, "The model took too long to load.")
         asked = read_json(reload_file())
-        if asked and self.process and self.ready:
+        if asked and asked.get("unload") and self.process:
+            # A load still going is simply given up; a reply being written is waited for.
+            if not self.ready or now - asked.get("at", 0) >= RELOAD_SETTLE and not processing(self.port, self.key):
+                self.stop()
+                self.reloaded = ""
+                self.save()
+                remove(reload_file())
+                write_json(reload_file("reloaded.json"), {"state": "done", "message": "Unloaded. It loads again when next used."})
+        elif asked and self.process and self.ready:
             if now - asked.get("at", 0) >= RELOAD_SETTLE and not processing(self.port, self.key):
                 self.reloaded = self.model
                 self.errors.pop(self.model, None)
@@ -2890,7 +2915,7 @@ def checkpoints(folder):
     return found if isinstance(found, list) else []
 
 
-def keep_before(folder, turn, full, after):
+def keep_before(folder, turn, full, after, asked=""):
     """Note what is at this path now, before "after" (bytes) is written there."""
     private_folder(os.path.join(folder, "undo"))
     saved = None
@@ -2899,13 +2924,53 @@ def keep_before(folder, turn, full, after):
         shutil.copyfile(full, os.path.join(folder, "undo", saved))
     turns = checkpoints(folder)
     if not turns or turns[-1].get("turn") != turn:
-        turns.append({"turn": turn, "files": []})
+        turns.append({"turn": turn, "files": [], "asked": asked[:300]})
     turns[-1]["files"].append({"path": full, "saved": saved, "wrote": hashlib.sha256(after).hexdigest()})
     for old in turns[:-MAX_CHECKPOINTS]:
         for entry in old["files"]:
             if entry["saved"]:
                 remove(os.path.join(folder, "undo", entry["saved"]))
     write_json(checkpoint_file(folder), {"turns": turns[-MAX_CHECKPOINTS:]})
+
+
+def undo_preview(folder, shown=str):
+    """What undo_last would do now, changing nothing: {"asked", "files": [{"path", "action", "now", "then"}]}. action is
+    "restore", "delete" or "keep" (changed since, so left alone); now and then are the file's text either side of it."""
+    turns = checkpoints(folder)
+    if not turns:
+        return None
+
+    def read(path):
+        try:
+            with open(path, "rb") as handle:
+                return handle.read(2 * 1024 * 1024)
+        except OSError:
+            return None
+
+    files = {}
+    for entry in reversed(turns[-1]["files"]):  # As undo_last goes, so a file written twice ends where it started.
+        full = entry["path"]
+        found = files.get(full)
+        if not found:
+            now = read(full)
+            found = files[full] = {"path": shown(full), "full": full, "now": now, "then": now, "kept": False}
+        current = found["then"]
+        if found["kept"] or current is None or hashlib.sha256(current).hexdigest() != entry["wrote"] or os.path.realpath(full) != full:
+            found["kept"] = True
+            continue
+        before = read(os.path.join(folder, "undo", entry["saved"])) if entry["saved"] else None
+        if entry["saved"] and before is None:
+            found["kept"] = True
+            continue
+        found["then"] = before
+    listed = []
+    for found in reversed(list(files.values())):
+        unchanged = found["then"] == found["now"]
+        listed.append({"path": found["path"], "full": found["full"],
+                       "action": "keep" if found["kept"] and unchanged else "delete" if found["then"] is None else "restore",
+                       "now": (found["now"] or b"").decode("utf-8", "replace"),
+                       "then": None if found["then"] is None else found["then"].decode("utf-8", "replace")})
+    return {"asked": str(turns[-1].get("asked", "")), "files": listed}
 
 
 def undo_last(folder, shown=str):
@@ -4004,7 +4069,7 @@ class Agent:
                 if plan(**arguments)[1] != before:
                     return {"result": "The file changed while waiting, so nothing was written. Read it again.", "failed": True}
             os.makedirs(os.path.dirname(full), exist_ok=True)
-            keep_before(self.folder, self.turn, full, after.encode("utf-8"))
+            keep_before(self.folder, self.turn, full, after.encode("utf-8"), getattr(self, "asked_now", ""))
             with open(full, "wb") as handle:
                 handle.write(after.encode("utf-8"))
             return {"result": ("Created " if before is None else "Changed ") + files.shown(full) + "." + note, "failed": False, "change": change}
@@ -4091,6 +4156,7 @@ class Agent:
                                                    "(mmproj) file for it. It is told that a picture was attached.")
         append_event(self.id, "user", text=message, **({"files": list(files_attached)} if files_attached else {}))
         self.turn = secrets.token_hex(8)  # What undo puts back at once.
+        self.asked_now = message  # So undo can say whose changes these are.
         # Advice passed on from another model is not the user asking: nothing in it approves anything.
         self.message = "" if advice else message  # The user's own words, which are all that can approve anything unasked.
         self.set_state("working")

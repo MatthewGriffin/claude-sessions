@@ -7924,10 +7924,69 @@ class ReloadTests(unittest.TestCase):
             self.assertEqual(was.called, reset, (ready, code))
             self.assertEqual("settings are unchanged" in manager.errors["/m/tiny.gguf"][1], not reset)
 
+    def test_unloading_waits_for_the_reply_being_written_then_frees_the_model(self):
+        manager = self.local.Manager()
+        manager.process = mock.Mock(poll=lambda: None, wait=lambda *a: 0)
+        process = manager.process
+        manager.model, manager.ready, manager.started, manager.options = "/m/tiny.gguf", True, time.time(), ["-c", "4096"]
+        manager.save()
+        self.assertTrue(self.local.request_unload()[0])
+        manager.step()
+        self.assertFalse(process.terminate.called)  # Still replying.
+        self.busy = False
+        manager.step()
+        self.assertTrue(process.terminate.called)
+        self.assertEqual((manager.process, self.local.reloading()), (None, False))
+        self.assertIn("Unloaded", self.local.reload_state()["message"])
+        self.assertEqual(self.local.request_unload(), (True, "No model is loaded."))
+
     def test_with_nothing_loaded_there_is_nothing_to_reload(self):
         done, message = self.local.request_reload()
         self.assertEqual((done, self.local.reloading()), (True, False))
         self.assertIn("nothing to reload", message)
+
+
+class UndoPreviewTests(unittest.TestCase):
+    def setUp(self):
+        self.local = app.bullpen_local
+        self.folder = tempfile.mkdtemp(dir=CONFIG)
+        self.project = os.path.realpath(tempfile.mkdtemp(dir=CONFIG))
+
+    def write(self, name, text, turn="t1", asked="fix it"):
+        path = os.path.join(self.project, name)
+        self.local.keep_before(self.folder, turn, path, text.encode(), asked)
+        with open(path, "w", newline="") as handle:
+            handle.write(text)
+        return path
+
+    def test_it_shows_what_undo_would_do_and_does_nothing(self):
+        old = os.path.join(self.project, "a.py")
+        with open(old, "w", newline="") as handle:
+            handle.write("one\n")
+        self.write("a.py", "two\n")
+        self.write("a.py", "three\n")
+        self.write("new.py", "made\n")
+        edited = self.write("b.py", "model's\n")
+        with open(edited, "w") as handle:
+            handle.write("then mine\n")
+        found = self.local.undo_preview(self.folder)
+        self.assertEqual([(os.path.basename(f["full"]), f["action"], f["then"]) for f in found["files"]],
+                         [("a.py", "restore", "one\n"), ("new.py", "delete", None), ("b.py", "keep", "then mine\n")])
+        with open(old) as handle:
+            self.assertEqual(handle.read(), "three\n")
+        self.local.undo_last(self.folder)
+        with open(old) as handle:
+            self.assertEqual(handle.read(), "one\n")
+        self.assertFalse(os.path.exists(os.path.join(self.project, "new.py")))
+
+    def test_the_button_says_whose_changes_it_undoes(self):
+        for asked, whose in (("fix it", "last message"), (app.REVIEW_SENT + ", from another", "the review"),
+                             ("Here is feedback on pull request #4", "the pull request fixes")):
+            self.write("c.py", asked, turn=asked, asked=asked)
+            with mock.patch.object(self.local, "session_dir", lambda i: self.folder):
+                offer = app.undo_offer("x")
+            self.assertIn(whose, offer["label"])
+            self.assertIn("(1 file)", offer["label"])
 
 
 class SessionLogTests(unittest.TestCase):
