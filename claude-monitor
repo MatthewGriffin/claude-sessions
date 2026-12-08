@@ -1387,7 +1387,7 @@ class Monitor:
         doing = state.get("state") or "idle"
         pending = list(transcript.pending.values())
         busy = session.get("status") == "busy"
-        now = (pending[-1] if doing == "working" and pending else "" if doing in ("working", "idle", "waiting") else doing.capitalize()) if busy else ""
+        now = (pending[-1] if doing == "working" and pending else "" if doing in ("working", "idle", "waiting") else doing[:1].upper() + doing[1:]) if busy else ""
         asking = state.get("asking") if session.get("status") == "waiting" else None
         question = bool(asking) and asking.get("kind") == "question"
         attention = {"kind": "question" if question else "permission", "message": clean(asking["line"])[:MAX_TEXT], "at": asking["at"],
@@ -11941,10 +11941,7 @@ div.askdetail.diff{flex:1 1 100%;max-height:40vh;overflow:auto;border:1px solid 
 .msg.system a.picture img{max-width:min(320px,100%);max-height:240px;border-radius:4px;display:block;margin-top:2px}
 .msg.system:has(a.picture){max-height:none}
 #newDlg{width:min(560px,calc(100vw - 32px))}
-#phoneDlg{width:min(480px,calc(100vw - 32px))}
-#phoneBody{padding:0 16px 12px}#phoneBody p{margin:8px 0}
-.phoneToggle{display:flex;flex-direction:row;justify-content:flex-start;gap:8px;align-items:center;font-weight:700;margin:12px 0}
-.phoneToggle input{width:auto;margin:0;flex:none}#phoneBtn{padding:0 9px}#phoneBtn svg{display:block}
+#phoneBody p{margin:8px 0}
 #phoneQr{width:min(260px,70vw);margin:8px auto;background:#fff;padding:0}#phoneQr svg{display:block;width:100%;height:auto}
 #phoneUrl{overflow-wrap:anywhere;user-select:all}#phoneErr{color:var(--bad)}#phoneErr:empty{display:none}
 #newForm{padding:16px;display:grid;gap:12px}
@@ -11958,7 +11955,7 @@ textarea{min-height:110px;resize:vertical}
 .row{display:flex;gap:8px;justify-content:flex-end}
 .note{color:var(--dim);font-size:12px;margin:0}
 #toolsDlg{width:min(600px,calc(100vw - 32px))}
-#setDlg{width:min(660px,calc(100vw - 24px));height:min(720px,calc(100vh - 24px))}#setDlg[open]{display:flex;flex-direction:column}
+#setDlg{width:min(760px,calc(100vw - 24px));height:min(720px,calc(100vh - 24px))}#setDlg[open]{display:flex;flex-direction:column}
 #setDlg>.dhead{align-items:center}#setDlg h2{font-size:15px;margin:0}
 #setTabs{display:flex;flex-wrap:wrap;gap:4px;padding:8px 16px;border-bottom:1px solid var(--line)}#setTabs button[aria-selected="true"]{border-color:#7aa2f7;color:var(--text);font-weight:700}
 #setSaid{padding:6px 16px 0}#setSaid:empty{display:none}
@@ -11977,7 +11974,7 @@ label.setCheck{display:flex;gap:8px;align-items:center;color:var(--text);font-si
 .subtools{margin-left:24px;display:grid;gap:2px}
 #mcpText{min-height:260px;font-family:ui-monospace,Consolas,monospace;font-size:12px;white-space:pre;tab-size:2}
 </style></head><body>
-<header><h1>Bullpen</h1><span id="summary">connecting…</span><span id="error"></span><button id="updateApp" class="primary update" hidden><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M8 1.5v8.5M4.5 6.5 8 10l3.5-3.5M2.5 12.5v2h11v-2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg><span></span></button><button id="restartApp" class="primary" title="Loads the new version of this app. Your sessions keep running." hidden>Restart to update</button><button id="devices">Devices</button><button id="phoneBtn" title="Use this app from your phone, on the same Wi-Fi" aria-label="Phone access"><svg viewBox="0 0 16 16" width="14" height="16" aria-hidden="true"><rect x="4" y="1.5" width="8" height="13" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M7 12h2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg></button><button id="settingsBtn">Settings</button><button id="new" class="primary">New session</button></header>
+<header><h1>Bullpen</h1><span id="summary">connecting…</span><span id="error"></span><button id="updateApp" class="primary update" hidden><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M8 1.5v8.5M4.5 6.5 8 10l3.5-3.5M2.5 12.5v2h11v-2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg><span></span></button><button id="restartApp" class="primary" title="Loads the new version of this app. Your sessions keep running." hidden>Restart to update</button><button id="devices">Devices</button><button id="settingsBtn">Settings</button><button id="new" class="primary">New session</button></header>
 <div id="pairBox" role="alert" hidden></div><main id="grid"></main><div id="empty" hidden>No sessions running.</div>
 <section id="previous" aria-labelledby="prevTitle"><div id="prevHead"><h2 id="prevTitle">Previous sessions</h2><button id="prevAll" type="button" hidden>Resume all</button><select id="prevClear" aria-label="Clear old previous sessions" title="Removes older sessions from this list. Their conversations are not deleted." hidden></select><form id="pastForm" role="search"><input id="pastText" type="search" minlength="3" maxlength="200" aria-label="Search past conversations" placeholder="Search past conversations"></form><label title="Keeps a list of sessions that have ended, for example after a restart, so you can bring them back. Turning this off clears the list."><input id="prevRemember" type="checkbox">Remember sessions</label></div><div id="prevErr" role="alert"></div><div id="pastResults"></div><div id="prevList"></div><div id="prevPager" hidden></div></section>
 <dialog id="reviewDlg" aria-labelledby="reviewTitle"><div class="reviewform"><h2 id="reviewTitle">Second opinion</h2><div class="reviewpicks"><label>Reviewer<select id="reviewBy"><option value="claude">Claude</option><option value="copilot">GitHub Copilot</option><option value="local">Local model</option></select></label><label>Model<select id="reviewModel"></select></label><label id="reviewEffortRow">Effort<select id="reviewEffort"><option value="">Default</option><option value="low">Low</option><option value="medium">Medium</option><option value="high">High</option><option value="xhigh">Extra high</option><option value="max">Max</option></select></label></div><p id="reviewAbout"></p><div id="reviewChecks"><p class="note">The reviewer reads a copy of your project to check the work.</p><label>Commands it may run, one a line (empty for none)<textarea id="reviewCommands" rows="3" spellcheck="false"></textarea></label><p class="note">These run the code being reviewed, which an AI wrote, as you: it could read your files or use the network. The copy only protects the project's own files. Allow commands only for code you'd run yourself.</p></div><p id="reviewLeft" class="note" hidden></p><div id="reviewFilesBox" hidden><b id="reviewCount"></b><ul id="reviewFiles"></ul></div><p id="reviewText" role="alert"></p><div class="askbtns"><button type="button" id="reviewClose">Close</button><button type="button" id="reviewGo" class="primary">Review</button></div></div></dialog><dialog id="askDlg" aria-labelledby="askText"><form method="dialog" id="askForm"><p id="askText"></p><div class="askbtns"><button value="no" id="askNo">Cancel</button><button value="yes" id="askYes" class="primary">OK</button></div></form></dialog><dialog id="hist" aria-labelledby="histName"><div class="dhead"><button id="histClose" aria-label="Back to sessions">←<span class="wide"> Sessions</span></button><span id="histProv" class="prov"></span><h2 id="histName"></h2><span id="histModel" title="The model this session is using"></span><span id="histCtx"></span><button id="histMore" type="button" aria-expanded="false" aria-label="More actions" title="More actions">⋯</button><button id="histUpdateApp" class="primary update" hidden><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M8 1.5v8.5M4.5 6.5 8 10l3.5-3.5M2.5 12.5v2h11v-2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg><span></span></button><button id="histRestartApp" class="primary" title="Loads the new version of this app. Your sessions keep running." hidden>Restart to update</button><form id="renameForm" hidden><input id="renameText" aria-label="Session name" maxlength="80" autocomplete="off" placeholder="Leave empty for its original name"><button type="submit" class="primary">Save</button><button type="button" id="renameCancel">Cancel</button></form><button id="histRename">Rename</button><span id="histUsage" class="usage"></span><button id="histRefresh" title="Save progress to the project's notes, clear the chat, then read the notes and carry on">Fresh start</button><button id="histReview" title="Have another model review this branch's changes, as a pull request would show them">Review</button><button id="histFiles" aria-expanded="false">Files changed</button><button id="histTools" hidden title="Switch tools, MCP servers, skills and extensions on or off for this session">Tools</button><button id="histTerm">Open in terminal</button><button id="histAdopt" hidden title="Ends the copy in its own terminal and carries on with the same session here">Move into app</button><button id="histEnd">End session</button><button id="histAllow" hidden title="Same as typing /allow-all: stop asking for permission in this session">Allow all</button><button id="histAuto" hidden title="Same as typing /autopilot: let it keep going without you">Autopilot</button></div><div id="previewHandle" class="resizer" role="separator" aria-orientation="vertical" aria-label="Resize the preview. Double-click to reset." tabindex="0" title="Drag to resize. Double-click to reset." hidden></div><div id="histPage"><div id="histDevices" aria-label="Live preview" hidden><section id="printCtl" aria-label="Printer controls" hidden></section></div><div id="histChat"><div id="histHint"></div><div id="movedBox" role="status" hidden><span id="movedText"></span><button id="movedGo" type="button" class="primary" hidden>Start a session there\u2026</button></div><div id="histBody"></div>
@@ -11991,15 +11988,12 @@ label.setCheck{display:flex;gap:8px;align-items:center;color:var(--text);font-si
 <div id="zoomBox" hidden><p class="note" id="zoomNote">Drag a box over the part of the picture to show. The stream is cropped before it reaches you, so a zoomed picture keeps the camera's full detail.</p><div id="zoomArea"><img id="zoomImg" alt="The camera's whole view"><div id="zoomSel" hidden></div></div><div id="zoomBtns"><button type="button" id="zoomSave" class="primary">Save zoom</button><button type="button" id="zoomFull">Full view</button><button type="button" id="zoomCancel">Cancel</button></div></div></section></dialog>
 <dialog id="picDlg" aria-label="Picture"><div id="picBar"><span id="picName"></span><a id="picSave" download>Save</a><button id="picClose" type="button">Close</button></div><div id="picBox"><img id="picImg" alt=""></div></dialog>
 <dialog id="viewDlg" aria-labelledby="viewName"><div class="dhead"><h2 id="viewName"></h2><button id="viewClose">Close</button></div><div id="viewInfo"></div><img id="viewImg" alt="Live screen of the device"></dialog>
-<dialog id="phoneDlg" aria-labelledby="phoneTitle"><div class="dhead"><h2 id="phoneTitle">Phone access</h2><button id="phoneClose" style="margin-left:auto">Close</button></div><div id="phoneBody">
-<p>Use this app from your phone while it's on the same Wi-Fi as this computer, including taking photos for Claude with its camera.</p>
-<label class="phoneToggle"><input id="phoneOn" type="checkbox"> Let my phone connect</label>
+<dialog id="toolsDlg" aria-labelledby="toolsTitle"><div class="dlgbody"><h2 id="toolsTitle">Tools for this session</h2><p id="toolsNote" class="note"></p><div id="toolsBox"></div><p id="toolsSaid" class="note" role="status"></p><div class="row"><button type="button" id="toolsCancel">Close</button><button type="button" id="toolsApply" class="primary">Apply</button></div></div></dialog>
+<dialog id="setDlg" aria-labelledby="setTitle"><div class="dhead"><h2 id="setTitle">Settings</h2><span class="note">Changes save as you make them.</span><button type="button" id="setClose" style="margin-left:auto">Close</button></div><div id="setTabs" role="tablist" aria-label="Settings"><button type="button" role="tab" data-tab="general">General</button><button type="button" role="tab" data-tab="sessions">New sessions</button><button type="button" role="tab" data-tab="local">Local models</button><button type="button" role="tab" data-tab="mcp">MCP servers</button><button type="button" role="tab" data-tab="sharing">Model sharing</button><button type="button" role="tab" data-tab="phone">Phone access</button></div><p id="setSaid" class="note" role="status"></p><section class="setPane" data-pane="general" aria-label="General" hidden><label class="setCheck"><input type="checkbox" data-set="autostart"> Start Bullpen when I sign in to this computer</label><p class="note">It starts without its window, as an icon by the clock. Sessions that were running before a restart aren’t resumed by this.</p><label class="setCheck"><input type="checkbox" data-set="notify"> Desktop notifications when a Claude session needs you or finishes</label><label class="setCheck"><input type="checkbox" data-set="narrate"> Ask Claude and Copilot to give a reason with every tool call</label><p class="note">Applies to sessions started or resumed from now on. Local models always give one.</p><label>Who explains permission prompts<select id="setExplain"></select></label></section><section class="setPane" data-pane="sessions" aria-label="New sessions" hidden><p class="note">What New session starts with. “Last used” follows what you picked last time.</p><label>Program<select data-set="program"><option value="">Last used</option><option value="claude">Claude Code</option><option value="copilot">GitHub Copilot CLI</option><option value="local">Local model</option></select></label><label>Claude model<select data-set="claudeModel"></select></label><label>Claude permissions<select data-set="claudeMode"></select></label><label>Copilot model<select data-set="copilotModel"></select></label><label>Copilot effort<select data-set="copilotEffort"></select></label><label>Copilot permissions<select data-set="copilotMode"></select></label><label>Local model<select data-set="localModel"></select></label><label>Local model permissions<select data-set="localMode"></select></label></section><section class="setPane" data-pane="local" aria-label="Local models" hidden><h3>llama.cpp</h3><p class="note">For every local model. Empty means automatic.</p><div id="newLlamaFields"></div><h3>Tools and the web</h3><label>Times it can use tools for one message<input type="number" data-set="rounds" min="10" max="1000" placeholder="100"></label><label class="setCheck"><input type="checkbox" data-set="web"> Let local models open web pages and search</label><label>Your SearXNG server, for web search<input data-set="searchUrl" autocomplete="off" placeholder="Empty: no web search"></label></section><section class="setPane" data-pane="mcp" aria-label="MCP servers" hidden><p class="note">Claude Code, Copilot and local models are all given these, as well as the ones each program has already. Each needs a “command” (with “args” and “env”) or a “url” (with “headers”). If one needs you to sign in, local models use the Sign in button beside it under Tools. A server’s command runs on this computer, so only add ones you trust.</p><textarea id="mcpText" spellcheck="false" aria-label="MCP servers, as JSON"></textarea><p id="mcpSaid" class="note" role="status"></p><div class="row"><button type="button" data-import="copilot">Add Copilot’s</button><button type="button" data-import="claude">Add Claude Code’s</button></div></section><section class="setPane" data-pane="sharing" aria-label="Model sharing" hidden><p class="note">Share this computer's models, or use another's. Only the model runs on the other computer: files and commands stay where the session is. What's sent isn't encrypted, so only do this on a network you trust.</p><p id="shareText" class="note"></p><button type="button" id="findModels">Find computers sharing models</button><div id="foundModels"></div><p id="pairText" class="note" role="status"></p><label class="setCheck"><input type="checkbox" id="shareToggle"> Share this computer’s models</label> <div id="peers"></div><details><summary>Enter an address or key by hand</summary><button type="button" id="pairByAddress">Pair with the address below</button><label>Another computer's address<input id="remoteAddress" autocomplete="off" placeholder="192.168.1.10:8790"></label><label>Its key<input id="remoteKey" type="password" autocomplete="off"></label><button type="button" id="remoteUse">Use its models</button></details><button type="button" id="remoteOff" hidden>Stop using them</button><p id="remoteText" class="note" role="status"></p></section><section class="setPane" data-pane="phone" aria-label="Phone access" hidden><div id="phoneBody"><p>Use this app from your phone while it's on the same Wi-Fi as this computer, including taking photos for Claude with its camera.</p>
+<label class="setCheck"><input id="phoneOn" type="checkbox"> Let my phone connect</label>
 <div id="phoneLink" hidden><div id="phoneQr" role="img" aria-label="QR code with the link for your phone"></div><p>Scan this with your phone's camera. It stays signed in afterwards.</p><p class="note">Or type: <code id="phoneUrl"></code></p><button id="phoneRenew" type="button">Make a new link</button> <span class="note">Signs out every phone using the current one.</span></div>
 <p id="phoneErr" role="alert"></p>
-<p class="note">Anyone on your network who gets this link can control your sessions, so only share it with your own devices. The connection isn't encrypted, so use it on your home Wi-Fi, not public Wi-Fi. Turning this off stops the app listening on the network.</p>
-</div></dialog>
-<dialog id="toolsDlg" aria-labelledby="toolsTitle"><div class="dlgbody"><h2 id="toolsTitle">Tools for this session</h2><p id="toolsNote" class="note"></p><div id="toolsBox"></div><p id="toolsSaid" class="note" role="status"></p><div class="row"><button type="button" id="toolsCancel">Close</button><button type="button" id="toolsApply" class="primary">Apply</button></div></div></dialog>
-<dialog id="setDlg" aria-labelledby="setTitle"><div class="dhead"><h2 id="setTitle">Settings</h2><button type="button" id="setClose" style="margin-left:auto">Close</button></div><div id="setTabs" role="tablist" aria-label="Settings"><button type="button" role="tab" data-tab="general">General</button><button type="button" role="tab" data-tab="sessions">New sessions</button><button type="button" role="tab" data-tab="local">Local models</button><button type="button" role="tab" data-tab="mcp">MCP servers</button><button type="button" role="tab" data-tab="sharing">Model sharing</button></div><p id="setSaid" class="note" role="status"></p><section class="setPane" data-pane="general" aria-label="General" hidden><label class="setCheck"><input type="checkbox" data-set="autostart"> Start Bullpen when I sign in to this computer</label><p class="note">It starts without its window, as an icon by the clock. Sessions that were running before a restart aren’t resumed by this.</p><label class="setCheck"><input type="checkbox" data-set="notify"> Desktop notifications when a Claude session needs you or finishes</label><label class="setCheck"><input type="checkbox" data-set="narrate"> Ask Claude and Copilot to give a reason with every tool call</label><p class="note">Applies to sessions started or resumed from now on. Local models always give one.</p><label>Who explains permission prompts<select id="setExplain"></select></label><div><button type="button" id="setPhone">Phone access…</button></div></section><section class="setPane" data-pane="sessions" aria-label="New sessions" hidden><p class="note">What New session starts with. “Last used” follows what you picked last time.</p><label>Program<select data-set="program"><option value="">Last used</option><option value="claude">Claude Code</option><option value="copilot">GitHub Copilot CLI</option><option value="local">Local model</option></select></label><label>Claude model<select data-set="claudeModel"></select></label><label>Claude permissions<select data-set="claudeMode"></select></label><label>Copilot model<select data-set="copilotModel"></select></label><label>Copilot effort<select data-set="copilotEffort"></select></label><label>Copilot permissions<select data-set="copilotMode"></select></label><label>Local model<select data-set="localModel"></select></label><label>Local model permissions<select data-set="localMode"></select></label></section><section class="setPane" data-pane="local" aria-label="Local models" hidden><h3>llama.cpp</h3><p class="note">For every local model. Empty means automatic.</p><div id="newLlamaFields"></div><div><button type="button" id="newLlamaSave">Save llama.cpp settings</button> <span id="newLlamaSaid" class="note"></span></div><h3>Tools and the web</h3><label>Times it can use tools for one message<input type="number" data-set="rounds" min="10" max="1000" placeholder="100"></label><label class="setCheck"><input type="checkbox" data-set="web"> Let local models open web pages and search</label><label>Your SearXNG server, for web search<input data-set="searchUrl" autocomplete="off" placeholder="Empty: no web search"></label></section><section class="setPane" data-pane="mcp" aria-label="MCP servers" hidden><p class="note">Claude Code, Copilot and local models are all given these, as well as the ones each program has already. Each needs a “command” (with “args” and “env”) or a “url” (with “headers”). If one needs you to sign in, local models use the Sign in button beside it under Tools. A server’s command runs on this computer, so only add ones you trust.</p><textarea id="mcpText" spellcheck="false" aria-label="MCP servers, as JSON"></textarea><p id="mcpSaid" class="note" role="status"></p><div class="row"><button type="button" data-import="copilot">Add Copilot’s</button><button type="button" data-import="claude">Add Claude Code’s</button><button type="button" id="mcpSave" class="primary">Save</button></div></section><section class="setPane" data-pane="sharing" aria-label="Model sharing" hidden><p class="note">Share this computer's models, or use another's. Only the model runs on the other computer: files and commands stay where the session is. What's sent isn't encrypted, so only do this on a network you trust.</p><p id="shareText" class="note"></p><button type="button" id="findModels">Find computers sharing models</button><div id="foundModels"></div><p id="pairText" class="note" role="status"></p><button type="button" id="shareToggle">Share this computer's models</button> <div id="peers"></div><details><summary>Enter an address or key by hand</summary><button type="button" id="pairByAddress">Pair with the address below</button><label>Another computer's address<input id="remoteAddress" autocomplete="off" placeholder="192.168.1.10:8790"></label><label>Its key<input id="remoteKey" type="password" autocomplete="off"></label><button type="button" id="remoteUse">Use its models</button></details><button type="button" id="remoteOff" hidden>Stop using them</button><p id="remoteText" class="note" role="status"></p></section></dialog>
+<p class="note">Anyone on your network who gets this link can control your sessions, so only share it with your own devices. The connection isn't encrypted, so use it on your home Wi-Fi, not public Wi-Fi. Turning this off stops the app listening on the network.</p></div></section></dialog>
 <dialog id="newDlg" aria-labelledby="newTitle"><form id="newForm"><h2 id="newTitle">New session</h2>
 <label>Program<select id="newProg"><option value="claude">Claude Code</option><option value="copilot">GitHub Copilot CLI</option><option value="local">Local model</option></select></label>
 <div id="newLocalBox" hidden><label>Model<select id="newLocalModel"></select></label>
@@ -14626,7 +14620,6 @@ function qrSvg(text){
 
 // Phone access: only offered on this computer. A phone's own page doesn't show the button.
 const onPhoneLink=!['127.0.0.1','localhost'].includes(location.hostname);
-$('phoneBtn').hidden=onPhoneLink;
 // Settings change this computer, so only this computer is offered them.
 $('settingsBtn').hidden=onPhoneLink;for(const b of document.querySelectorAll('.toSettings'))b.hidden=onPhoneLink;
 function showPhone(state){
@@ -14645,8 +14638,6 @@ async function phoneAction(action){
  if(d.error)$('phoneErr').textContent=d.error;
  await loadPhone();
 }
-$('phoneBtn').addEventListener('click',()=>{$('phoneDlg').showModal();loadPhone()});
-$('phoneClose').addEventListener('click',()=>$('phoneDlg').close());
 $('phoneOn').addEventListener('change',()=>phoneAction($('phoneOn').checked?'on':'off'));
 $('phoneRenew').addEventListener('click',async()=>{if(await ask('Make a new link? Phones using the current one will need to scan the new code.',{yes:'Make a new link'}))phoneAction('renew')});
 $('replyAttach').addEventListener('click',()=>$('replyFile').click());
@@ -14879,11 +14870,11 @@ $('toolsApply').addEventListener('click',async()=>{
  $('toolsSaid').textContent=d.error||d.message;$('toolsApply').disabled=false;
  refresh();
 });
-let mcpSaved=null;
+let mcpSaved=null,mcpLoaded='',mcpRefused=null;
 async function loadMcp(){
  $('mcpSaid').textContent='';
  const d=await post('mcp',{action:'get'});
- $('mcpText').value=d.error?'':d.message;$('mcpSaid').textContent=d.error||'';
+ $('mcpText').value=mcpLoaded=d.error?'':d.message;$('mcpSaid').textContent=d.error||'';mcpRefused=null;
 }
 function editMcp(saved){mcpSaved=saved;openSettings('mcp')}
 async function changeMcp(body){
@@ -14891,10 +14882,28 @@ async function changeMcp(body){
  $('mcpSaid').textContent=d.error||d.message;
  if(d.error)return;
  const now=await post('mcp',{action:'get'});
- if(!now.error)$('mcpText').value=now.message;
+ if(!now.error)$('mcpText').value=mcpLoaded=now.message;
  mcpSaved?.();
 }
-$('mcpSave').addEventListener('click',()=>changeMcp({action:'save',text:$('mcpText').value}));
+let mcpSaving=null;
+function saveMcp(){
+ const text=$('mcpText').value;
+ if(mcpSaving||text===mcpLoaded)return mcpSaving||Promise.resolve(true);
+ return mcpSaving=(async()=>{
+  const d=await post('mcp',{action:'save',text});
+  $('mcpSaid').textContent=d.error?'Not saved: '+d.error+' Closing Settings now discards the change.':d.message;
+  if(!d.error){mcpLoaded=text;mcpRefused=null;mcpSaved?.()}else mcpRefused=text;
+  mcpSaving=null;
+  return !d.error;
+ })();
+}
+$('mcpText').addEventListener('change',saveMcp);
+async function closeSettings(){
+ const refusedBefore=mcpRefused!==null&&mcpRefused===$('mcpText').value;
+ // Closing again with the same text that couldn't be saved gives it up.
+ if(!refusedBefore&&!await saveMcp()){selectSetTab('mcp');return}
+ $('setDlg').close();
+}
 for(const b of $('setDlg').querySelectorAll('[data-import]'))b.addEventListener('click',()=>changeMcp({action:'import',source:b.dataset.import}));
 // ---- Settings. Each control saves as it's changed; the parts moved here from elsewhere keep their own buttons.
 let setValues={};
@@ -14921,7 +14930,8 @@ async function openSettings(tab){
  for(const p of ['claude','copilot','local'])fillChoices(field(p+'Mode'),[...last,...NEW_MODES[p]]);
  fillChoices($('setExplain'),[...$('explainBy').options].map(o=>[o.value,o.textContent]));
  fillChoices(field('copilotEffort'),[...$('newCopilotEffort').options].map(o=>[o.value,o.textContent]));
- loadMcp();
+ loadMcp();loadPhone();
+ $('newLlamaFields').replaceChildren();
  await loadFolders();  // Also brings Copilot's list of models.
  fillChoices(field('copilotModel'),[...last,...[...$('newCopilotModel').options].filter(o=>o.value&&o.value!=='other').map(o=>[o.value,o.textContent])]);
  await loadLocal();
@@ -14944,10 +14954,10 @@ $('setExplain').addEventListener('change',async()=>{
 for(const b of $('setTabs').children)b.addEventListener('click',()=>selectSetTab(b.dataset.tab));
 for(const b of document.querySelectorAll('.toSettings'))b.addEventListener('click',()=>openSettings(b.dataset.tab));
 $('settingsBtn').addEventListener('click',()=>{mcpSaved=null;openSettings()});
-$('setClose').addEventListener('click',()=>$('setDlg').close());
+$('setClose').addEventListener('click',closeSettings);
+$('setDlg').addEventListener('cancel',e=>{e.preventDefault();closeSettings()});
 // What was changed here is picked up by whatever is open underneath.
 $('setDlg').addEventListener('close',()=>{clearTimeout(localTimer);if($('newDlg').open&&$('newProg').value==='local')loadLocal()});
-$('setPhone').addEventListener('click',()=>{$('setDlg').close();$('phoneBtn').click()});
 let localTimer=0;
 // The model files on this computer, and whether llama.cpp, which runs them, is there yet.
 async function loadLocal(){
@@ -14980,28 +14990,33 @@ async function loadLocal(){
 function showNetwork(d){
  const s=d.share,r=d.remote;
  $('shareText').textContent=s.on?'Shared. On the other computer press Find computers. If it isn\u2019t found, pair by address: '+(s.address||'(no network found)')+'. Its request appears at the top of this window.':'Not shared.';
- $('shareToggle').textContent=s.on?'Stop sharing':'Share this computer\u2019s models';
- $('shareToggle').dataset.action=s.on?'off':'on';
+ $('shareToggle').checked=s.on;
  const peers=s.peers||[],when=at=>at?new Date(at*1000).toLocaleString([],{dateStyle:'medium',timeStyle:'short'}):'never';
  const rows=[el('h3','',null,'Computers allowed'),el('p','note',null,'Once allowed, a computer connects again without asking, until you revoke it here.')];
  for(const c of peers){
   const row=el('div','peer'),about=el('div','',row,c.name+' ('+c.address+')');
   el('div','note',about,'Allowed '+when(c.at)+' \u00b7 last connected '+when(c.seen));
   const b=el('button','',row,'Revoke');b.type='button';
-  b.addEventListener('click',()=>netPost('/api/sessions/share-models',{action:'revoke',id:c.id}));
+  b.addEventListener('click',()=>revoke({action:'revoke',id:c.id},'Revoked: '+c.name+' has to be allowed again.'));
   rows.push(row);
  }
- if(s.on){
+ if(s.on&&s.shared){
   // Whoever has the one shared key can't be told apart, so they're revoked together.
   const row=el('div','peer'),about=el('div','',row,'Anyone with the shared key');
-  el('div','note',about,'Computers paired before this update, or given the key by hand. Revoking makes a new key.');
+  el('div','note',about,'Computers paired before v0.1.166, or given the key by hand. '+(s.shared.seen?'Last used by '+s.shared.address+', '+when(s.shared.seen)+'.':'No use of it seen yet.'));
   const b=el('button','',row,'Revoke');b.type='button';
-  b.addEventListener('click',()=>netPost('/api/sessions/share-models',{action:'renew'}));
+  b.addEventListener('click',()=>revoke({action:'renew'},'Revoked: the shared key has been replaced.'));
   rows.push(row);
  }
  $('peers').replaceChildren(...rows);
  $('remoteOff').hidden=!r.host;
  if(r.host&&!$('remoteAddress').value)$('remoteAddress').value=r.host+':'+r.port;
+}
+// Said at the top of Settings, where it's seen: a row going is easy to miss.
+async function revoke(body,done){
+ const d=await post('share-models',body);
+ $('setSaid').textContent=d.error||done;
+ loadLocal();
 }
 async function netPost(path,body){
  const r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
@@ -15035,11 +15050,11 @@ $('findModels').addEventListener('click',async()=>{
  }));
 });
 $('pairByAddress').addEventListener('click',()=>pairWith($('remoteAddress').value,$('remoteAddress').value));
-$('shareToggle').addEventListener('click',()=>netPost('/api/sessions/share-models',{action:$('shareToggle').dataset.action}));
+$('shareToggle').addEventListener('change',()=>netPost('/api/sessions/share-models',{action:$('shareToggle').checked?'on':'off'}));
 $('remoteUse').addEventListener('click',()=>netPost('/api/sessions/remote-models',{address:$('remoteAddress').value,key:$('remoteKey').value}));
 $('remoteOff').addEventListener('click',()=>netPost('/api/sessions/remote-models',{address:'off',key:''}));
 $('newLocalModel').addEventListener('change',()=>loadLocal());
-// Filled once, so that looking again doesn't undo what's being typed. Empty means llama.cpp decides.
+// Filled once each time Settings opens, so that looking again doesn't undo what's being typed. Empty means llama.cpp decides.
 function showLlama(settings){
  const box=$('newLlamaFields');
  if(box.children.length)return;
@@ -15049,13 +15064,12 @@ function showLlama(settings){
   if(s.choices){for(const c of ['',...s.choices]){const o=el('option','',input,c||'auto');o.value=c}}
   else{input.type='number';input.min=s.min;input.max=s.max;if(s.step)input.step=s.step;input.placeholder='auto'}
   input.value=s.value===null?'':s.value;
+  input.addEventListener('change',async()=>{
+   const d=await post('llama-settings',{values:{[s.key]:input.value.trim()}});
+   $('setSaid').textContent=d.error||d.message||'Saved.';
+  });
  }
 }
-$('newLlamaSave').addEventListener('click',async()=>{
- const values={};for(const i of $('newLlamaFields').querySelectorAll('input,select'))values[i.dataset.key]=i.value.trim();
- const d=await post('llama-settings',{values});
- $('newLlamaSaid').textContent=d.error||d.message||'Saved.';
-});
 $('newModelDownload').addEventListener('click',async()=>{$('newErr').textContent='';const d=await post('local-model',{});if(d.error)$('newErr').textContent=d.error;loadLocal()});
 $('newEngineGet').addEventListener('click',async()=>{$('newErr').textContent='';const d=await post('local-install',{});if(d.error)$('newErr').textContent=d.error;loadLocal()});
 $('newProg').addEventListener('change',setProgram);

@@ -7317,7 +7317,11 @@ class SharedModelTests(unittest.TestCase):
         with open(self.local.SETTINGS_FILE) as handle:
             self.assertEqual(json.load(handle)["share"], json.loads(before)["share"])  # Connecting changes no setting.
         self.assertIn("seen", self.local.share_state()["peers"][0])
+        self.assertEqual(self.local.share_state()["shared"], None)  # Turned on here, and nothing has had the key.
+        self.assertTrue(self.local.set_remote(address, old)[0])
+        self.assertEqual(self.local.share_state()["shared"]["address"], "127.0.0.1")
         self.local.save_share("renew")
+        self.assertEqual(self.local.share_state()["shared"], None)  # Revoked, so no longer listed.
         self.assertIn("refused", self.local.set_remote(address, old)[1])
         self.assertTrue(self.local.set_remote(address, own)[0])
 
@@ -7329,6 +7333,50 @@ class SharedModelTests(unittest.TestCase):
             status, reply = self.local.share_request(address, "POST", "/pair", {"secret": "s" * 24, "name": name, **extra})
             self.assertEqual((status, reply["known"]), (200, False))
         self.assertEqual(len(self.local.pending_pairings()), 3)
+
+    def test_the_asking_computer_is_told_while_the_model_loads(self):
+        class Fake(self.local.http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers["Content-Length"]))
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                self.wfile.write(b'data: {"choices":[{"delta":{"content":"hello"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n')
+
+        fake = self.local.http.server.ThreadingHTTPServer(("127.0.0.1", 0), Fake)
+        threading.Thread(target=fake.serve_forever, daemon=True).start()
+        self.addCleanup(fake.server_close)
+        self.addCleanup(fake.shutdown)
+        folder = os.path.dirname(self.local.SETTINGS_FILE)
+        for name, value in (("SERVER_FILE", os.path.join(folder, "server.json")), ("LEASES", os.path.join(folder, "leases")),
+                            ("healthy", lambda port, key: True), ("ensure_manager", lambda: None)):
+            patcher = mock.patch.object(self.local, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        state = {"ready": True, "model": "/m/tiny.gguf", "port": fake.server_address[1], "key": "inner", "context": 4096}
+        # Not loaded yet, as far as the sharer can tell, until a moment later.
+        loaded = threading.Timer(1, lambda: self.local.write_json(self.local.SERVER_FILE, {**state, "beat": time.time()}))
+        loaded.start()
+        self.addCleanup(loaded.cancel)
+        self.local.save_share("on")
+        self.assertTrue(self.local.set_remote(f"127.0.0.1:{self.port}", self.local.share_settings()["key"])[0])
+        agent = self.local.Agent.__new__(self.local.Agent)
+        agent.__dict__.update(id="x", folder=folder, mode="read", context_limit=100, about={"model": "remote:tiny"})
+        said = []
+        agent.check_stop = lambda: None
+        agent.set_state = said.append
+        text = agent.ask([{"role": "user", "content": "hi"}], tools=False, shown_live=False)[0]
+        self.assertEqual(text, "hello")
+        self.assertEqual(said, ["waiting for 127.0.0.1", "127.0.0.1 is loading the model", "127.0.0.1 is reading the conversation",
+                                "working"])
+        # The size it's loaded with there is taken up, whether or not the reply had to wait for it.
+        self.assertEqual((agent.context_limit, self.local.remote_settings()["context"]), (4096, 4096))
+        self.local.write_json(self.local.SERVER_FILE, {**state, "context": 128000, "beat": time.time()})
+        agent.ask([{"role": "user", "content": "hi"}], tools=False, shown_live=False)
+        self.assertEqual((agent.context_limit, self.local.remote_settings()["context"]), (128000, 128000))
 
     def test_a_reply_is_asked_for_from_here_and_relayed_back(self):
         got = {}

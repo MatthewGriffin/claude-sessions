@@ -467,7 +467,8 @@ def share_settings():
     saved = (read_json(SETTINGS_FILE, {}) or {}).get("share")
     saved = saved if isinstance(saved, dict) else {}
     peers = [p for p in saved.get("peers") or [] if isinstance(p, dict) and {"id", "hash"} <= set(p)]
-    return {"on": saved.get("on") is True and bool(saved.get("key")), "key": str(saved.get("key") or ""), "peers": peers}
+    return {"on": saved.get("on") is True and bool(saved.get("key")), "key": str(saved.get("key") or ""), "peers": peers,
+            "unused": saved.get("unused") is True}  # A shared key nothing has been given, so there is nothing to revoke.
 
 
 peers_lock = threading.RLock()  # Two requests at once mustn't each write over what the other saved.
@@ -536,7 +537,12 @@ def save_share(action):
     with peers_lock:
         share = share_settings()
         key = secrets.token_urlsafe(24) if action == "renew" or not share["key"] else share["key"]
-        write_share({"on": action == "on" or (action == "renew" and share["on"]), "key": key, "peers": share["peers"]})
+        write_share({"on": action == "on" or (action == "renew" and share["on"]), "key": key, "peers": share["peers"],
+                     "unused": key != share["key"] or share["unused"]})
+        if key != share["key"]:
+            seen = read_json(seen_file(), {}) or {}
+            if seen.pop("shared", None):
+                write_json(seen_file(), seen)
 
 
 # Pairing, so that no key is typed: the other computer asks, both show the same code, and the user allows it here.
@@ -677,6 +683,7 @@ class ShareHandler(http.server.BaseHTTPRequestHandler):
         address = ipaddress.ip_address(self.client_address[0])
         if share["on"] and (address.is_private or address.is_loopback) and sent.startswith("Bearer "):
             if hmac.compare_digest(sent.encode("utf-8", "replace"), ("Bearer " + share["key"]).encode()):
+                peer_seen("shared", self.client_address[0])
                 return True
             peer = find_peer(sent[len("Bearer "):])
             if peer:
@@ -768,6 +775,22 @@ class ShareHandler(http.server.BaseHTTPRequestHandler):
                 want()
 
         connection = None
+        # Asked for by computers that can show it: the reply is then started early, with notes on the wait in it.
+        progress, started, told = self.headers.get("X-Progress") == "1", False, 0
+
+        def tell(value):
+            nonlocal started
+            if not started:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                started = True
+            self.wfile.write(f"data: {json.dumps(value)}\n\n".encode())
+            self.wfile.flush()
+
+        def fail(message):
+            tell({"error": message}) if started else self.answer(503, {"error": message})
+
         try:
             private_folder(LEASES)
             want()
@@ -778,13 +801,17 @@ class ShareHandler(http.server.BaseHTTPRequestHandler):
                 if fresh(state):
                     error = (state.get("errors") or {}).get(model)
                     if error and error.get("at", 0) >= since:
-                        self.answer(503, {"error": error.get("message")})
+                        fail(error.get("message"))
                         return
                     if state.get("ready") and state.get("model") == model and healthy(state["port"], state["key"]):
                         break
                 if time.time() - since > LOAD_SECONDS:
-                    self.answer(503, {"error": "The model didn't become ready in time."})
+                    fail("The model didn't become ready in time.")
                     return
+                if progress and time.time() - told >= 2:
+                    told = time.time()
+                    other = fresh(state) and state.get("ready") and state.get("model") not in ("", None, model)
+                    tell({"bullpen": "waiting for another session's model" if other else "loading the model"})
                 if time.time() - checked > 3:
                     checked = time.time()
                     ensure_manager()
@@ -793,10 +820,16 @@ class ShareHandler(http.server.BaseHTTPRequestHandler):
             connection.request("POST", "/v1/chat/completions", body,
                                {"Content-Type": "application/json", "Authorization": "Bearer " + state["key"]})
             response = connection.getresponse()
-            self.send_response(response.status)
-            self.send_header("Content-Type", response.headers.get("Content-Type", "application/json"))
-            self.send_header("X-Context", str(state.get("context") or 0))
-            self.end_headers()  # No length: the reply ends when the connection does.
+            if not started:
+                self.send_response(response.status)
+                self.send_header("Content-Type", response.headers.get("Content-Type", "application/json"))
+                self.send_header("X-Context", str(state.get("context") or 0))
+                self.end_headers()  # No length: the reply ends when the connection does.
+            elif response.status != 200:  # Too late for the status line, so it goes in the stream.
+                tell({"error": response.read(4000).decode("utf-8", "replace"), "status": response.status})
+                return
+            else:
+                tell({"bullpen": "reading the conversation", "context": state.get("context") or 0})
             for piece in iter(response.readline, b""):
                 self.wfile.write(piece)
                 self.wfile.flush()
@@ -1447,8 +1480,12 @@ def share_state():
     with contextlib.suppress(OSError), socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
         probe.connect(("192.0.2.1", 9))  # Sends nothing: it only picks the address traffic would leave from.
         address = probe.getsockname()[0]
+    seen = read_json(seen_file(), {}) or {}
+    # None once the shared key has been replaced and nothing has used the new one: there's no approval left to list.
+    shared = seen.get("shared") or (None if share["unused"] else {})
     return {"on": share["on"], "key": share["key"] if share["on"] else "", "address": f"{address}:{SHARE_PORT}" if address else "",
-            "peers": [{**{k: p.get(k) for k in ("id", "name", "address", "at")}, **((read_json(seen_file(), {}) or {}).get(p["id"]) or {})}
+            "shared": shared,
+            "peers": [{**{k: p.get(k) for k in ("id", "name", "address", "at")}, **(seen.get(p["id"]) or {})}
                       for p in share["peers"]]}
 
 
@@ -3073,7 +3110,9 @@ class Agent:
         self.started = time.time()
         self.state = "idle"
         self.context = 0
-        self.context_limit = settings()["context"]
+        # Another computer's model has that computer's context size, not this one's.
+        away = str(self.about.get("model", "")).startswith(REMOTE) and remote_settings().get("context")
+        self.context_limit = away or settings()["context"]
         self.stop_turn = threading.Event()
         self.turn = ""
         self.ending = threading.Event()
@@ -3197,6 +3236,22 @@ class Agent:
                 raise ModelError("The model didn't become ready in time.")
             time.sleep(POLL_SECONDS)
 
+    def learn_context(self, value):
+        """Take up the context size the sharing computer says its model is loaded with, and remember it, so a change
+        there doesn't need this computer to connect again."""
+        try:
+            size = int(value)
+        except (TypeError, ValueError):
+            return
+        if not 1024 <= size <= 10_000_000:
+            return
+        self.context_limit = size
+        saved = read_json(SETTINGS_FILE, {}) or {}
+        remote = saved.get("remote")
+        if isinstance(remote, dict) and remote.get("context") != size:
+            remote["context"] = size
+            write_json(SETTINGS_FILE, saved)
+
     def compact(self):
         """Replace the conversation so far with the model's own notes on it, to make room."""
         events = read_events(events_path(self.id))
@@ -3217,7 +3272,8 @@ class Agent:
     def ask(self, messages, tools=True, shown_live=True):
         """One reply from the model, as (text, calls, usage). What's written shows while it's being written."""
         server = self.server()
-        self.set_state("working")
+        away = server.get("host")  # Another computer's model, whose loading and reading happen out of sight here.
+        self.set_state(f"waiting for {away}" if away else "working")
         offered = {"tools": self.offered()} if tools else {}
         messages = with_pictures(messages, can_see(self.about["model"]))
         body = json.dumps({"messages": messages, **offered, **reply_options(), "stream": True,
@@ -3229,15 +3285,21 @@ class Agent:
         try:
             self.check_stop()
             connection.request("POST", server.get("path", "/v1/chat/completions"), body,
-                               {"Content-Type": "application/json", "Authorization": "Bearer " + server["key"]})
+                               {"Content-Type": "application/json", "Authorization": "Bearer " + server["key"],
+                                **({"X-Progress": "1"} if away else {})})
             self.sock = connection.sock  # Kept here: the connection lets go of it once a reply that ends it starts.
             response = connection.getresponse()
+            if away:
+                self.learn_context(response.getheader("X-Context"))
             if response.status != 200:
                 problem = response.read(4000).decode("utf-8", "replace")
                 if re.search(r"context|n_ctx|too long|too large", problem, re.I):
                     raise Full
+                if away and response.status == 401:
+                    raise ModelError(f"{away} no longer allows this computer, or has stopped sharing. Connect again under "
+                                     "Settings, Model sharing.")
                 raise ModelError(f"The model's server refused the request (HTTP {response.status}): {problem[:300]}")
-            done = False
+            done, replying = False, False
             for line in iter(response.readline, b""):
                 self.check_stop()
                 if not line.startswith(b"data:"):
@@ -3247,11 +3309,21 @@ class Agent:
                     done = True
                     break
                 piece = json.loads(data)
+                if away and isinstance(piece.get("bullpen"), str):
+                    self.learn_context(piece.get("context"))
+                    self.set_state(f"{away} is {piece['bullpen'][:80]}" if not piece["bullpen"].startswith("waiting")
+                                   else f"{away} is busy: {piece['bullpen'][:80]}")
+                    continue
                 if piece.get("error"):
+                    if piece.get("status") and re.search(r"context|n_ctx|too long|too large", str(piece["error"]), re.I):
+                        raise Full
                     raise ModelError(f"The model's server failed: {str(piece['error'])[:300]}")
                 usage = piece.get("usage") or usage
                 for choice in piece.get("choices") or []:
                     delta = choice.get("delta") or {}
+                    if away and not replying:
+                        replying = True
+                        self.set_state("working")
                     finish = choice.get("finish_reason") or finish
                     if delta.get("reasoning_content"):
                         thought.append(delta["reasoning_content"])
@@ -3271,6 +3343,8 @@ class Agent:
                 raise ModelError("Lost the model's server: it stopped part way through its reply.")
         except (OSError, http.client.HTTPException, ValueError) as exc:
             self.check_stop()  # Dropping the connection to stop looks like a failure.
+            if away:
+                raise ModelError(f"Lost contact with {away}: {exc}. Check it's on, with Bullpen running and sharing.") from None
             raise ModelError(f"Lost the model's server: {exc}") from None
         finally:
             self.sock = None
@@ -3351,7 +3425,7 @@ class Agent:
                     return {"result": "The user didn't allow it.", "failed": True}
         result, failed, files = self.toolbox.call(tool, arguments, self.check_stop)
         show = [] if can_see(self.about["model"]) else None
-        told = bullpen_tools.fit_result(result, files, files_folder(self.id), MAX_RESULT, show, MAX_PICTURES)
+        told = bullpen_tools.fit_result(result, files, files_folder(self.id), page_size(self.context_limit), show, MAX_PICTURES)
         return {"result": told, "failed": failed, **self.pictures_kept(show)}
 
     def pictures_kept(self, paths):
