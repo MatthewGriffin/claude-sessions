@@ -2639,7 +2639,7 @@ class LocalSessionTests(unittest.TestCase):
         wanted = local.queued(session_id)[1]["id"]
         ok, message = app.send_queued_now(self.monitor, {"id": session_id, "item": wanted})
         self.assertTrue(ok, message)
-        events = self.ended_with(session_id, "assistant", turns=2)
+        events = self.ended_with(session_id, "assistant", turns=3)  # What was cut off, then both that were waiting.
         self.assertEqual([e["text"] for e in events if e["type"] == "user"], ["slow", "second", "first"])
         self.assertIn("stopped", [e["type"] for e in events])
 
