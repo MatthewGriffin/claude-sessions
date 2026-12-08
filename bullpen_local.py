@@ -2511,11 +2511,18 @@ def read_events(path):
     return events
 
 
+post_lock = threading.Lock()
+
+
 def post(session_id, kind, **fields):
     """Leave something for a session's agent to do."""
     folder = private_folder(os.path.join(session_dir(session_id), "inbox"))
-    name = f"{time.time_ns():020d}-{secrets.token_hex(4)}.json"
-    write_json(os.path.join(folder, name), {"type": kind, **fields})
+    with post_lock:
+        # Taken in name order. The clock alone won't do: before Python 3.13, Windows' ticks only every 16 ms, and two
+        # things posted within one tick would be ordered by chance. So each is named after all that are still waiting.
+        waiting = [int(n[:20]) for n in os.listdir(folder) if n.endswith(".json") and n[:20].isdigit()]
+        name = f"{max([time.time_ns(), *(stamp + 1 for stamp in waiting)]):020d}-{secrets.token_hex(4)}.json"
+        write_json(os.path.join(folder, name), {"type": kind, **fields})
 
 
 def claim(session_id, name):
@@ -3211,7 +3218,33 @@ class Stopped(Exception):
     pass
 
 
+# What a server says when a request doesn't fit. Not just any mention of "context", as other failures have that too.
+TOO_LONG = re.compile(r"exceed_context_size|exceeds? the (available )?context|context (size|length|window)[^.\n]{0,30}exceed|"
+                      r"too (long|large)", re.I)
+
+
+def too_long(problem):
+    """Full, with the sizes the server gave, if that is why it refused."""
+    if not TOO_LONG.search(problem):
+        return None
+    found = Full()
+    for name, key in (("need", "n_prompt_tokens"), ("window", "n_ctx")):
+        number = re.search(rf'"{key}"\s*:\s*(\d+)', problem)
+        setattr(found, name, int(number[1]) if number else 0)
+    return found
+
+
+def refusal(status, problem, away=""):
+    """The error to raise when a model's server turns a request down."""
+    if away and status == 503:  # The other computer, saying why it couldn't run the model: all of it, as the end says what it did.
+        with contextlib.suppress(ValueError, KeyError, TypeError):
+            return ModelError(f"The other computer couldn't run the model: {str(json.loads(problem)['error'])[:1500]}")
+    return too_long(problem) or ModelError(f"The model's server refused the request (HTTP {status}): {problem[:300]}")
+
+
 class Full(Exception):
+    need = window = 0  # Tokens the request came to, and the most the model takes, where the server says.
+
     pass
 
 
@@ -3285,6 +3318,8 @@ class Agent:
                     beaten = time.time()
                     self.beat()
 
+    jumps = 0
+
     def jump(self, item_id):
         """Put one waiting message ahead of the rest and stop the turn under way, so it's taken up next."""
         if not re.fullmatch(r"[0-9a-f-]+", item_id):
@@ -3297,7 +3332,8 @@ class Agent:
         if not claim(self.id, item_id + ".json"):  # It has just been taken up, which is as good.
             return
         # "next", not "message": the turn being stopped mustn't take it in between its tools.
-        write_json(os.path.join(folder, f"{0:020d}-{secrets.token_hex(4)}.json"), {**message, "type": "next"})
+        self.jumps += 1  # Ahead of every posted one, and behind any jumped before it.
+        write_json(os.path.join(folder, f"{self.jumps:020d}-{secrets.token_hex(4)}.json"), {**message, "type": "next"})
         if self.state != "idle" and self.turn == turn:
             self.stop_turn.set()
 
@@ -3356,6 +3392,22 @@ class Agent:
             if time.time() > deadline:
                 raise ModelError("The model didn't become ready in time.")
             time.sleep(POLL_SECONDS)
+
+    def tool_tokens(self):
+        """Roughly what the descriptions of the offered tools take, which no summarising can shrink."""
+        return len(json.dumps(self.offered())) // 4
+
+    def does_not_fit(self, full):
+        """What to tell the user when a request can't be made to fit."""
+        window = full.window or self.context_limit
+        elsewhere = self.about["model"].startswith(REMOTE)
+        tools = self.tool_tokens()
+        if tools < window // 2:
+            return "This conversation is as long as the model can take. Start a new session to carry on."
+        return (f"This doesn't fit the model's context window of {window:,} tokens{' on the other computer' if elsewhere else ''}. "
+                f"The descriptions of the {len(self.offered())} tools switched on take about {tools:,} of it by themselves. "
+                f"Switch off what you don't need under Tools, or make the window bigger with /llama context 32768 or more"
+                f"{' on that computer' if elsewhere else ''}.")
 
     def learn_context(self, value):
         """Take up the context size the sharing computer says its model is loaded with, and remember it, so a change
@@ -3437,12 +3489,10 @@ class Agent:
                 self.learn_context(response.getheader("X-Context"))
             if response.status != 200:
                 problem = response.read(4000).decode("utf-8", "replace")
-                if re.search(r"context|n_ctx|too long|too large", problem, re.I):
-                    raise Full
                 if away and response.status == 401:
                     raise ModelError(f"{away} no longer allows this computer, or has stopped sharing. Connect again under "
                                      "Settings, Model sharing.")
-                raise ModelError(f"The model's server refused the request (HTTP {response.status}): {problem[:300]}")
+                raise refusal(response.status, problem, away)
             done, replying = False, False
             for line in iter(response.readline, b""):
                 self.check_stop()
@@ -3459,8 +3509,10 @@ class Agent:
                                    else f"{away} is busy: {piece['bullpen'][:80]}")
                     continue
                 if piece.get("error"):
-                    if piece.get("status") and re.search(r"context|n_ctx|too long|too large", str(piece["error"]), re.I):
-                        raise Full
+                    if piece.get("status"):
+                        raise refusal(piece["status"], str(piece["error"]), away)
+                    if away:  # Why it couldn't run the model: all of it, as the end says what it did about it.
+                        raise ModelError(f"The other computer couldn't run the model: {str(piece['error'])[:1500]}")
                     raise ModelError(f"The model's server failed: {str(piece['error'])[:300]}")
                 usage = piece.get("usage") or usage
                 for choice in piece.get("choices") or []:
@@ -3975,8 +4027,9 @@ class Agent:
                         text = text or "I got stuck repeating the same request, and couldn't finish."
                     else:
                         text, calls, usage = self.ask(messages)
-                except Full:
-                    if compacted:  # Once for each message: if that didn't help, nothing will.
+                except Full as full:
+                    # Once for each message: if that didn't help, nothing will. Nor will it when the tools alone don't fit.
+                    if compacted or self.tool_tokens() >= (full.window or self.context_limit) * 0.9:
                         raise
                     compacted = True
                     self.compact(keep=False)
@@ -4067,8 +4120,8 @@ class Agent:
             if partial:
                 append_event(self.id, "assistant", text=partial, calls=[], model=model_label(self.about["model"]))
             append_event(self.id, "stopped")
-        except Full:
-            append_event(self.id, "error", message="This conversation is as long as the model can take. Start a new session to carry on.")
+        except Full as full:
+            append_event(self.id, "error", message=self.does_not_fit(full))
         except ModelError as exc:
             append_event(self.id, "error", message=str(exc))
         except Exception as exc:  # The session has to survive anything one message runs into.

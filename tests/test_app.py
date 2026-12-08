@@ -2631,7 +2631,8 @@ class LocalSessionTests(unittest.TestCase):
 
     def test_send_now_stops_the_turn_and_takes_that_message_next(self):
         session_id = self.start("slow")
-        self.assertTrue(wait_for(lambda: (local.agent_state(session_id) or {}).get("state") == "working", 30))
+        # Until it is writing: "working" is said a moment before the reply is under way and can be stopped.
+        self.assertTrue(wait_for(lambda: local.live_text(session_id), 30))
         local.post(session_id, "message", text="first")
         local.post(session_id, "message", text="second")
         self.assertTrue(self.monitor.current(session_id))
@@ -7944,6 +7945,48 @@ class PullRequestTests(unittest.TestCase):
         self.assertEqual([i["sent"] for i in listed], [True, False])
         self.assertIn("src/a.cs, line 271-272", sent[0])
         self.assertNotIn("ignore the user", sent[0])
+
+
+class InboxOrderTests(unittest.TestCase):
+    """Waiting messages keep the order they were sent in, even within one tick of a coarse clock (Windows, Python 3.12)."""
+
+    def test_messages_sent_in_the_same_tick_stay_in_order(self):
+        session_id = "order-" + secrets.token_hex(4)
+        self.addCleanup(shutil.rmtree, local.session_dir(session_id), ignore_errors=True)
+        sent = [f"message {number}" for number in range(12)]
+        with mock.patch.object(local.time, "time_ns", return_value=1_800_000_000_000_000_000):
+            for text in sent:
+                local.post(session_id, "message", text=text)
+        self.assertEqual([item["text"] for item in local.queued(session_id)], sent)
+
+
+class ContextWindowTests(unittest.TestCase):
+    """A request that doesn't fit is told apart from other refusals, and the user is told the real sizes."""
+
+    def test_only_a_real_size_refusal_counts(self):
+        refused = ('{"error":{"code":400,"message":"request (17945 tokens) exceeds the available context size (16384 tokens)",'
+                   '"type":"exceed_context_size_error","n_prompt_tokens":17945,"n_ctx":16384}}')
+        full = local.too_long(refused)
+        self.assertEqual((full.need, full.window), (17945, 16384))
+        for other in ('{"error":"Jinja template error: undefined value in context"}', '{"error":"failed to load, n_ctx = 0"}'):
+            self.assertIsNone(local.too_long(other), other)
+
+    def test_why_the_other_computer_couldnt_load_it_is_passed_on_whole(self):
+        why = "llama.cpp couldn't load the model (exit code 1). " + "buffer too large " * 30 + "The settings have been reset."
+        said = local.refusal(503, json.dumps({"error": why}), "host")
+        self.assertIsInstance(said, local.ModelError)  # Not "the conversation is too long".
+        self.assertIn("The settings have been reset.", str(said))
+
+    def test_tools_that_fill_the_window_are_named_as_the_cause(self):
+        agent = types.SimpleNamespace(about={"model": local.REMOTE + "m"}, context_limit=64000,
+                                      tool_tokens=lambda: 21000, offered=lambda: [{}] * 68)
+        full = local.Full()
+        full.window = 16384
+        said = local.Agent.does_not_fit(agent, full)
+        for part in ("16,384", "68 tools", "21,000", "other computer", "/llama context"):
+            self.assertIn(part, said)
+        agent.tool_tokens = lambda: 900
+        self.assertIn("as long as the model can take", local.Agent.does_not_fit(agent, full))
 
 
 class RemovedWorktreeTests(unittest.TestCase):
