@@ -7149,6 +7149,85 @@ class ReviewRecordTests(unittest.TestCase):
         self.assertIn("fix a.py", sent[0][1]["text"])
 
 
+class SettingsTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.mkdtemp(dir=CONFIG)
+        self.folder = folder
+        patcher = mock.patch.object(app, "PREFERENCES_FILE", os.path.join(folder, "preferences.json"))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    @unittest.skipUnless(sys.platform == "win32", "the Windows startup entry")
+    def test_starting_at_sign_in_is_a_run_entry_that_opens_no_window(self):
+        import winreg
+        run = r"Software\BullpenTests\Run"
+
+        def tidy():
+            for key in (run, r"Software\BullpenTests"):
+                with contextlib.suppress(OSError):
+                    winreg.DeleteKey(winreg.HKEY_CURRENT_USER, key)
+
+        self.addCleanup(tidy)
+        with mock.patch.object(app, "AUTOSTART_KEY", run), mock.patch.dict(os.environ, {"CLAUDE_SESSIONS_NO_MENU": ""}):
+            self.assertFalse(app.autostart_on())
+            app.set_autostart(True)
+            self.assertTrue(app.autostart_on())
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, run) as key:
+                self.assertIn("--background", winreg.QueryValueEx(key, app.APP_NAME)[0])
+            app.set_autostart(False)
+            app.set_autostart(False)
+            self.assertFalse(app.autostart_on())
+
+    def started_in_background(self, has_tray):
+        """The windows opened by a start at sign-in, with the icon working or not."""
+        opened = []
+
+        class Tray:
+            def __init__(self, status, offer, open_window, quit_app, restart):
+                self.quit = quit_app
+
+            def start(self):
+                if has_tray:
+                    threading.Timer(0.2, self.quit).start()
+                return has_tray
+
+        def start_window(command, url):
+            opened.append(url)
+            return mock.Mock(pid=os.getpid())
+
+        with mock.patch.dict(os.environ, {"CLAUDE_SESSIONS_NO_TRAY": ""}), mock.patch.object(app, "Tray", Tray, create=True), \
+                mock.patch.object(app, "start_app_window", start_window), mock.patch.object(app, "wait_for_window", lambda: 0), \
+                mock.patch.object(app, "wait_while_page_open", lambda: None), mock.patch.object(app, "close_app_windows", lambda: None), \
+                mock.patch.object(app, "stop_tray", lambda: None), mock.patch.object(app.releases, "watch", lambda: None), \
+                mock.patch.object(app, "run_skill_trimming", lambda: None), mock.patch.object(app, "installed_commands", lambda: None):
+            self.assertEqual(app.run_web(app.Monitor(), 0, False, ["browser"], background=True), 0)
+        return len(opened)
+
+    def test_a_start_at_sign_in_opens_a_window_only_without_an_icon(self):
+        self.assertEqual(self.started_in_background(has_tray=True), 0)
+        self.assertEqual(self.started_in_background(has_tray=False), 1)
+
+    def test_only_the_offered_choices_are_saved(self):
+        self.assertEqual((app.preferences()["narrate"], app.preferences()["program"]), (True, ""))
+        self.assertTrue(app.save_preference("program", "local"))
+        self.assertTrue(app.save_preference("narrate", False))
+        for name, value in (("program", "rm"), ("narrate", 0), ("narrate", "false"), ("other", True), ("localModel", 3)):
+            self.assertFalse(app.save_preference(name, value), (name, value))
+        self.assertEqual((app.preferences()["narrate"], app.preferences()["program"]), (False, "local"))
+
+    @unittest.skipIf(sys.platform == "win32", "the Linux startup entry")
+    def test_starting_at_sign_in_is_a_desktop_entry_that_opens_no_window(self):
+        with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": self.folder, "CLAUDE_SESSIONS_NO_MENU": ""}):
+            self.assertFalse(app.autostart_on())
+            app.set_autostart(True)
+            with open(app.autostart_file()) as handle:
+                self.assertIn("--app --background", handle.read())
+            self.assertTrue(app.autostart_on())
+            app.set_autostart(False)
+            app.set_autostart(False)
+            self.assertFalse(app.autostart_on())
+
+
 class SharedModelTests(unittest.TestCase):
     def setUp(self):
         self.local = app.bullpen_local
@@ -7195,9 +7274,57 @@ class SharedModelTests(unittest.TestCase):
         done, reply = self.local.check_pairing()
         self.assertEqual((done, reply["state"]), (True, "connected"))
         self.assertEqual([m["path"] for m in self.local.remote_models()], ["remote:tiny"])
+
+    def pair_and_allow(self, address):
+        self.local.pairings.clear()
+        self.local.save_share("on")
         self.local.start_pairing(address)
+        self.local.answer_pairing(self.local.pending_pairings()[0]["id"], True)
+        self.assertEqual(self.local.check_pairing()[1]["state"], "connected")
+        return self.local.remote_settings()["key"]
+
+    def test_an_allowed_computer_connects_again_without_asking_until_revoked(self):
+        address = f"127.0.0.1:{self.port}"
+        key = self.pair_and_allow(address)
+        self.assertNotEqual(key, self.local.share_settings()["key"])  # Its own, not the shared one.
+        with open(self.local.SETTINGS_FILE) as handle:
+            self.assertNotIn(key, json.dumps(json.load(handle)["share"]))  # Only its hash is kept by the sharer.
+        self.local.set_remote("off", "")
+        self.local.save_share("renew")  # A new shared key doesn't shut out those allowed one by one.
+        done, reply = self.local.start_pairing(address)
+        self.assertEqual((done, reply["known"], self.local.pending_pairings()), (True, True, []))
+        self.assertEqual(self.local.check_pairing()[1]["state"], "connected")
+        self.assertEqual(self.local.remote_settings()["key"], key)
+        (peer,) = self.local.share_state()["peers"]
+        self.assertTrue(self.local.revoke_peer(peer["id"]))
+        self.assertIn("refused", self.local.set_remote(address, key)[1])
+        done, reply = self.local.start_pairing(address)
+        self.assertEqual((reply["known"], len(self.local.pending_pairings())), (False, 1))
         self.local.answer_pairing(self.local.pending_pairings()[0]["id"], False)
         self.assertEqual(self.local.check_pairing(), (False, "It was refused."))
+
+    def test_revoking_the_shared_key_leaves_the_computers_allowed_one_by_one(self):
+        address = f"127.0.0.1:{self.port}"
+        own = self.pair_and_allow(address)
+        old = self.local.share_settings()["key"]
+        with open(self.local.SETTINGS_FILE) as handle:
+            before = handle.read()
+        self.assertTrue(self.local.set_remote(address, own)[0])
+        with open(self.local.SETTINGS_FILE) as handle:
+            self.assertEqual(json.load(handle)["share"], json.loads(before)["share"])  # Connecting changes no setting.
+        self.assertIn("seen", self.local.share_state()["peers"][0])
+        self.local.save_share("renew")
+        self.assertIn("refused", self.local.set_remote(address, old)[1])
+        self.assertTrue(self.local.set_remote(address, own)[0])
+
+    def test_a_name_without_the_key_is_still_asked_about(self):
+        address = f"127.0.0.1:{self.port}"
+        self.pair_and_allow(address)
+        name = self.local.share_state()["peers"][0]["name"]
+        for extra in ({}, {"have": "not-the-key-it-was-given"}, {"have": 5}):
+            status, reply = self.local.share_request(address, "POST", "/pair", {"secret": "s" * 24, "name": name, **extra})
+            self.assertEqual((status, reply["known"]), (200, False))
+        self.assertEqual(len(self.local.pending_pairings()), 3)
 
     def test_a_reply_is_asked_for_from_here_and_relayed_back(self):
         got = {}

@@ -454,6 +454,8 @@ def set_remote(address, key):
     finally:
         connection.close()
     saved["remote"] = {"host": host, "port": port, "key": key, "models": models, "context": context}
+    # Kept after "stop using them" too, so asking that computer again needs no second approval there.
+    saved["paired"] = {**(saved.get("paired") or {}), f"{host}:{port}": key}
     private_folder(BASE)
     write_json(SETTINGS_FILE, saved)
     os.chmod(SETTINGS_FILE, 0o600)
@@ -461,20 +463,80 @@ def set_remote(address, key):
 
 
 def share_settings():
+    """Whether this computer's models are shared, the shared key, and the computers allowed, each with a key of its own."""
     saved = (read_json(SETTINGS_FILE, {}) or {}).get("share")
     saved = saved if isinstance(saved, dict) else {}
-    return {"on": saved.get("on") is True and bool(saved.get("key")), "key": str(saved.get("key") or "")}
+    peers = [p for p in saved.get("peers") or [] if isinstance(p, dict) and {"id", "hash"} <= set(p)]
+    return {"on": saved.get("on") is True and bool(saved.get("key")), "key": str(saved.get("key") or ""), "peers": peers}
 
 
-def save_share(action):
-    """"on", "off", or "renew" for a new key, which shuts out whoever has the old one."""
+peers_lock = threading.RLock()  # Two requests at once mustn't each write over what the other saved.
+SEEN_EVERY = 60  # Seconds between notes of when a computer last connected: every reply asked for would otherwise write.
+
+
+def key_hash(key):
+    return hashlib.sha256(str(key).encode("utf-8", "replace")).hexdigest()
+
+
+def write_share(share):
     saved = read_json(SETTINGS_FILE, {}) or {}
-    share = share_settings()
-    key = secrets.token_urlsafe(24) if action == "renew" or not share["key"] else share["key"]
-    saved["share"] = {"on": action == "on" or (action == "renew" and share["on"]), "key": key}
+    saved["share"] = share
     private_folder(BASE)
     write_json(SETTINGS_FILE, saved)
     os.chmod(SETTINGS_FILE, 0o600)
+
+
+def find_peer(key):
+    """The allowed computer whose key this is, or None."""
+    wanted = key_hash(key)
+    return next((p for p in share_settings()["peers"] if hmac.compare_digest(str(p["hash"]), wanted)), None) if key else None
+
+
+def add_peer(name, address):
+    """Allow a computer from now on. Returns its key, which only it is told: just the key's hash is kept."""
+    key = secrets.token_urlsafe(24)
+    with peers_lock:
+        share = share_settings()
+        # The same computer allowed again takes the place of its old entry.
+        share["peers"] = [p for p in share["peers"] if (p.get("name"), p.get("address")) != (name, address)]
+        share["peers"].append({"id": secrets.token_hex(8), "hash": key_hash(key), "name": name, "address": address,
+                               "at": time.time()})
+        write_share(share)
+    return key
+
+
+def seen_file():
+    return os.path.join(os.path.dirname(SETTINGS_FILE), "peers-seen.json")
+
+
+def peer_seen(peer_id, address):
+    """Noted in a file of its own: this happens while serving, and must never write over a setting just saved."""
+    with peers_lock:
+        seen = read_json(seen_file(), {}) or {}
+        last = seen.get(peer_id) or {}
+        if time.time() - last.get("seen", 0) > SEEN_EVERY or last.get("address") != address:
+            write_json(seen_file(), {**seen, peer_id: {"seen": time.time(), "address": address}})
+
+
+def revoke_peer(peer_id):
+    """Shut one computer out. It has to be allowed again."""
+    with peers_lock:
+        share = share_settings()
+        kept = [p for p in share["peers"] if p["id"] != peer_id]
+        if len(kept) == len(share["peers"]):
+            return False
+        share["peers"] = kept
+        write_share(share)
+    return True
+
+
+def save_share(action):
+    """"on", "off", or "renew" for a new shared key, which shuts out whoever has the old one. Computers allowed one
+    by one have keys of their own, and keep them."""
+    with peers_lock:
+        share = share_settings()
+        key = secrets.token_urlsafe(24) if action == "renew" or not share["key"] else share["key"]
+        write_share({"on": action == "on" or (action == "renew" and share["on"]), "key": key, "peers": share["peers"]})
 
 
 # Pairing, so that no key is typed: the other computer asks, both show the same code, and the user allows it here.
@@ -559,14 +621,18 @@ asking_to_pair = {}  # This computer's own request: {"address", "id", "secret"}.
 def start_pairing(address):
     """Ask a sharing computer to allow this one. Returns (succeeded, {"code"} or why not)."""
     secret = secrets.token_urlsafe(24)
+    match = re.fullmatch(r"(?:http://)?([A-Za-z0-9.-]+)(?::(\d{1,5}))?/?", str(address).strip())
+    paired = (read_json(SETTINGS_FILE, {}) or {}).get("paired") or {}
+    have = paired.get(f"{match[1]}:{int(match[2] or SHARE_PORT)}") if match else None
     try:
-        status, reply = share_request(address, "POST", "/pair", {"secret": secret, "name": socket.gethostname()})
+        status, reply = share_request(address, "POST", "/pair",
+                                      {"secret": secret, "name": socket.gethostname(), **({"have": have} if have else {})})
         if status != 200:
             return False, str(reply.get("error") or f"It answered {status}.")
         asking_to_pair.update(address=address, id=str(reply["id"]), secret=secret)
     except (OSError, http.client.HTTPException, ValueError, KeyError, AttributeError) as exc:
         return False, f"{address} couldn't be reached: {exc}"
-    return True, {"code": pair_code(secret)}
+    return True, {"code": pair_code(secret), "known": reply.get("known") is True}
 
 
 def check_pairing():
@@ -607,13 +673,17 @@ class ShareHandler(http.server.BaseHTTPRequestHandler):
 
     def allowed(self):
         share = share_settings()
-        sent = self.headers.get("Authorization", "").encode("utf-8", "replace")
+        sent = self.headers.get("Authorization", "")
         address = ipaddress.ip_address(self.client_address[0])
-        if not share["on"] or not (address.is_private or address.is_loopback) \
-                or not hmac.compare_digest(sent, ("Bearer " + share["key"]).encode()):
-            self.answer(401, {"error": "Not allowed."})
-            return False
-        return True
+        if share["on"] and (address.is_private or address.is_loopback) and sent.startswith("Bearer "):
+            if hmac.compare_digest(sent.encode("utf-8", "replace"), ("Bearer " + share["key"]).encode()):
+                return True
+            peer = find_peer(sent[len("Bearer "):])
+            if peer:
+                peer_seen(peer["id"], self.client_address[0])
+                return True
+        self.answer(401, {"error": "Not allowed."})
+        return False
 
     def do_GET(self):
         if self.allowed():
@@ -643,9 +713,14 @@ class ShareHandler(http.server.BaseHTTPRequestHandler):
                     self.answer(429, {"error": "Too many computers are waiting. Try again in a few minutes."})
                     return
                 pair_id = secrets.token_hex(8)
-                pairings[pair_id] = {"secret": secret, "address": self.client_address[0], "at": time.time(), "state": "waiting",
+                # A computer that still holds the key it was given needs no second approval. Its name or address alone
+                # never counts: anyone on the network can claim those.
+                have = sent.get("have")
+                have = have if isinstance(have, str) and find_peer(have) else ""
+                pairings[pair_id] = {"secret": secret, "address": self.client_address[0], "at": time.time(),
+                                     "state": "allowed" if have else "waiting", "have": have,
                                      "name": re.sub(r"[^\w .-]", "", str(sent.get("name") or ""))[:60] or "A computer"}
-            self.answer(200, {"id": pair_id})
+            self.answer(200, {"id": pair_id, "known": bool(have)})
             return
         with pair_lock:
             found = pairings.get(str(sent.get("id")))
@@ -656,7 +731,13 @@ class ShareHandler(http.server.BaseHTTPRequestHandler):
         if not found:
             self.answer(200, {"state": "gone"})
             return
-        key = {"key": share_settings()["key"]} if found["state"] == "allowed" else {}
+        key = {}
+        if found["state"] == "allowed":
+            have = found.get("have")
+            if have and not find_peer(have):  # Revoked since it asked.
+                self.answer(200, {"state": "gone"})
+                return
+            key = {"key": have or add_peer(found["name"], found["address"])}
         self.answer(200, {"state": found["state"], **key})
 
     def do_POST(self):
@@ -1366,7 +1447,9 @@ def share_state():
     with contextlib.suppress(OSError), socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
         probe.connect(("192.0.2.1", 9))  # Sends nothing: it only picks the address traffic would leave from.
         address = probe.getsockname()[0]
-    return {"on": share["on"], "key": share["key"] if share["on"] else "", "address": f"{address}:{SHARE_PORT}" if address else ""}
+    return {"on": share["on"], "key": share["key"] if share["on"] else "", "address": f"{address}:{SHARE_PORT}" if address else "",
+            "peers": [{**{k: p.get(k) for k in ("id", "name", "address", "at")}, **((read_json(seen_file(), {}) or {}).get(p["id"]) or {})}
+                      for p in share["peers"]]}
 
 
 def overview():

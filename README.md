@@ -79,10 +79,16 @@ its model, context and mode, the conversation, the files it changed, its subagen
 running in the background. `copilot` must be on your PATH to start or resume sessions from the app. Copilot's
 log format and screen are internal, so fields may go blank after an update.
 
+**Settings** (top of the window, on this computer only): start Bullpen when you sign in (without its window; sessions
+from before a restart aren't resumed by it), desktop notifications, whether Claude and Copilot are asked to give a
+reason with each tool call, what **New session** starts with, llama.cpp and local tool settings, MCP servers, and model
+sharing.
+
 **Use one computer's model from another** (say, a desktop's model from a work laptop). In **New session**, with
-**Local model** chosen, open **Models over your network**. On the computer with the model, press **Share this computer's
+**Local model** chosen, open **Models over your network** (**Settings**, **Model sharing**). On the computer with the model, press **Share this computer's
 models**. On the other, press **Find computers sharing models** and **Connect**. A request then appears at the top of
-the sharing computer's window with a 6-digit code: check it matches and press **Allow**. No key to copy. If it isn't
+the sharing computer's window with a 6-digit code: check it matches and press **Allow**. No key to copy. An allowed computer
+connects again without asking, until you **Revoke** it in Settings. If it isn't
 found (another network or a VPN), pair by its address instead.
 Only the model runs on the sharing computer: the session, its files and its commands stay where you started it.
 What is sent, including file contents the model reads, **isn't encrypted**, so use it only on a network you trust. Off
