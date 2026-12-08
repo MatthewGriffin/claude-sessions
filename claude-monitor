@@ -1649,6 +1649,9 @@ class Monitor:
 
     def local_context(self, session_id):
         transcript = self.transcripts.get(session_id)
+        made = bullpen_local.read_json(os.path.join(bullpen_local.session_dir(session_id), bullpen_local.CONTEXT_FILE))
+        if made and made.get("parts") and made.get("window"):
+            return local_breakdown(made, transcript.model if transcript else "")
         if not transcript or not transcript.context or not transcript.context_limit:
             return {"error": "How full the conversation is shows after the model's first reply."}
         percent = round(100 * transcript.context / transcript.context_limit, 1)
@@ -1657,7 +1660,7 @@ class Monitor:
                 "categories": [{"name": "In use", "tokens": format_tokens(transcript.context), "percent": percent},
                                {"name": "Free space", "tokens": format_tokens(max(0, transcript.context_limit - transcript.context)),
                                 "percent": round(100 - percent, 1)}],
-                "how": "from what llama.cpp counted for the latest reply. A full conversation can't be shortened yet."}
+                "how": "from what llama.cpp counted for the latest reply. What fills it shows after the next message."}
 
     def copilot_context(self, session_id):
         """How much of its window a Copilot session is using, as the context tab shows it. Copilot reports the total and
@@ -9519,6 +9522,47 @@ def watch_panels(monitor):
         panel["opened"] = old["opened"] if old else time.time()
 
 
+LOCAL_PARTS = ("System prompt", "System tools", "MCP tools", "Extension tools", "Skills", "Memory files", "Summary of earlier chat",
+               "Your messages", "Replies", "Tool results", "Pictures")
+
+
+def part_tokens(count):
+    """A count of tokens where most parts are small: 840, 1.4k, 21k."""
+    return str(count) if count < 1000 else f"{count / 1000:.1f}k" if count < 10_000 else f"{round(count / 1000)}k"
+
+
+def local_breakdown(made, model):
+    """A local session's last request as the Context tab shows one: the server's count of it, shared out between its
+    parts by their length."""
+    parts, window = made["parts"], made["window"]
+    length = sum(parts.values()) or 1
+    prompt, reply, refused = (int(made.get(key) or 0) for key in ("prompt", "reply", "refused"))
+    each = (prompt or refused or length / 4) / length  # Tokens for each character.
+    tokens = {kind: round(size * each) for kind, size in parts.items()}
+    if reply:
+        tokens["Replies"] = tokens.get("Replies", 0) + reply  # It's part of what is sent next.
+    used = sum(tokens.values())
+    row = lambda kind, count: {"name": kind, "tokens": part_tokens(count), "percent": round(100 * count / window, 1)}
+    cell = lambda text: " ".join(str(text).split()).replace("|", "\\|")
+    details = []
+    if made.get("sources"):
+        details += ["### Tools by where they come from", "", "| Source | Tools | Tokens |", "|---|---|---|"]
+        details += [f"| {cell(name)} | {count} | {part_tokens(round(size * each))} |"
+                    for name, (count, size) in sorted(made["sources"].items(), key=lambda s: -s[1][1])]
+    if made.get("results"):
+        details += ["", "### Largest tool results", "", "| Result | Tokens |", "|---|---|"]
+        details += [f"| {cell(what)} | {part_tokens(round(size * each))} |" for what, size in made["results"]]
+    if refused and not prompt:
+        how = "from the last request, which did not fit. Switch tools off under Tools, or make the window bigger."
+    elif prompt:
+        how = "from the last request: llama.cpp's count of it, shared out by the length of each part, so each is an estimate."
+    else:
+        how = "while the model reads the request. Each figure is an estimate from its length."
+    return {"used": part_tokens(used), "window": part_tokens(window), "percent": round(100 * used / window, 1), "model": model,
+            "categories": [*(row(kind, tokens[kind]) for kind in LOCAL_PARTS if tokens.get(kind)), row("Free space", max(0, window - used))],
+            "details": "\n".join(details).strip(), "at": made.get("at") or time.time(), "running": False, "canCheck": False, "how": how}
+
+
 def check_context(session_id, cwd):
     """Run /context on a never-saved fork of a session's conversation. No request goes to the model."""
     command = ["claude", "-p", "/context", "--resume", session_id, "--fork-session", "--no-session-persistence"]
@@ -14075,7 +14119,7 @@ $('panelType').addEventListener('submit',async e=>{
  else $('panelErr').textContent=$('replyErr').textContent;
 });
 // What fills the context window, from Claude Code's own /context, run separately on this conversation.
-const CTX_COLORS={'In use':'#a596ff','System prompt':'#3987e5','System tools':'#d95926','MCP tools':'#199e70','MCP server instructions':'#c98500','Skills':'#d55181','Memory files':'#0ca30c','Custom agents':'#9085e9','Messages':'#e66767'};
+const CTX_COLORS={'In use':'#a596ff','System prompt':'#3987e5','System tools':'#d95926','MCP tools':'#199e70','MCP server instructions':'#c98500','Skills':'#d55181','Memory files':'#0ca30c','Custom agents':'#9085e9','Messages':'#e66767','Extension tools':'#2bb3c0','Summary of earlier chat':'#b08968','Your messages':'#e66767','Replies':'#a596ff','Tool results':'#e0b341','Pictures':'#7aa2f7'};
 function renderContext(c){
  const sig=JSON.stringify(c);
  if(sig===lastContext)return;
@@ -15958,6 +16002,17 @@ def run_web(monitor, port, open_browser, app_browser_command=None, browser_pid=N
             else:
                 self.respond(404, "text/plain", b"not found")
 
+        def refuse_post(self, status, body):
+            self.drain()
+            self.respond(status, "text/plain", body)
+
+        def drain(self):
+            """Read a request's body before answering without it. Windows aborts a connection closed with some unread,
+            and the other end then loses the answer."""
+            length = self.headers.get("Content-Length", "")
+            if length.isdigit() and 0 < int(length) <= 65536:
+                self.rfile.read(int(length))
+
         def do_POST(self):
             # Starts a program, so also require a same-origin JSON request from a tokened browser.
             if self.on_phone:
@@ -15966,9 +16021,10 @@ def run_web(monitor, port, open_browser, app_browser_command=None, browser_pid=N
                 origin_ok = self.headers.get("Origin") in allowed_origins
             is_json = self.headers.get("Content-Type", "").split(";")[0].strip() == "application/json"
             if not self.host_ok() or not origin_ok or not is_json or not self.authorized():
-                self.respond(403, "text/plain", b"forbidden")
+                self.refuse_post(403, b"forbidden")
                 return
             if self.path == "/api/window-code" and not self.on_phone:
+                self.drain()
                 # Opening the app again while this copy still runs: the new window has no cookie (it went
                 # when the browser closed), so the opener, holding the token, gets it a single-use code.
                 while len(app_codes) >= 5:
@@ -15979,10 +16035,10 @@ def run_web(monitor, port, open_browser, app_browser_command=None, browser_pid=N
                 return
             action = POST_ROUTES.get(self.path)
             if self.on_phone and action in (set_phone, share_models, use_remote_models, pair_start, pair_check, pair_answer, find_shared_models, install_engine, install_ffmpeg, install_model, open_changed_file, save_llama_settings, mcp_settings, app_settings):
-                self.respond(403, "text/plain", b"forbidden")  # Only this computer turns phone access on or installs programs.
+                self.refuse_post(403, b"forbidden")  # Only this computer turns phone access on or installs programs.
                 return
             if not action:
-                self.respond(404, "text/plain", b"not found")
+                self.refuse_post(404, b"not found")
                 return
             try:
                 length = int(self.headers.get("Content-Length", 0))

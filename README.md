@@ -127,6 +127,10 @@ Copilot and local sessions on this computer (not tools' output), newest first. R
 it: merge the branch, then `git worktree remove` it. Once it's removed, Bullpen offers to start a session in the
 project's own folder, for Claude, Copilot and local sessions alike, and ends the old one once the new one starts.
 
+**Context of a local session:** the **Context** tab shows what its last request was made of: instructions, tools
+(Bullpen's, MCP servers', extensions'), skills, memory files, your messages, replies, tool results and pictures, with
+each tool source and the largest results under **More detail**. llama.cpp counts the whole; the shares are estimates.
+
 **Pull request feedback:** when the session's branch has a GitHub pull request, a **Pull request** tab lists its
 unresolved comments on lines, reviews and remarks, read with the [GitHub CLI](https://cli.github.com) (`gh`, signed
 in). Tick what you want and press **Send to this session**; nothing is sent on its own, and Bullpen writes nothing to

@@ -7989,6 +7989,40 @@ class ContextWindowTests(unittest.TestCase):
         self.assertIn("as long as the model can take", local.Agent.does_not_fit(agent, full))
 
 
+class LocalContextTests(unittest.TestCase):
+    """A local session's Context tab says what fills the window."""
+
+    tool = staticmethod(lambda name: {"type": "function", "function": {"name": name, "description": "d" * 300, "parameters": {}}})
+
+    def made(self):
+        messages = [{"role": "system", "content": "s" * 400 + "MEMORY" + "SKILLS"},
+                    {"role": "user", "content": local.NOTES_MARK + "notes"},
+                    {"role": "user", "content": "do it"},
+                    {"role": "assistant", "content": "", "tool_calls": [{"id": "1", "function": {"name": "read_file", "arguments": '{"path":"a|b"}'}}]},
+                    {"role": "tool", "tool_call_id": "1", "content": "x" * 2000}]
+        tools = [self.tool(n) for n in ("read_file", "use_skill", "jira__get", "ado__list")]
+        external = {"jira__get": {"key": "mcp:jira", "owner": "jira"}, "ado__list": {"key": "ext:ado", "owner": "ado"}}
+        return local.context_breakdown(messages, tools, external, "MEMORY", "SKILLS")
+
+    def test_each_part_is_counted_once_and_adds_up_to_what_the_server_counted(self):
+        made = {**self.made(), "window": 16384, "prompt": 5000, "reply": 100}
+        report = app.local_breakdown(made, "Qwen")
+        names = [c["name"] for c in report["categories"]]
+        for name in ("System prompt", "System tools", "MCP tools", "Extension tools", "Skills", "Memory files",
+                     "Summary of earlier chat", "Your messages", "Replies", "Tool results", "Free space"):
+            self.assertIn(name, names)
+        self.assertAlmostEqual(sum(c["percent"] for c in report["categories"]), 100, delta=1)
+        self.assertEqual(report["used"], "5.1k")
+        self.assertEqual([app.part_tokens(n) for n in (840, 1400, 21300)], ["840", "1.4k", "21k"])
+        self.assertIn("| jira | 1 |", report["details"])
+        self.assertIn("a\\|b", report["details"])
+
+    def test_a_request_that_did_not_fit_still_shows_why(self):
+        report = app.local_breakdown({**self.made(), "window": 1000, "refused": 3000}, "Qwen")
+        self.assertEqual((report["percent"], report["categories"][-1]["percent"]), (300.0, 0.0))
+        self.assertIn("did not fit", report["how"])
+
+
 class RemovedWorktreeTests(unittest.TestCase):
     def test_the_project_a_removed_worktree_came_from_is_found(self):
         local = app.bullpen_local

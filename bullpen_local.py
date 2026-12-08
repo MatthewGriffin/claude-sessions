@@ -2978,6 +2978,48 @@ def plain_notes(messages):
 
 NOTES_MARK = "Notes on this session so far, in place of the earlier conversation:\n"
 
+CONTEXT_FILE = "context.json"  # In a session's folder: what the last request to the model was made of.
+PICTURE_CHARS = 4000  # What a picture takes, counted as text: about a thousand tokens.
+
+
+def context_breakdown(messages, tools, external, memory="", skills=""):
+    """Characters of each kind in a request: {"parts": {kind: n}, "sources": {name: [tools, n]}, "results": [[what, n]]}.
+    memory and skills are the parts of the instructions that come from the project's and the user's files."""
+    parts, sources, results, asked = {}, {}, [], {}
+
+    def add(kind, size):
+        if size:
+            parts[kind] = parts.get(kind, 0) + size
+
+    for tool in tools:
+        name, size = tool["function"]["name"], len(json.dumps(tool))
+        outside = external.get(name)
+        kind = ("Skills" if name == "use_skill" else "System tools" if not outside
+                else "Extension tools" if str(outside.get("key", "")).startswith("ext:") else "MCP tools")
+        add(kind, size)
+        source = "Bullpen" if not outside else str(outside.get("owner", "?"))
+        count = sources.setdefault(source, [0, 0])
+        count[0], count[1] = count[0] + 1, count[1] + size
+    for message in messages:
+        role, content = message.get("role"), message.get("content")
+        content = content if isinstance(content, str) else json.dumps(content or "")
+        if role == "system":
+            add("Memory files", len(memory))
+            add("Skills", len(skills))
+            add("System prompt", max(0, len(content) - len(memory) - len(skills)))
+        elif role == "assistant":
+            calls = message.get("tool_calls") or []
+            add("Replies", len(content) + (len(json.dumps(calls)) if calls else 0))
+            for call in calls:
+                asked[call.get("id")] = f"{call['function']['name']} {without_reason(call['function']['arguments'])[:80]}"
+        elif role == "tool":
+            add("Tool results", len(content))
+            results.append([asked.get(message.get("tool_call_id"), "a tool"), len(content)])
+        else:
+            add("Summary of earlier chat" if content.startswith(NOTES_MARK) else "Your messages", len(content))
+        add("Pictures", PICTURE_CHARS * len(message.get("pictures") or []))
+    return {"parts": parts, "sources": sources, "results": sorted(results, key=lambda r: -r[1])[:8]}
+
 
 def session_log(events):
     """The notes kept through summaries since the last /clear, oldest first."""
@@ -3393,6 +3435,20 @@ class Agent:
                 raise ModelError("The model didn't become ready in time.")
             time.sleep(POLL_SECONDS)
 
+    def note_context(self, messages, tools, memory, skills):
+        """Keep what the request about to be sent is made of, for the Context tab: also if it turns out not to fit."""
+        made = context_breakdown(messages, self.offered() if tools else [], getattr(self, "external", {}), memory, skills)
+        with contextlib.suppress(OSError):
+            write_json(os.path.join(self.folder, CONTEXT_FILE), {**made, "at": time.time(), "window": self.context_limit})
+
+    def measured(self, **sizes):
+        """Add what the model's server counted for that request."""
+        path = os.path.join(self.folder, CONTEXT_FILE)
+        made = read_json(path)
+        if made:
+            with contextlib.suppress(OSError):
+                write_json(path, {**made, "window": self.context_limit, **sizes})
+
     def tool_tokens(self):
         """Roughly what the descriptions of the offered tools take, which no summarising can shrink."""
         return len(json.dumps(self.offered())) // 4
@@ -3752,6 +3808,7 @@ class Agent:
     def tidy(self, kind):
         """/clear and /compact."""
         if kind == "clear":
+            remove(os.path.join(self.folder, CONTEXT_FILE))
             append_event(self.id, "clear")
             self.context = 0
             return
@@ -3965,9 +4022,10 @@ class Agent:
         summaries = 0
         abilities = READ_ABILITIES if self.mode == "read" else ACT_ABILITIES.format(
             shell="the Windows command prompt (cmd)" if WINDOWS else "a Linux shell (sh)")
+        memory = project_instructions(files.root) + memory_notes(files.root)
         system = {"role": "system", "content": SYSTEM_PROMPT.format(project=files.root, abilities=abilities,
                   web=web_instructions(), narrate=NARRATE)
-                  + project_instructions(files.root) + memory_notes(files.root) + named_paths(message)}
+                  + memory + named_paths(message)}
         base_system = system["content"]
         asked = {}
         failures = {}  # Error line -> how many results have had it since a file last changed.
@@ -3990,7 +4048,8 @@ class Agent:
             off = [name for name, _ in bullpen_tools.LOCAL_BUILTINS if not self.switched_on(name)]
             if off:
                 base_system += f"\n\nSwitched off for this session, so don't try them: {', '.join(off)}."
-            base_system += skill_list(skills)
+            skill_names = skill_list(skills)
+            base_system += skill_names
             round_number = 0
             while round_number < rounds:
                 round_number += 1
@@ -4022,12 +4081,15 @@ class Agent:
                         messages.append({"role": "user", "content": "(Note from Bullpen: you kept repeating a request that had been "
                                          "refused, or kept meeting the same error, so your tools are off for this reply. Say what you found, what didn't work, and "
                                          "what the user could do.)"})
+                        self.note_context(messages, False, memory, skill_names)
                         text, _, usage = self.ask(messages, tools=False)
                         calls = []
                         text = text or "I got stuck repeating the same request, and couldn't finish."
                     else:
+                        self.note_context(messages, True, memory, skill_names)
                         text, calls, usage = self.ask(messages)
                 except Full as full:
+                    self.measured(refused=full.need, **({"window": full.window} if full.window else {}))
                     # Once for each message: if that didn't help, nothing will. Nor will it when the tools alone don't fit.
                     if compacted or self.tool_tokens() >= (full.window or self.context_limit) * 0.9:
                         raise
@@ -4039,6 +4101,7 @@ class Agent:
                 self.partial = []
                 self.context = int(usage.get("prompt_tokens", 0)) + int(usage.get("completion_tokens", 0)) or self.context
                 remove(os.path.join(self.folder, "live.json"))
+                self.measured(prompt=int(usage.get("prompt_tokens", 0)), reply=int(usage.get("completion_tokens", 0)))
                 if not text and not calls:
                     # What it was thinking is kept for the user: it's the only sign of what went wrong.
                     append_event(self.id, "empty", thinking="".join(self.thought).strip()[-20000:], again=not emptied)
