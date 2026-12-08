@@ -7233,6 +7233,66 @@ class SettingsTests(unittest.TestCase):
             self.assertFalse(app.autostart_on())
 
 
+class LostHostTests(unittest.TestCase):
+    """Another computer that drops a reply, as when its Bullpen updates, is asked again."""
+
+    def setUp(self):
+        self.local = app.bullpen_local
+        self.asked, self.cuts = 0, 1
+        test = self
+
+        class Host(self.local.http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers["Content-Length"]))
+                test.asked += 1
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'data: {"choices":[{"delta":{"content":"Hel"}}]}\n\n')
+                if test.asked > test.cuts:
+                    self.wfile.write(b'data: {"choices":[{"delta":{"content":"lo"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n')
+
+        server = self.local.http.server.ThreadingHTTPServer(("127.0.0.1", 0), Host)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        patcher = mock.patch.object(self.local, "HOST_RETRY_SECONDS", 0)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        agent = self.agent = self.local.Agent.__new__(self.local.Agent)
+        agent.about, agent.folder = {"model": "remote:tiny"}, tempfile.mkdtemp(dir=CONFIG)
+        agent.stop_turn, agent.context_limit, self.states = threading.Event(), 16384, []
+        agent.set_state = self.states.append
+        agent.server = lambda: {"host": "127.0.0.1", "port": server.server_address[1], "key": "k", "path": "/"}
+
+    def ask(self):
+        return self.agent.ask([{"role": "user", "content": "hi"}], tools=False)
+
+    def test_a_dropped_reply_is_asked_for_again_without_the_half_of_it(self):
+        self.assertEqual((self.ask()[0], self.asked), ("Hello", 2))
+        self.assertIn("waiting for 127.0.0.1 to come back", self.states)
+
+    def test_it_gives_up_on_a_reply_that_is_dropped_every_time(self):
+        self.cuts = 99
+        with self.assertRaisesRegex(self.local.ModelError, "part way"):
+            self.ask()
+        self.assertEqual(self.asked, self.local.MOST_CUTS)
+
+    def test_a_computer_that_stays_away_is_given_up_on(self):
+        self.agent.server = lambda: {"host": "127.0.0.1", "port": 1, "key": "k", "path": "/"}
+        with mock.patch.object(self.local, "HOST_BACK_SECONDS", 0), self.assertRaisesRegex(self.local.ModelError, "Lost contact"):
+            self.ask()
+
+    def test_stop_ends_the_wait(self):
+        self.agent.set_state = lambda state: "come back" in state and self.agent.stop_turn.set()
+        self.cuts = 99
+        with self.assertRaises(self.local.Stopped):
+            self.ask()
+        self.assertEqual(self.asked, 1)
+
+
 class SharedModelTests(unittest.TestCase):
     def setUp(self):
         self.local = app.bullpen_local
@@ -8021,6 +8081,42 @@ class LocalContextTests(unittest.TestCase):
         report = app.local_breakdown({**self.made(), "window": 1000, "refused": 3000}, "Qwen")
         self.assertEqual((report["percent"], report["categories"][-1]["percent"]), (300.0, 0.0))
         self.assertIn("did not fit", report["how"])
+
+
+class SqlLayoutTests(unittest.TestCase):
+    """SQL in a proposed command is laid out like a SQL editor does, changing nothing but the spacing."""
+
+    COMMAND = (r"""sqlcmd -S "HOST\SQL" -d Shop -E -s "|" -Q "SET NOCOUNT ON; SELECT c.name, t.name AS type_name FROM sys.columns c """
+               """INNER JOIN sys.types t ON c.id = t.id WHERE c.id = OBJECT_ID('a.B') AND c.n BETWEEN 1 AND 2 AND c.name IN ('x','y');" """)
+
+    def run_page(self, expression, value):
+        script = app.PAGE[app.PAGE.index("// ---- SQL in a proposed command"):app.PAGE.index("// ---- end of SQL")]
+        script += f"\nconst value={json.dumps(value)};process.stdout.write(JSON.stringify({expression}))"
+        done = subprocess.run(["node", "-e", script], capture_output=True, text=True, encoding="utf-8", timeout=60)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return json.loads(done.stdout)
+
+    def test_the_query_in_a_command_is_laid_out_and_the_rest_stays_in_view(self):
+        parts = self.run_page("sqlParts(value)", self.COMMAND)
+        self.assertEqual(parts["shell"].strip(), "sqlcmd -S \"HOST\\SQL\" -d Shop -E -s \"|\" -Q \"\u2039SQL below\u203a\"")
+        laid = self.run_page("formatSql(value).map(p=>p[0]).join('')", parts["queries"][0])
+        self.assertEqual(laid.split("\n"), [
+            "SET NOCOUNT ON;", "SELECT c.name,", "    t.name AS type_name", "FROM sys.columns c", "INNER JOIN sys.types t ON c.id = t.id",
+            "WHERE c.id = OBJECT_ID('a.B')", "    AND c.n BETWEEN 1 AND 2", "    AND c.name IN ('x','y');"])
+        kinds = dict((text, kind) for text, kind in self.run_page("formatSql(value)", parts["queries"][0]))
+        self.assertEqual((kinds["SELECT"], kinds["OBJECT_ID"], kinds["'a.B'"], kinds["1"]), ("kw", "fn", "str", "num"))
+
+    def test_only_the_spacing_ever_changes(self):
+        for sql in ("select * from t -- why; drop\nwhere a='  two  spaces ' or b=\"Q q\"", "SELECT (SELECT max(x) FROM u) AS m FROM t",
+                    "delete from [my table] where id in (select id from old)", "UPDATE t SET a=1, b=N'x''y' WHERE c<>@d /* e */"):
+            laid = self.run_page("formatSql(value).map(p=>p[0]).join('')", sql)
+            self.assertEqual("".join(laid.split()), "".join(sql.split()), laid)
+            self.assertNotRegex(laid, r"--[^\n]*where")
+
+    def test_other_commands_are_left_alone(self):
+        for command in ('git commit -m "update the set of tests"', "echo 'select a file from the list'", "npm run build",
+                        'git commit -m "delete from the list the old one"', 'say "use the new API"', 'x "Create table of contents here"'):
+            self.assertIsNone(self.run_page("sqlParts(value)", command), command)
 
 
 class RemovedWorktreeTests(unittest.TestCase):

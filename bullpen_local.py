@@ -98,6 +98,9 @@ AGENT_START_SECONDS = 20
 AGENT_IDLE_SECONDS = 12 * 3600  # An agent nobody has talked to in this long leaves. Its session can be resumed.
 IDLE_UNLOAD_SECONDS = 5 * 60  # The model is unloaded this long after the last request finishes. keep_loaded_seconds changes it.
 LOAD_SECONDS = 600  # The longest a model is waited for.
+HOST_BACK_SECONDS = 5 * 60  # How long another computer is waited for after losing it, as while it updates or restarts.
+HOST_RETRY_SECONDS = 5
+MOST_CUTS = 3  # Replies cut off part way before giving up: a model that fails every time isn't coming back.
 MEMORY_MARGIN = 1024 ** 3  # Free memory wanted beyond the size of the model's file.
 
 command = None  # Set by the app: command(*arguments) is the command line that starts it again.
@@ -3294,6 +3297,14 @@ class ModelError(Exception):
     pass
 
 
+class Lost(ModelError):
+    """Another computer's reply never arrived, or stopped arriving. cut: it had started."""
+
+    def __init__(self, message, host, cut):
+        super().__init__(message)
+        self.host, self.cut = host, cut
+
+
 class Agent:
     def __init__(self, session_id):
         self.id = session_id
@@ -3521,7 +3532,26 @@ class Agent:
         self.context = 0
 
     def ask(self, messages, tools=True, shown_live=True, limits=None):
-        """One reply from the model, as (text, calls, usage). What's written shows while it's being written."""
+        """One reply from the model, as (text, calls, usage). Another computer that goes quiet part way, as when its
+        Bullpen is updated, is waited for and asked again: nothing of a half-written reply has been acted on."""
+        until, cuts = 0, 0
+        while True:
+            try:
+                return self.reply(messages, tools, shown_live, limits)
+            except Lost as lost:
+                until = until or time.time() + HOST_BACK_SECONDS
+                cuts += lost.cut
+                if cuts >= MOST_CUTS or time.time() >= until:
+                    raise
+                self.partial = []
+                if shown_live:
+                    remove(os.path.join(self.folder, "live.json"))
+                self.set_state(f"waiting for {lost.host} to come back")
+                self.stop_turn.wait(HOST_RETRY_SECONDS)
+                self.check_stop()
+
+    def reply(self, messages, tools=True, shown_live=True, limits=None):
+        """One try at a reply. What's written shows while it's being written."""
         server = self.server()
         away = server.get("host")  # Another computer's model, whose loading and reading happen out of sight here.
         self.set_state(f"waiting for {away}" if away else "working")
@@ -3531,7 +3561,7 @@ class Agent:
         body = json.dumps({"messages": messages, **offered, **reply_options(), **(limits or {}), "stream": True,
                            "stream_options": {"include_usage": True}, "cache_prompt": True}).encode()
         thought = self.thought = []  # What it reasoned before replying, if it does.
-        text, calls, usage, finish, shown = [], {}, {}, "", 0
+        text, calls, usage, finish, shown, started = [], {}, {}, "", 0, False
         self.partial = text
         connection = http.client.HTTPConnection(server.get("host", "127.0.0.1"), server["port"], timeout=900)
         try:
@@ -3549,7 +3579,7 @@ class Agent:
                     raise ModelError(f"{away} no longer allows this computer, or has stopped sharing. Connect again under "
                                      "Settings, Model sharing.")
                 raise refusal(response.status, problem, away)
-            done, replying = False, False
+            done, replying, started = False, False, True
             for line in iter(response.readline, b""):
                 self.check_stop()
                 if not line.startswith(b"data:"):
@@ -3592,11 +3622,13 @@ class Agent:
                     write_json(os.path.join(self.folder, "live.json"), {"text": "".join(text)[-20000:]})
             self.check_stop()
             if not done and not finish:
-                raise ModelError("Lost the model's server: it stopped part way through its reply.")
+                problem = "Lost the model's server: it stopped part way through its reply."
+                raise Lost(problem, away, True) if away else ModelError(problem)
         except (OSError, http.client.HTTPException, ValueError) as exc:
             self.check_stop()  # Dropping the connection to stop looks like a failure.
             if away:
-                raise ModelError(f"Lost contact with {away}: {exc}. Check it's on, with Bullpen running and sharing.") from None
+                raise Lost(f"Lost contact with {away}: {exc}. Check it's on, with Bullpen running and sharing.", away,
+                           started) from None
             raise ModelError(f"Lost the model's server: {exc}") from None
         finally:
             self.sock = None

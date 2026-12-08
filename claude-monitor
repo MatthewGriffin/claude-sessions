@@ -1402,6 +1402,7 @@ class Monitor:
             "status": "waiting" if asking else "busy" if busy else "idle", "kind": "", "pid": session.get("pid"), "cwd": session.get("cwd", ""),
             "project": os.path.basename(session.get("cwd", "").rstrip("/\\")), "branch": "",
             "model": bullpen_local.model_label(session.get("model", "")), "context": format_tokens(transcript.context),
+            "away": str(session.get("model", "")).startswith(bullpen_local.REMOTE),  # Another computer runs the model.
             "up": format_age(time.time() - started / 1000) if started else "-", "quiet": int(quiet) if quiet is not None else None,
             "title": transcript.title[:MAX_TEXT], "prompt": transcript.prompt[:MAX_TEXT], "said": transcript.text[:MAX_TEXT],
             "now": now[:MAX_TEXT], "actions": [a[:MAX_TEXT] for a in reversed(transcript.actions)], "subagents": [],
@@ -12003,6 +12004,7 @@ button.deny{color:var(--bad)}
 #replyAttach,#replyCamera{flex:none;align-self:stretch;padding:0 10px}
 .qimgs{display:flex;flex-wrap:wrap;gap:4px;margin-top:4px}.qimgs img{width:36px;height:36px;object-fit:cover;border-radius:3px}
 div.askdetail.diff{flex:1 1 100%;max-height:40vh;overflow:auto;border:1px solid var(--line);border-radius:4px;font-family:ui-monospace,SFMono-Regular,Consolas,monospace}div.askdetail.diff div{white-space:pre-wrap}
+.askdetail.sql{max-height:40vh;line-height:1.5;color:#d4d4d4}.sql-kw{color:#569cd6}.sql-fn{color:#dcdcaa}.sql-str{color:#ce9178}.sql-num{color:#b5cea8}.sql-com{color:#6a9955}.sql-var{color:#9cdcfe}.sql-id{color:#4ec9b0}.sqlexact{flex:1 1 100%;min-width:0;font-size:12px;color:var(--dim)}
 .askline{flex:1 1 100%;font-weight:700;overflow-wrap:anywhere}.askdetail{flex:1 1 100%;margin:0;max-height:30vh;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;font-size:12px;background:#14161f;border-radius:4px;padding:6px 8px}
 .filechip{font-size:11px;border:1px solid var(--line);border-radius:4px;padding:3px 6px;overflow-wrap:anywhere}
 .pimg.pfile{width:auto;max-width:180px;display:flex;align-items:center;padding-right:8px}.pfile .filechip{overflow:hidden;max-height:100%}
@@ -12075,7 +12077,7 @@ label.setCheck{display:flex;gap:8px;align-items:center;color:var(--text);font-si
 <label id="newCopilotModelRow" hidden>Model<select id="newCopilotModel"></select><input id="newCopilotOther" aria-label="Model id" placeholder="Model id" autocomplete="off" maxlength="100" hidden></label><label id="newCopilotEffortRow" hidden>Effort<select id="newCopilotEffort"><option value="">Default</option><option value="low">Low</option><option value="medium">Medium</option><option value="high">High</option><option value="xhigh">Extra high</option><option value="max">Max</option></select></label>
 <label id="newModeRow">Permissions<select id="newMode"><option value="manual">Ask me first</option><option value="acceptEdits">Accept file edits automatically</option><option value="plan">Plan only</option><option value="auto">Auto (Claude Code decides what needs asking)</option></select></label>
 <details id="newTools"><summary id="newToolsSummary">Tools</summary><div id="newToolsBox"></div></details>
-<p id="newLocalNote" class="note" hidden>The model runs on this computer, and Bullpen sends nothing anywhere itself. Its file tools stay in this folder unless you allow more, but a command, MCP server or extension you allow can do anything you can, including using the network. It keeps running after you close the window. Small models make mistakes, so check what it tells you.</p>
+<p id="newLocalNote" class="note" hidden><span id="newLocalWhere">The model runs on this computer, and Bullpen sends nothing anywhere itself.</span> Its file tools stay in this folder unless you allow more, but a command, MCP server or extension you allow can do anything you can, including using the network. It keeps running after you close the window. Small models make mistakes, so check what it tells you.</p>
 <p id="newNote" class="note">It runs without a terminal and works directly in this folder. You can reply and approve from this app, and it keeps running after you close the window. If the folder isn't trusted yet, you'll be asked first.</p>
 <label class="check"><input id="newWorktree" type="checkbox">In its own git worktree (a new branch in a folder beside the project, kept until you remove it)</label>
 <div id="trustAsk" role="alert" hidden><p><b>Trust this folder?</b> <code id="trustPath"></code></p><p>The session will be able to read, edit and run files here, and any hooks or settings the folder defines will apply. Only trust a project you created or know is safe. This is remembered for future sessions.</p><div class="row"><button type="button" id="trustNo">Don't trust</button><button type="button" id="trustYes" class="deny">Trust and start session</button></div></div>
@@ -13490,7 +13492,7 @@ function localFoot(s){
  $('replySend').textContent=question?'Answer':s.status==='idle'?'Send':'Queue';
  $('replyText').placeholder=question?'Type your answer\u2026':busy?'It\u2019s working. A message sent now reaches it after its current step.':'Reply\u2026 (Enter to send, Shift+Enter for a new line)';
  const asking=s.status==='waiting'&&s.attention&&s.attention.ask?s.attention:null;
- $('replyNote').textContent=asking?'':'This model runs on your computer. '+(s.mode==='Allow everything'?'It changes files and runs commands without asking.':s.mode==='Plan only'?'It reads files and plans, but changes nothing.':s.mode==='Accept edits'?'It changes files in this folder without asking, and asks before running a command.':s.mode==='Ask me first'?'It asks before every change and command.':'It asks before changing a file or running a command, unless your message asked for exactly that.')+' Type / to change settings.';
+ $('replyNote').textContent=asking?'':(s.away?'This model runs on another computer. ':'This model runs on your computer. ')+(s.mode==='Allow everything'?'It changes files and runs commands without asking.':s.mode==='Plan only'?'It reads files and plans, but changes nothing.':s.mode==='Accept edits'?'It changes files in this folder without asking, and asks before running a command.':s.mode==='Ask me first'?'It asks before every change and command.':'It asks before changing a file or running a command, unless your message asked for exactly that.')+' Type / to change settings.';
  const want=asking?'ask'+asking.ask:busy?'busy':s.canUndo?'undo':'';
  if(want===keysFor)return;
  keysFor=want;$('keys').replaceChildren();
@@ -13503,7 +13505,7 @@ function localFoot(s){
  }else if(asking){
   el('div','askline',$('keys'),asking.message+'?');
   if(asking.diff)diffLines(el('div','diff askdetail',$('keys')),asking.diff);
-  else el('pre','askdetail',$('keys'),asking.detail);
+  else showCommand($('keys'),asking.detail);
   keyButton('Allow','primary',{action:'allow',ask:asking.ask});
   keyButton('Deny','deny',{action:'deny',ask:asking.ask});
   const all=el('button','',$('keys'),'Allow all');all.type='button';
@@ -13580,7 +13582,7 @@ function updateFoot(s){
  if(permission){
   el('div','askline',$('keys'),(s.hosted?'Asking permission: ':'Asking permission in its own terminal: ')+(a.message||''));
   if(a.diff)diffLines(el('div','diff askdetail',$('keys')),a.diff);
-  else if(a.detail&&a.detail!==a.message)el('pre','askdetail',$('keys'),a.detail);
+  else if(a.detail&&a.detail!==a.message)showCommand($('keys'),a.detail);
  }
  if(plan){
   const box=el('div','md planview',$('keys'));box.setAttribute('role','region');box.setAttribute('aria-label','Plan');
@@ -13740,6 +13742,99 @@ function questionRow(m){
  });
  return box;
 }
+// ---- SQL in a proposed command, laid out and coloured as a SQL editor would. Only the spacing changes.
+const SQL_TOKEN=/(\s+)|(--[^\n]*)|(\/\*[\s\S]*?(?:\*\/|$))|(N?'(?:[^']|'')*'?)|(\[[^\]\n]*\]?|"(?:[^"\n]|"")*"?)|(@@?\w+|\$\w+)|(\d+(?:\.\d+)?(?![\w]))|([A-Za-z_#][\w#$]*)|(\\.|<>|<=|>=|!=|\|\||::|[\s\S])/g;
+const SQL_KINDS=['ws','com','com','str','id','var','num','word','punct'];
+const SQL_WORDS=new Set(('ADD ALL ALTER AND ANY APPLY AS ASC BEGIN BETWEEN BIGINT BIT BY CASE CAST CHAR CHECK COLUMN COMMIT CONSTRAINT CREATE CROSS DATABASE '+
+ 'DATE DATETIME DECIMAL DECLARE DEFAULT DELETE DESC DISTINCT DROP ELSE END EXCEPT EXEC EXECUTE EXISTS FOREIGN FROM FULL FUNCTION GO GROUP HAVING IF IN INDEX '+
+ 'INNER INSERT INT INTERSECT INTO IS JOIN KEY LEFT LIKE LIMIT MERGE NOCOUNT NOLOCK NOT NULL NVARCHAR OFF OFFSET ON OR ORDER OUTER OVER PARTITION PRIMARY PROC '+
+ 'PROCEDURE REFERENCES RETURN RIGHT ROLLBACK ROWS SCHEMA SELECT SET TABLE THEN TOP TRAN TRANSACTION TRIGGER TRUNCATE UNION UNIQUE UPDATE USE USING VALUES '+
+ 'VARCHAR VIEW WHEN WHERE WHILE WITH').split(' '));
+const SQL_CLAUSES=new Set(['SELECT','FROM','WHERE','HAVING','UNION','EXCEPT','INTERSECT','INSERT','VALUES','UPDATE','SET','DELETE','DECLARE','EXEC','MERGE','USING','LIMIT','OFFSET','GO']);
+const SQL_JOINERS=new Set(['INNER','LEFT','RIGHT','FULL','CROSS','OUTER']);
+function sqlTokens(sql){
+ const found=[];let space='';
+ for(const m of sql.matchAll(SQL_TOKEN)){
+  const kind=SQL_KINDS[m.slice(1).findIndex(g=>g!==undefined)];
+  if(kind==='ws'){space+=m[0];continue}
+  found.push({text:m[0],kind,space,upper:kind==='word'?m[0].toUpperCase():m[0]});space='';
+ }
+ return found;
+}
+// [[text, colour]] pieces of the SQL, each clause on its own line.
+function formatSql(sql){
+ const t=sqlTokens(sql),out=[],frames=[{query:true,indent:0,clause:'',between:false}];
+ let broke=true,joining=false;
+ const line=extra=>{
+  const f=frames[frames.length-1],text='\n'+' '.repeat(f.indent+extra);
+  if(!out.length)return;
+  if(broke)out[out.length-1]=[text,''];else out.push([text,'']);
+  broke=true;
+ };
+ for(let i=0;i<t.length;i++){
+  const k=t[i],f=frames[frames.length-1],word=k.upper,next=t[i+1]&&t[i+1].upper,after=t[i+2]&&t[i+2].upper,prev=t[i-1]&&t[i-1].upper;
+  if(f.query&&k.kind==='word'){
+   const joins=SQL_JOINERS.has(word)&&(next==='JOIN'||next==='APPLY'||SQL_JOINERS.has(next)&&(after==='JOIN'||after==='APPLY'));
+   if(joins&&!joining){line(0);joining=true;f.clause='JOIN'}
+   else if((word==='JOIN'||word==='APPLY')){if(!joining){line(0);f.clause='JOIN'}joining=false}
+   else if((word==='GROUP'||word==='ORDER')&&next==='BY'){line(0);f.clause=word}
+   else if(SQL_CLAUSES.has(word)&&!(word==='FROM'&&prev==='DELETE')){line(0);f.clause=word;f.between=false}
+   else if(word==='BETWEEN')f.between=true;
+   else if(word==='AND'&&f.between)f.between=false;
+   else if(word==='AND'||word==='OR')line(4);
+  }
+  if(k.text===')'&&frames.length>1){const shut=frames.pop();if(shut.query)line(0)}
+  const gap=broke?'':k.space?' ':'';
+  if(gap)out.push([gap,'']);
+  const colour=k.kind==='word'?(SQL_WORDS.has(word)?'kw':next==='('?'fn':''):k.kind==='punct'?'':k.kind;
+  out.push([k.text,colour]);broke=false;
+  const now=frames[frames.length-1];
+  if(k.text==='('){
+   const query=next==='SELECT'||next==='WITH';
+   frames.push({query,indent:now.indent+(query?4:0),clause:'',between:false});
+   if(query)line(0);
+  }else if(k.text===';'){frames.length=1;frames[0].clause='';frames[0].between=false;line(0)}
+  else if(k.text===','&&now.query&&(now.clause==='SELECT'||now.clause==='SET'))line(4);
+  else if(k.kind==='com'&&k.text.startsWith('--'))line(0);  // Or what follows would read as part of the comment.
+ }
+ if(broke&&out.length&&out[out.length-1][0].startsWith('\n'))out.pop();
+ return out;
+}
+// Ordinary English starts the same way ("update the set of tests", "select a file from the list"), so more is asked for.
+const SQL_STARTS=new RegExp('^\\s*(?:(?:--[^\\n]*\\n|/\\*[\\s\\S]*?\\*/)\\s*)*(?:'+[
+ 'SELECT\\s+(?:DISTINCT\\s+)?(?:TOP\\s*\\(?\\s*\\d+\\s*\\)?\\s+)?(?:\\*|@@?\\w+|\\d|N?\'|\\(|CASE\\b|[\\w\\[\\].]+\\s*[(,=]|[\\w\\[\\].]+(?:\\s+AS\\s+[\\w\\[\\]]+)?(?:\\s+FROM\\b|\\s*,))',
+ 'INSERT\\s+INTO\\s+[\\w\\[\\].#@]+\\s*(?:\\(|VALUES\\b|SELECT\\b)',
+ 'UPDATE\\s+[\\w\\[\\].#@]+(?:\\s+(?:AS\\s+)?\\w+)?\\s+SET\\s+[\\w\\[\\].@]+\\s*[-+]?=',
+ 'DELETE\\s+(?:TOP\\b|FROM\\s+[\\w\\[\\].#@]+\\s*(?:WHERE\\b|;|$|INNER\\b|WITH\\b))',
+ 'WITH\\s+[\\w\\[\\]]+(?:\\s*\\([^)]*\\))?\\s+AS\\s*\\(',
+ '(?:CREATE|ALTER|DROP)\\s+(?:OR\\s+ALTER\\s+)?(?:UNIQUE\\s+)?(?:TABLE|VIEW|PROC|PROCEDURE|FUNCTION|INDEX|DATABASE|SCHEMA|TRIGGER)\\s+(?:IF\\s+(?:NOT\\s+)?EXISTS\\s+)?[\\w\\[\\].#]+\\s*(?:\\(|;|$|ADD\\b|AS\\b|ON\\b|DROP\\b|ALTER\\b|WITH\\b|@)',
+ 'TRUNCATE\\s+TABLE\\b','MERGE\\s+(?:INTO\\s+)?[\\w\\[\\].#]+[\\s\\S]*?\\bUSING\\b','DECLARE\\s+@','SET\\s+(?:NOCOUNT|TRANSACTION|ANSI_\\w+|XACT_ABORT)\\b',
+ 'EXEC(?:UTE)?\\s+(?:@|sp_|xp_|[\\w\\[\\]]+\\.)','USE\\s+\\[?\\w+\\]?\\s*(?:;|$|GO\\b)'].join('|')+')','i');
+// The SQL in a command: {shell: the command with each query marked, queries: [...]}, or null if it has none.
+function sqlParts(command){
+ if(SQL_STARTS.test(command))return {shell:'',queries:[command]};
+ const queries=[];
+ // A here-string of PowerShell's, or an ordinary quoted argument.
+ const shell=command.replace(/(@")\r?\n([\s\S]*?)\r?\n("@)|(@')\r?\n([\s\S]*?)\r?\n('@)|(")((?:[^"\\`]|\\[\s\S]|`[\s\S]|"")*)(")|(')((?:[^']|'')*)(')/g,(all,...g)=>{
+  const at=g[0]?0:g[3]?3:g[6]!==undefined?6:9,[open,body,close]=g.slice(at,at+3);
+  if(!SQL_STARTS.test(body))return all;
+  queries.push(body);
+  return open+'‹SQL'+(queries.length>1?' '+queries.length:'')+' below›'+close;
+ });
+ return queries.length?{shell,queries}:null;
+}
+function showCommand(parent,detail){
+ const parts=sqlParts(detail);
+ if(!parts){el('pre','askdetail',parent,detail);return}
+ if(parts.shell)el('pre','askdetail',parent,parts.shell);
+ for(const query of parts.queries){
+  const pre=el('pre','askdetail sql',parent);
+  for(const [text,colour] of formatSql(query)){if(colour)el('span','sql-'+colour,pre,text);else pre.append(text)}
+ }
+ const exact=el('details','sqlexact',parent);
+ el('summary','',exact,'Exact command');el('pre','askdetail',exact,detail);
+}
+// ---- end of SQL
 // Markdown in Claude's replies, built as elements (never as HTML), so nothing in a reply can run or restyle the page.
 const MD_FENCE=/^ {0,3}(`{3,}|~{3,})\s*([^`\s]*)/,MD_HEAD=/^ {0,3}(#{1,6})\s+(.*?)(?:\s+#+)?\s*$/,MD_RULE=/^ {0,3}([-*_])(?:\s*\1){2,}\s*$/;
 const MD_ITEM=/^(\s*)([-*+]|\d{1,9}[.)])\s+(.*)$/,MD_QUOTE=/^ {0,3}>\s?/,MD_ALIGN=/^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$/;
@@ -15058,6 +15153,7 @@ async function loadLocal(){
  showNetwork(d);
  const i=d.install;
  const away=list.value.startsWith('remote:');  // Runs on another computer, so needs no llama.cpp here.
+ $('newLocalWhere').textContent=away?'The model runs on another computer, so your messages and what it reads are sent to it over your network, unencrypted.':'The model runs on this computer, and Bullpen sends nothing anywhere itself.';
  $('newEngine').hidden=d.installed||away;
  $('newStart').disabled=$('newProg').value==='local'&&!d.installed&&!away;
  $('newEngineGet').hidden=i.running||!d.download;

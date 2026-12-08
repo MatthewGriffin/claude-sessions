@@ -97,6 +97,8 @@ the sharing computer's window with a 6-digit code: check it matches and press **
 connects again without asking, until you **Revoke** it in Settings. If it isn't
 found (another network or a VPN), pair by its address instead.
 Only the model runs on the sharing computer: the session, its files and its commands stay where you started it.
+If that computer drops out part way, as while its Bullpen updates, the session waits up to five minutes for it
+and asks again.
 What is sent, including file contents the model reads, **isn't encrypted**, so use it only on a network you trust. Off
 until you turn it on; the sharing computer must have Bullpen running, and allow port 8790 through its firewall.
 
@@ -126,6 +128,9 @@ Copilot and local sessions on this computer (not tools' output), newest first. R
 `bullpen/<name>` in a folder beside the project, so two sessions don't overwrite each other. Bullpen never removes
 it: merge the branch, then `git worktree remove` it. Once it's removed, Bullpen offers to start a session in the
 project's own folder, for Claude, Copilot and local sessions alike, and ends the old one once the new one starts.
+
+**SQL in a command** waiting for approval is laid out and coloured as a SQL editor would, with the untouched
+command under **Exact command**.
 
 **Context of a local session:** the **Context** tab shows what its last request was made of: instructions, tools
 (Bullpen's, MCP servers', extensions'), skills, memory files, your messages, replies, tool results and pictures, with
