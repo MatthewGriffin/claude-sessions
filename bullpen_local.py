@@ -2735,6 +2735,29 @@ def send_now(session_id, item_id):
     return True
 
 
+def live_view(progress, thought, text, calls):
+    """What to show of a reply still arriving, as {"head", "text"}: whichever part of it is being worked on now."""
+    if calls:
+        call = calls[max(calls)]
+        asked = call["arguments"][-20000:].replace("\\n", "\n").replace("\\t", "\t").replace('\\"', '"')  # Readable, not JSON.
+        return {"head": f"Writing a {call['name'] or 'tool'} request \u00b7 {len(call['arguments']):,} characters", "text": asked}
+    if text:
+        return {"head": "Writing its reply", "text": "".join(text)[-20000:]}
+    if thought:
+        thinking = "".join(thought)
+        return {"head": f"Thinking \u00b7 {len(thinking):,} characters", "text": thinking[-20000:]}
+    with contextlib.suppress(KeyError, TypeError, ZeroDivisionError):
+        new = progress["total"] - progress.get("cache", 0)
+        done = max(0, progress["processed"] - progress.get("cache", 0))
+        return {"head": f"Reading the conversation \u00b7 {min(100, 100 * done // new)}% of {new:,} new tokens", "text": ""}
+    return None
+
+
+def live(session_id):
+    """The reply the model is part way through, as {"head", "text"}, or {}."""
+    return read_json(os.path.join(session_dir(session_id), "live.json"), {}) or {}
+
+
 def live_text(session_id):
     """What the model has written so far of the reply it's on."""
     return (read_json(os.path.join(session_dir(session_id), "live.json"), {}) or {}).get("text", "")
@@ -3668,10 +3691,11 @@ class Agent:
         messages = with_pictures(messages, can_see(self.about["model"]))
         self.cut = False  # Whether the reply stopped at its length limit.
         body = json.dumps({"messages": messages, **offered, **reply_options(), **(limits or {}), "stream": True,
-                           "stream_options": {"include_usage": True}, "cache_prompt": True}).encode()
+                           "stream_options": {"include_usage": True}, "cache_prompt": True,
+                           "return_progress": True}).encode()  # How far it has read, from llama.cpp versions that can say.
         thought = self.thought = []  # What it reasoned before replying, if it does.
         text, calls, usage, finish, shown, started = [], {}, {}, "", 0, False
-        sent_at, why = time.time(), ""
+        sent_at, why, reading = time.time(), "", None
         self.partial = text
         connection = http.client.HTTPConnection(server.get("host", "127.0.0.1"), server["port"], timeout=900)
         try:
@@ -3716,6 +3740,7 @@ class Agent:
                         raise ModelError(f"The other computer couldn't run the model: {str(piece['error'])[:1500]}")
                     raise ModelError(f"The model's server failed: {str(piece['error'])[:300]}")
                 usage = piece.get("usage") or usage
+                reading = piece.get("prompt_progress") or reading
                 for choice in piece.get("choices") or []:
                     delta = choice.get("delta") or {}
                     if away and not replying:
@@ -3732,9 +3757,12 @@ class Agent:
                         function = part.get("function") or {}
                         call["name"] += function.get("name") or ""
                         call["arguments"] += function.get("arguments") or ""
-                if shown_live and text and time.time() - shown > 0.5:
-                    shown = time.time()
-                    write_json(os.path.join(self.folder, "live.json"), {"text": "".join(text)[-20000:]})
+                if shown_live and time.time() - shown > 0.5:
+                    view = live_view(reading, thought, text, calls)
+                    if view:
+                        shown = time.time()
+                        with contextlib.suppress(OSError):  # A view that couldn't be saved mustn't end the reply.
+                            write_json(os.path.join(self.folder, "live.json"), view)
             self.check_stop()
             if not done and not finish:
                 asking = sum(len(call["arguments"]) for call in calls.values())

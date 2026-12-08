@@ -13822,6 +13822,7 @@ function toolDetailsRow(m,open,agent){
 // line ("✢ Warping… (9m 5s · ↓ 19.4k tokens)"), then folded like a tool row, the running output.
 const liveRow=el('details','liverow');liveRow.dataset.seq='live';
 const liveSummary=el('summary','',liveRow),liveOut=el('pre','',liveRow),liveMore=el('div','livemore',liveRow);
+let liveOpened=false;
 function renderLive(s,live){
  const body=$('histBody'),agents=s?s.subagents.filter(a=>a.state==='working'):[],busy=s&&s.status==='busy',tasks=s&&s.background||[];
  if(!busy&&!agents.length&&!tasks.length){liveRow.remove();return}
@@ -13831,8 +13832,14 @@ function renderLive(s,live){
  const head=(live&&live.head)||(busy&&!waitsOnTasks(s)?(s.now||'Working')+quiet:who()+' has finished its turn, but '+waitingOn+' are still running');
  if(liveSummary.textContent!==head)liveSummary.textContent=head;
  const text=live?live.lines.join('\n'):'';
- if(liveOut.textContent!==text)liveOut.textContent=text;
+ // A local model's reply is shown as it arrives, unless the row has been folded shut since.
+ if(s.provider==='local'&&text&&!liveOpened){liveRow.open=true;liveOpened=true}
  liveOut.hidden=!text;
+ if(liveOut.textContent!==text){
+  const following=liveOut.scrollHeight-liveOut.scrollTop-liveOut.clientHeight<40;
+  liveOut.textContent=text;
+  if(following)liveOut.scrollTop=liveOut.scrollHeight;
+ }
  liveMore.replaceChildren(
   ...agents.map(a=>el('div','',null,'Subagent '+(a.description||a.type)+': '+(a.now||a.last||'working'))),
   ...tasks.map(t=>el('div','',null,'Background: '+t.description+(t.running!==null?' · running for '+age(t.running):''))));
@@ -14574,7 +14581,7 @@ function openHistory(s,fromUrl){
  setRenaming(false);
  $('histBody').replaceChildren();shownMessages=[];$('histChanges').replaceChildren();changeFolds.clear();changedCount=0;$('prBox').replaceChildren();prPicked.clear();prShown=false;prNew=0;prAt=0;prSig='';prData=null;
  $('histHint').textContent=s.cwd+' · pid '+s.pid+(s.hosted?' · keeps running after you close this app':'');
- $('replyErr').textContent='';$('replyText').value='';pendingImages=[];$('replySlow').textContent='';pastedTexts=[];renderPending();keysFor=null;$('keys').replaceChildren();$('screen').textContent='';delete $('screen').dataset.prompt;liveRow.remove();liveSummary.textContent='';liveRow.open=false;agentsOpen.clear();agentsSeen.clear();agentRev=null;commandList=[];commandsFor=null;closeCommands();loadCommands();$('agentList').replaceChildren();$('startedBox').replaceChildren();startedShown=0;startedSig='';$('reqBox').replaceChildren();$('reqBox').hidden=true;requestCount=0;$('notesBox').replaceChildren();$('notesBox').hidden=true;noteCount=0;$('cmdHist').replaceChildren();$('btwBox').hidden=true;btwCount=0;panelShown='';$('panelLive').hidden=true;$('panelLive').dataset.shown='';$('ctxBox').replaceChildren();lastContext=null;
+ $('replyErr').textContent='';$('replyText').value='';pendingImages=[];$('replySlow').textContent='';pastedTexts=[];renderPending();keysFor=null;$('keys').replaceChildren();$('screen').textContent='';delete $('screen').dataset.prompt;liveRow.remove();liveSummary.textContent='';liveRow.open=false;liveOpened=false;agentsOpen.clear();agentsSeen.clear();agentRev=null;commandList=[];commandsFor=null;closeCommands();loadCommands();$('agentList').replaceChildren();$('startedBox').replaceChildren();startedShown=0;startedSig='';$('reqBox').replaceChildren();$('reqBox').hidden=true;requestCount=0;$('notesBox').replaceChildren();$('notesBox').hidden=true;noteCount=0;$('cmdHist').replaceChildren();$('btwBox').hidden=true;btwCount=0;panelShown='';$('panelLive').hidden=true;$('panelLive').dataset.shown='';$('ctxBox').replaceChildren();lastContext=null;
  updateFoot(s);showUsage();
  let saved=null;try{saved=localStorage.getItem('filesOpen')}catch(e){}
  setFilesOpen(!singleColumn.matches&&(saved?saved==='1':innerWidth>=1100),false);  // On a phone, the chat comes first.
@@ -16205,8 +16212,9 @@ def run_web(monitor, port, open_browser, app_browser_command=None, browser_pid=N
                 session_id = query.get("id", [""])[0]
                 session = next((s for s in monitor.snapshot()["sessions"] if s["id"] == session_id), None)
                 if session and session["provider"] == "local":
-                    said = bullpen_local.live_text(session_id)  # What the model has written of the reply it's on.
-                    self.send_json(200, {"screen": "", "live": {"head": "", "lines": said.split("\n") if said else []},
+                    now = bullpen_local.live(session_id)  # The reply it's part way through.
+                    said = now.get("text", "")
+                    self.send_json(200, {"screen": "", "live": {"head": now.get("head", ""), "lines": said.split("\n") if said else []},
                                          "options": [], "panel": None})
                 elif session and session["hosted"]:
                     screen = session_screen(session["tmux"])

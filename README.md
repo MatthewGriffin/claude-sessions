@@ -131,6 +131,10 @@ Copilot and local sessions on this computer (not tools' output), newest first. R
 it: merge the branch, then `git worktree remove` it. Once it's removed, Bullpen offers to start a session in the
 project's own folder, for Claude, Copilot and local sessions alike, and ends the old one once the new one starts.
 
+**A local model's reply shows as it arrives:** its thinking, its answer, and the tool request it is writing (such as a
+large file edit), in the last row of the chat. While it reads a long prompt, newer llama.cpp versions also say how far
+it has got.
+
 **SQL in a command** waiting for approval is laid out and coloured as a SQL editor would, with the untouched
 command under **Exact command**.
 

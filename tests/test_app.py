@@ -6270,6 +6270,24 @@ class CopilotReviewProgramTests(unittest.TestCase):
         self.assertEqual(self.chosen("copilot.cmd", path=""), "copilot.cmd")
 
 
+class LiveReplyTests(unittest.TestCase):
+    """A local model's reply shows as it arrives, whichever part of it that is."""
+
+    def test_each_stage_of_a_reply_is_shown(self):
+        view = app.bullpen_local.live_view
+        self.assertIsNone(view(None, [], [], {}))
+        self.assertEqual(view({"total": 1100, "cache": 100, "processed": 600}, [], [], {})["head"],
+                         "Reading the conversation \u00b7 50% of 1,000 new tokens")
+        self.assertEqual(view(None, ["Let me ", "see"], [], {}), {"head": "Thinking \u00b7 10 characters", "text": "Let me see"})
+        self.assertEqual(view(None, ["x"], ["Done."], {})["text"], "Done.")
+        asking = view(None, ["x"], ["I'll write it."], {0: {"name": "write_file", "arguments": '{"content":"a\\nb \\"c\\"'}})
+        self.assertIn("write_file", asking["head"])
+        self.assertEqual(asking["text"], '{"content":"a\nb "c"')
+
+    def test_a_server_that_says_nothing_of_its_progress_is_no_trouble(self):
+        self.assertIsNone(app.bullpen_local.live_view({"total": 5, "cache": 5, "processed": 5}, [], [], {}))
+
+
 class ChangeOrderTests(unittest.TestCase):
     """A file's changes are listed down the file, with line numbers as the file now stands."""
 
