@@ -285,8 +285,9 @@ the model, `/compact` and `/clear` wait until it's idle.
   the reply box. An answer never approves a change or a command.
 - **Undo:** **Undo last changes** (or `/undo`) puts back the files that the last message's edits changed, and can be
   repeated for earlier ones (up to 20). A file changed since is left alone. What commands changed isn't undone.
-- **Side questions:** `/btw QUESTION` is answered from the conversation so far, without tools, and neither it nor the
-  answer becomes part of it. While it's working, it's answered between steps.
+- **Side questions:** `/btw QUESTION` (or `/ask`) is answered from the conversation so far, without tools, and neither
+  it nor the answer becomes part of it. It can be asked while the session works: it's answered during a command or an
+  approval, and otherwise as soon as the model finishes the reply it's writing.
 - **Goal:** `/goal TEXT` keeps one objective in the model's instructions, so it survives summaries. `/goal off` clears
   it. A goal never approves a change or a command.
 - Its file tools can't leave the folders you've allowed, including through links that point out of them, or change

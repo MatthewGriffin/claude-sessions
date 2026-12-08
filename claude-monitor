@@ -399,12 +399,24 @@ def read_names():
         return {}
 
 
+def replace_file(temporary, path):
+    """os.replace, trying again while Windows refuses because another program has the file open this instant."""
+    for attempt in range(40):
+        try:
+            os.replace(temporary, path)
+            return
+        except PermissionError:
+            if attempt == 39:
+                raise
+            time.sleep(0.05)
+
+
 def write_json_file(path, value):
     os.makedirs(os.path.dirname(path), exist_ok=True)  # Such as monitor/status, which only the status line writes to.
     temporary = f"{path}.{os.getpid()}.{threading.get_ident()}"
     with open(temporary, "w") as handle:
         json.dump(value, handle)
-    os.replace(temporary, path)
+    replace_file(temporary, path)
 
 
 def write_names(names):
@@ -2471,7 +2483,7 @@ def save_printers(hosts):
     temporary = f"{PRINTERS_FILE}.{os.getpid()}"
     with open(temporary, "w") as handle:
         json.dump({"printers": hosts}, handle)
-    os.replace(temporary, PRINTERS_FILE)
+    replace_file(temporary, PRINTERS_FILE)
 
 
 def printer_info(host, timeout=3):
@@ -3101,7 +3113,7 @@ def save_cameras(cameras):
     descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(descriptor, "w") as handle:
         json.dump({"cameras": [{"url": c["url"], "name": c["name"], "crop": c.get("crop")} for c in cameras]}, handle)
-    os.replace(temporary, CAMERAS_FILE)
+    replace_file(temporary, CAMERAS_FILE)
 
 
 def cameras_view():
@@ -3338,7 +3350,7 @@ def download_cloudflared():
         if not hmac.compare_digest(sha.hexdigest(), digest.split(":", 1)[1].lower()):
             raise OSError("the download didn't match Cloudflare's checksum")
         os.chmod(temporary, 0o755)
-        os.replace(temporary, target)
+        replace_file(temporary, target)
     finally:
         with contextlib.suppress(OSError):
             os.remove(temporary)
@@ -3882,6 +3894,21 @@ def subagent_meta(transcript_path):
         return {}
 
 
+def moved_by(line, hunks):
+    """How far an edit, as its patch's hunks, moves what was at `line` before it."""
+    moved = 0
+    for hunk in hunks:
+        at = hunk.get("oldStart") or 0
+        for text in hunk.get("lines") or []:
+            kind = str(text)[:1]
+            if kind == "+":
+                moved += at <= line
+            elif kind != "\\":  # "\ No newline at end of file" is no line of it.
+                moved -= kind == "-" and at < line
+                at += 1
+    return moved
+
+
 def note_file_change(files, result):
     """Add one edit, as recorded by Claude Code alongside a tool's result, to {path: change}."""
     if not isinstance(result, dict) or not isinstance(result.get("structuredPatch"), list) or not result.get("filePath"):
@@ -3897,6 +3924,10 @@ def note_file_change(files, result):
         "path": result["filePath"], "created": created, "added": 0, "removed": 0, "hunks": [], "omittedLines": 0,
     })
     kept = sum(len(hunk["lines"]) for hunk in change["hunks"])
+    if not result.get("foundLater"):  # Line numbers found in the file as it is now already allow for later edits.
+        for earlier in change["hunks"]:
+            if earlier["newStart"]:
+                earlier["newStart"] += moved_by(earlier["newStart"], hunks)
     for hunk in hunks:
         lines = [str(line) for line in hunk.get("lines") or []]
         change["added"] += sum(line.startswith("+") for line in lines)
@@ -3906,6 +3937,7 @@ def note_file_change(files, result):
         if room > 0:
             change["hunks"].append({"oldStart": hunk.get("oldStart"), "newStart": hunk.get("newStart"), "lines": lines[:room]})
             kept += min(room, len(lines))
+    change["hunks"].sort(key=lambda hunk: hunk["newStart"] or 0)  # Down the file, not in the order they were made.
 
 
 MAX_CHAT_DIFF_LINES = 200  # Of one edit, shown in the chat. Files changed has more.
@@ -4918,7 +4950,7 @@ def note_copilot_edit(files, name, arguments, cwd="", diff=""):
         lines = ["-" + line for line in old.split("\n")] if old else []
         lines += ["+" + line for line in new.split("\n")] if new else []
         line = copilot_line_of(arguments["path"], new)
-        results.append({"filePath": arguments["path"], "type": "update",
+        results.append({"filePath": arguments["path"], "type": "update", "foundLater": True,
                         "structuredPatch": [{"oldStart": line, "newStart": line, "lines": lines}]})
     elif name == "create" and arguments.get("path"):
         results.append({"filePath": arguments["path"], "type": "create", "structuredPatch": [], "content": str(arguments.get("file_text", ""))})
@@ -4927,7 +4959,7 @@ def note_copilot_edit(files, name, arguments, cwd="", diff=""):
             full = path if os.path.isabs(path) else os.path.join(cwd, path)
             first_added = next((text[1:] for text in lines if text[:1] == "+"), "")
             line = copilot_line_of(full, first_added)
-            results.append({"filePath": full, "type": kind,
+            results.append({"filePath": full, "type": kind, "foundLater": True,
                             "structuredPatch": [{"oldStart": line, "newStart": line, "lines": lines}] if lines else []})
     for result in results:
         note_file_change(files, result)
@@ -5824,6 +5856,7 @@ def local_commands(cwd="", model=""):
               ("rename", "[name]", "Rename this session", []), ("compact", "", "Summarise the conversation to make room", []),
               ("clear", "", "Forget the conversation so far", []),
               ("btw", "question", "Ask something on the side, kept out of the conversation", []),
+              ("ask", "question", "The same as /btw", []),
               ("goal", "[text|off]", "Keep one objective in view", []),
               ("undo", "", "Put back the files the last message's edits changed", []),
               ("tests", "[command|off]", "After changes, run this test command and have failures fixed", []),
@@ -5854,7 +5887,7 @@ def gigabytes_text(size):
 
 def local_command(monitor, session, name, value):
     """Carry out one of local_commands(). Returns (succeeded, message)."""
-    name = {"mode": "permissions"}.get(name, name)
+    name = {"mode": "permissions", "ask": "btw"}.get(name, name)
     state = bullpen_local.agent_state(session["id"]) or {}
     model = (bullpen_local.meta(session["id"]) or {}).get("model", "")
     away = str(model).startswith(bullpen_local.REMOTE)
@@ -5944,7 +5977,8 @@ def local_command(monitor, session, name, value):
             return False, "Type the question after /btw."
         bullpen_local.post(session["id"], "btw", text=value[:4000])
         monitor.invalidate()
-        return True, "Asked. The answer appears in the chat" + ("." if session["status"] == "idle" else " after its current step.")
+        return True, "Asked. The answer appears in the chat" + (
+            "." if session["status"] == "idle" else " as soon as the model is free: after the reply it is writing, if it is writing one.")
     if name == "goal":
         now = (bullpen_local.meta(session["id"]) or {}).get("goal", "")
         if not value:
@@ -6580,7 +6614,7 @@ def run_session_host():
     descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(descriptor, "w") as handle:
         handle.write(f"{token}\n{port}\n")
-    os.replace(temporary, HOST_TOKEN_FILE)
+    replace_file(temporary, HOST_TOKEN_FILE)
 
     def exit_when_idle():
         while True:
@@ -7513,6 +7547,26 @@ def listed_session(monitor, session_id):
     return next((s for s in (monitor.cached or {}).get("sessions", []) if s.get("id") == session_id), None)
 
 
+def takes_any_argument(program):
+    """For Windows: the program to run in place of `program` when it is given text of several lines. A .cmd file can't
+    be, and VS Code's copilot.exe only hands on to one (UnsupportedWindowsCommandValue). npm's own install has the real
+    program beside its .cmd."""
+    if not WINDOWS or not program:
+        return program
+    if program.lower().endswith(".exe") and "copilot-shim" not in program.lower():
+        return program
+    for folder in os.environ.get("PATH", "").split(os.pathsep):
+        if not folder or not os.path.isfile(os.path.join(folder, "copilot.cmd")):
+            continue
+        scope = os.path.join(glob.escape(folder), "node_modules", "@github")
+        for pattern in (os.path.join(scope, "copilot", "node_modules", "@github", "copilot-win32-*", "copilot.exe"),
+                        os.path.join(scope, "copilot-win32-*", "copilot.exe")):
+            found = sorted(glob.glob(pattern))
+            if found:
+                return found[0]
+    return program
+
+
 def start_review(monitor, request, answering=None):
     session_id, reviewer = str(request.get("id", "")), request.get("reviewer")
     model, effort = str(request.get("model") or ""), str(request.get("effort") or "")
@@ -7578,7 +7632,7 @@ def start_review(monitor, request, answering=None):
                          "--output-format", "stream-json", "--verbose", "--include-partial-messages"], text
         command += ([f"--model={model}"] if model else []) + (["--effort", effort] if effort else [])
     else:
-        command, sent = [program, "-p", text.replace("\0", ""), "-s"], ""  # Without --allow flags, nothing is permitted.
+        command, sent = [takes_any_argument(program), "-p", text.replace("\0", ""), "-s"], ""  # Without --allow flags, nothing is permitted.
         command += copilot_tool_options(rules) + ([f"--model={model}"] if model else []) + ([f"--effort={effort}"] if effort else [])
     reviews_running.add(review["id"])
     save_review(session_id, review)
@@ -8639,7 +8693,7 @@ def queue_locked():
                 temporary = f"{QUEUE_FILE}.{os.getpid()}"
                 with open(temporary, "w") as handle:
                     json.dump(state, handle)
-                os.replace(temporary, QUEUE_FILE)
+                replace_file(temporary, QUEUE_FILE)
     finally:
         queue_thread_lock.release()
 
@@ -10515,7 +10569,7 @@ def write_attention(session_id, kind, message, notification, plan=""):
     with open(temporary, "w") as handle:
         json.dump({"kind": kind, "message": message, "at": time.time(), "notification": notification,
                    **({"plan": plan} if plan else {})}, handle)
-    os.replace(temporary, target)
+    replace_file(temporary, target)
 
 
 # ---- Letting a session see the previews shown beside its chat ----
@@ -10825,7 +10879,7 @@ def apply_skill_overrides(off):
         with open(temporary, "w", encoding="utf-8") as handle:
             json.dump(settings, handle, indent=2, ensure_ascii=False)
             handle.write("\n")
-        os.replace(temporary, SETTINGS_FILE)
+        replace_file(temporary, SETTINGS_FILE)
     write_json_file(SKILLS_FILE, sorted(mine))
     return turned_off, turned_on
 
@@ -11015,7 +11069,7 @@ def save_phone_settings(settings):
     descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(descriptor, "w") as handle:
         json.dump(settings, handle)
-    os.replace(temporary, path)
+    replace_file(temporary, path)
 
 
 def network_address():
@@ -16480,7 +16534,7 @@ def run_setup(verbose=True):
         with open(temporary, "w", encoding="utf-8") as handle:
             json.dump(settings, handle, indent=2, ensure_ascii=False)  # As Claude Code writes it, not as \u2014 escapes.
             handle.write("\n")
-        os.replace(temporary, SETTINGS_FILE)
+        replace_file(temporary, SETTINGS_FILE)
         say(f"Updated {SETTINGS_FILE}: {', '.join(added)}. Sessions started from now on use them.")
     else:
         say("Claude Code is already set up for this app.")
@@ -16569,7 +16623,7 @@ def write_json_file_text(path, text):
     temporary = f"{path}.{os.getpid()}"
     with open(temporary, "w", encoding="utf-8") as handle:
         handle.write(text)
-    os.replace(temporary, path)
+    replace_file(temporary, path)
 
 
 def adopt_notify(message, failed=True):

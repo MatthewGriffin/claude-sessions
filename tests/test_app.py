@@ -6226,6 +6226,71 @@ class MenuEntryTests(unittest.TestCase):
         self.assertIn("Name=Mine", open(self.launcher).read())
 
 
+class BusyFileTests(unittest.TestCase):
+    """Windows refuses to replace a file another program has open, for as long as it has it."""
+
+    def test_a_save_waits_for_the_file_to_be_let_go(self):
+        path = os.path.join(tempfile.mkdtemp(dir=CONFIG), "a.json")
+        real, refusals = os.replace, [PermissionError(), PermissionError()]
+
+        def replace(source, target):
+            if refusals:
+                raise refusals.pop()
+            real(source, target)
+
+        with mock.patch.object(app.os, "replace", replace):
+            app.write_json_file(path, {"a": 1})
+        with open(path) as handle:
+            self.assertEqual((json.load(handle), refusals), ({"a": 1}, []))
+
+
+class CopilotReviewProgramTests(unittest.TestCase):
+    """A review's prompt has many lines, which VS Code's copilot.exe and npm's copilot.cmd can't be given."""
+
+    def setUp(self):
+        self.npm = tempfile.mkdtemp(dir=CONFIG)
+        self.native = os.path.join(self.npm, "node_modules", "@github", "copilot", "node_modules", "@github",
+                                   "copilot-win32-x64", "copilot.exe")
+        os.makedirs(os.path.dirname(self.native))
+        for path in (self.native, os.path.join(self.npm, "copilot.cmd")):
+            open(path, "w").close()
+
+    def chosen(self, program, windows=True, path=None):
+        with mock.patch.object(app, "WINDOWS", windows), mock.patch.dict(os.environ, {"PATH": self.npm if path is None else path}):
+            return app.takes_any_argument(program)
+
+    def test_the_real_program_is_run_past_the_shim_and_the_cmd(self):
+        for program in (os.path.join("C:", "VS Code", "bin", "copilot-shim", "copilot.exe"), os.path.join(self.npm, "copilot.cmd")):
+            self.assertEqual(self.chosen(program), self.native)
+
+    def test_anything_else_is_left_as_it_is(self):
+        own = os.path.join("C:", "winget", "copilot.exe")
+        self.assertEqual(self.chosen(own), own)
+        self.assertEqual(self.chosen("/usr/bin/copilot", windows=False), "/usr/bin/copilot")
+        self.assertEqual(self.chosen("copilot.cmd", path=""), "copilot.cmd")
+
+
+class ChangeOrderTests(unittest.TestCase):
+    """A file's changes are listed down the file, with line numbers as the file now stands."""
+
+    def edit(self, files, start, lines, **extra):
+        app.note_file_change(files, {"filePath": "a.cs", "type": "update", **extra,
+                                     "structuredPatch": [{"oldStart": start, "newStart": start, "lines": lines}]})
+        return [hunk["newStart"] for hunk in files["a.cs"]["hunks"]]
+
+    def test_a_later_edit_higher_up_comes_first_and_moves_what_is_below(self):
+        files = {}
+        self.edit(files, 247, [" /// </summary>", "-[JsonIgnore]", " public int A;"])
+        self.assertEqual(self.edit(files, 2, [" using System;", "-using Newtonsoft.Json;", " "]), [2, 246])
+        self.assertEqual(self.edit(files, 100, ["+one", "+two", " x"]), [2, 100, 248])
+        self.assertEqual(self.edit(files, 400, ["+below"]), [2, 100, 248, 400])
+
+    def test_numbers_already_read_from_the_finished_file_are_left_alone(self):
+        files = {}
+        self.edit(files, 50, ["+a"], foundLater=True)
+        self.assertEqual(self.edit(files, 5, ["+b"], foundLater=True), [5, 50])
+
+
 class OpenChangedFileTests(unittest.TestCase):
     """The Open button on a changed file: only listed files, and never by running them."""
 
@@ -7016,16 +7081,55 @@ class LocalSideQuestionTests(unittest.TestCase):
     def test_answered_without_tools_and_kept_out_of_the_conversation(self):
         local = app.bullpen_local
         agent = local.Agent.__new__(local.Agent)
-        agent.__dict__.update(id="b", wanting_since=0, context_limit=8000)
-        agent.beat, asked = lambda: None, []
-        agent.ask = lambda messages, **options: asked.append(options) or ("Because.", [], {})
+        agent.__dict__.update(id="b", context_limit=8000, state="idle", about={"model": "remote:tiny"})
+        asked = []
         events = [{"type": "user", "text": "fix it"}]
         with mock.patch.object(local, "read_events", lambda path: events), \
+                mock.patch.object(local, "ask_once", lambda messages, *a: asked.append(a) or "Because."), \
                 mock.patch.object(local, "append_event", lambda i, kind, **f: events.append({"type": kind, **f})):
             agent.side_question("why?")
-        self.assertEqual(asked, [{"tools": False, "shown_live": False}])
+        self.assertEqual(asked, [("remote:tiny", 900)])  # No tools, and not through the session's own request.
         self.assertEqual(events[-1]["answer"], "Because.")
         self.assertEqual(local.conversation(events), [{"role": "user", "content": "fix it"}])
+
+    def test_asked_while_it_works_it_is_taken_up_at_once(self):
+        local = app.bullpen_local
+        agent = local.Agent.__new__(local.Agent)
+        answered = threading.Event()
+        agent.__dict__.update(id="c", folder=tempfile.mkdtemp(dir=CONFIG), state="working", finished=threading.Event(),
+                              stop_turn=threading.Event())
+        agent.beat = lambda: None
+        agent.side_question = lambda question: answered.set()
+        waiting = [{"type": "btw", "text": "why?"}]
+
+        def inbox(session_id, only=None):
+            taken = [item for item in waiting if item["type"] in only]
+            waiting[:] = [item for item in waiting if item not in taken]
+            return taken
+
+        with mock.patch.object(local, "take_inbox", inbox):
+            watcher = threading.Thread(target=agent.watch, daemon=True)
+            watcher.start()  # The thread beside the one a turn is under way on.
+            try:
+                self.assertTrue(answered.wait(5))
+            finally:
+                agent.finished.set()
+                watcher.join(5)
+        self.assertFalse(agent.stop_turn.is_set())
+
+    def test_a_tool_still_running_is_not_called_stopped(self):
+        events = [{"type": "user", "text": "build it"},
+                  {"type": "assistant", "text": "", "calls": [{"id": "1", "name": "run_command", "arguments": "{}"}]}]
+        self.assertIn("under way", app.bullpen_local.conversation(events, working=True)[-1]["content"])
+        self.assertIn("wasn't run", app.bullpen_local.conversation(events)[-1]["content"])
+
+    def test_ask_is_another_name_for_btw(self):
+        names = [c["name"] for c in app.local_commands()]
+        self.assertEqual(names[names.index("btw") + 1], "ask")
+        session = {"id": "11111111-1111-1111-1111-111111111111", "status": "busy"}
+        with mock.patch.object(app.bullpen_local, "post") as post, mock.patch.object(app.bullpen_local, "agent_state", lambda i: {}):
+            self.assertTrue(app.local_command(mock.Mock(), session, "ask", "why?")[0])
+        post.assert_called_once_with(session["id"], "btw", text="why?")
 
 
 class PastSearchTests(unittest.TestCase):
@@ -7238,7 +7342,10 @@ class LostHostTests(unittest.TestCase):
 
     def setUp(self):
         self.local = app.bullpen_local
-        self.asked, self.cuts = 0, 1
+        self.asked, self.cuts, self.extra, self.noted = 0, 1, b"", []
+        recorder = mock.patch.object(self.local, "append_event", lambda i, kind, **f: self.noted.append(f.get("message", "")))
+        recorder.start()
+        self.addCleanup(recorder.stop)
         test = self
 
         class Host(self.local.http.server.BaseHTTPRequestHandler):
@@ -7251,6 +7358,7 @@ class LostHostTests(unittest.TestCase):
                 self.send_response(200)
                 self.end_headers()
                 self.wfile.write(b'data: {"choices":[{"delta":{"content":"Hel"}}]}\n\n')
+                self.wfile.write(test.extra)
                 if test.asked > test.cuts:
                     self.wfile.write(b'data: {"choices":[{"delta":{"content":"lo"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n')
 
@@ -7264,7 +7372,7 @@ class LostHostTests(unittest.TestCase):
         agent = self.agent = self.local.Agent.__new__(self.local.Agent)
         agent.about, agent.folder = {"model": "remote:tiny"}, tempfile.mkdtemp(dir=CONFIG)
         agent.stop_turn, agent.context_limit, self.states = threading.Event(), 16384, []
-        agent.set_state = self.states.append
+        agent.set_state, agent.id = self.states.append, "lost"
         agent.server = lambda: {"host": "127.0.0.1", "port": server.server_address[1], "key": "k", "path": "/"}
 
     def ask(self):
@@ -7273,6 +7381,18 @@ class LostHostTests(unittest.TestCase):
     def test_a_dropped_reply_is_asked_for_again_without_the_half_of_it(self):
         self.assertEqual((self.ask()[0], self.asked), ("Hello", 2))
         self.assertIn("waiting for 127.0.0.1 to come back", self.states)
+
+    def test_what_was_written_and_the_other_computers_reason_are_recorded(self):
+        self.extra = b'data: {"bullpen_cut": "llama.cpp ended it without finishing"}\n\n'
+        self.ask()
+        (note,) = self.noted
+        self.assertRegex(note, r"3 of reply .*127\.0\.0\.1 says: llama\.cpp ended it without finishing Asking again\.")
+
+    def test_a_failure_sent_as_an_error_line_is_not_lost(self):
+        self.extra = b'error: {"code":500,"message":"Failed to parse input"}\n\n'
+        with self.assertRaisesRegex(self.local.ModelError, "Failed to parse input"):
+            self.ask()
+        self.assertEqual(self.asked, 1)
 
     def test_it_gives_up_on_a_reply_that_is_dropped_every_time(self):
         self.cuts = 99
@@ -7294,6 +7414,35 @@ class LostHostTests(unittest.TestCase):
 
 
 class SharedModelTests(unittest.TestCase):
+    def test_a_reply_llama_leaves_unfinished_is_explained_to_the_other_computer(self):
+        class Llama(self.local.http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers["Content-Length"]))
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'data: {"choices":[]}\n\n')  # And no [DONE].
+
+        llama = self.local.http.server.ThreadingHTTPServer(("127.0.0.1", 0), Llama)
+        threading.Thread(target=llama.serve_forever, daemon=True).start()
+        self.addCleanup(llama.server_close)
+        self.addCleanup(llama.shutdown)
+        self.local.save_share("on")
+        state = {"beat": time.time() + 60, "model": "/m/tiny.gguf", "ready": True, "port": llama.server_address[1], "key": "k"}
+        connection = self.local.http.client.HTTPConnection("127.0.0.1", self.port, timeout=20)
+        self.addCleanup(connection.close)
+        with mock.patch.object(self.local, "fresh", lambda value: True), mock.patch.object(self.local, "reloading", lambda: False), \
+                mock.patch.object(self.local, "healthy", lambda port, key: True), mock.patch.object(self.local, "LEASES", self.local.BASE), \
+                mock.patch.object(self.local, "read_json", lambda path, default=None, real=self.local.read_json:
+                                  state if path == self.local.SERVER_FILE else real(path, default)), \
+                mock.patch.object(self.local, "ensure_manager", lambda: None):
+            connection.request("POST", "/v1/chat/completions?model=tiny", b"{}",
+                               {"Authorization": "Bearer " + self.local.share_settings()["key"], "X-Progress": "1"})
+            reply = connection.getresponse().read().decode()
+        self.assertIn('"bullpen_cut": "llama.cpp ended it without finishing; its server is still answering.', reply)
+
     def setUp(self):
         self.local = app.bullpen_local
         folder = tempfile.mkdtemp(dir=CONFIG)
