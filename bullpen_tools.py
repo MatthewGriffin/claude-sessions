@@ -278,13 +278,17 @@ def origin(url):
     return f"{parts.scheme}://{parts.netloc}".lower()
 
 
+# Python's own name is turned away by some services' guards (Cloudflare's "error 1010", as Atlassian's does).
+USER_AGENT = "Bullpen"
+
+
 def ask_json(url, data=None, headers=None):
     """The JSON object at an address, or None if it hasn't one. A request carrying data follows no redirect."""
     if not safe_address(url):
         return None
     opener = urllib.request.build_opener(*([NoRedirect] if data is not None else []))
     try:
-        with opener.open(urllib.request.Request(url, data, {"Accept": "application/json", **(headers or {})}), timeout=30) as response:
+        with opener.open(urllib.request.Request(url, data, {"Accept": "application/json", "User-Agent": USER_AGENT, **(headers or {})}), timeout=30) as response:
             value = json.loads(response.read(MAX_MESSAGE))
     except urllib.error.HTTPError as exc:
         with exc:
@@ -304,7 +308,8 @@ def sign_in_service(url):
     named = ""
     try:
         urllib.request.build_opener(NoRedirect).open(urllib.request.Request(url, b"{}", {
-            "Content-Type": "application/json", "Accept": "application/json, text/event-stream"}), timeout=30).close()
+            "Content-Type": "application/json", "Accept": "application/json, text/event-stream",
+            "User-Agent": USER_AGENT}), timeout=30).close()
     except urllib.error.HTTPError as exc:
         found = re.search(r'resource_metadata="([^"]+)"', exc.headers.get("WWW-Authenticate") or "")
         named = found[1] if found else ""
@@ -843,7 +848,7 @@ class McpWeb(Mcp):
         self.initialize(check_stop)
 
     def post(self, message, seconds, renew=False):
-        headers = {**self.headers, "Content-Type": "application/json", "Accept": "application/json, text/event-stream",
+        headers = {"User-Agent": USER_AGENT, **self.headers, "Content-Type": "application/json", "Accept": "application/json, text/event-stream",
                    "MCP-Protocol-Version": PROTOCOL, **({"Mcp-Session-Id": self.session} if self.session else {})}
         token = "" if any(key.lower() == "authorization" for key in self.headers) else access_token(self.url, renew)
         if token:

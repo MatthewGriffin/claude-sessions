@@ -3362,7 +3362,7 @@ class ToolSettingsTests(unittest.TestCase):
 
     def test_signing_in_through_the_browser_and_renewing_the_token(self):
         self.addCleanup(app.bullpen_local.remove, tools.TOKENS_FILE)
-        seen = {"tokens": 0, "challenge": "", "good": "", "resource": None}
+        seen = {"tokens": 0, "challenge": "", "good": "", "resource": None, "agents": set()}
 
         class Server(http.server.BaseHTTPRequestHandler):
             def log_message(self, *args):
@@ -3381,6 +3381,8 @@ class ToolSettingsTests(unittest.TestCase):
             def do_GET(self):
                 parts = urllib.parse.urlsplit(self.path)
                 query = dict(urllib.parse.parse_qsl(parts.query))
+                if parts.path != "/authorize":  # That one is the browser's.
+                    seen["agents"].add(self.headers["User-Agent"])
                 if parts.path == "/about":
                     self.reply(200, {"resource": seen["resource"] or base + "/mcp", "authorization_servers": [base + "/auth"]})
                 elif parts.path == "/.well-known/oauth-authorization-server/auth":
@@ -3395,6 +3397,7 @@ class ToolSettingsTests(unittest.TestCase):
 
             def do_POST(self):
                 body = self.rfile.read(int(self.headers["Content-Length"]))
+                seen["agents"].add(self.headers["User-Agent"])
                 if self.path == "/register":
                     self.reply(201, {"client_id": "bp"})
                 elif self.path == "/token":
@@ -3436,6 +3439,7 @@ class ToolSettingsTests(unittest.TestCase):
         seen["good"] = "taken back"  # Refused now, so it's renewed and tried again.
         self.assertTrue(tools.list_tools("mcp:web", self.project)[0])
         self.assertEqual(seen["tokens"], 2)
+        self.assertEqual(seen["agents"], {tools.USER_AGENT})  # Python's own name is refused by some services.
         self.assertEqual(tools.sign_out("web"), (True, "Signed out."))
         self.assertIn("sign in", tools.list_tools("mcp:web", self.project)[1])
         seen["resource"] = "https://elsewhere.example/mcp"
