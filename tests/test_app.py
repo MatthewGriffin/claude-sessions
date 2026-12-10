@@ -7084,6 +7084,56 @@ class LocalPromptStatusTests(unittest.TestCase):
         self.assertEqual(self.status(None, ("message", {"text": "hello"}), state="idle"), "busy")
 
 
+class LocalPreviewTests(unittest.TestCase):
+    PNG = b"\x89PNG\r\n\x1a\n" + b"0" * 20
+
+    def folder(self):
+        made = os.path.realpath(tempfile.mkdtemp(prefix="local-preview-"))
+        self.addCleanup(shutil.rmtree, made, True)
+        return made
+
+    def write(self, *parts):
+        path = os.path.join(*parts)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as handle:
+            handle.write(self.PNG)
+        return path
+
+    def test_only_pictures_written_since_the_command_began_are_taken(self):
+        local, folder = app.bullpen_local, self.folder()
+        old = self.write(folder, "texture.png")
+        os.utime(old, (1, 1))
+        new = self.write(folder, "my renders", "front.png")
+        side = self.write(folder, "side.png")
+        said = f"cp texture.png x\nSaved: '{new}'\nwrote side.png and missing.png"
+        self.assertEqual(local.pictures_made(said, folder, time.time()), [new, side])
+
+    def test_a_command_s_picture_is_kept_and_shown_in_the_chat(self):
+        local, folder, sessions = app.bullpen_local, self.folder(), self.folder()
+        self.write(folder, "made.png")
+        agent = local.Agent.__new__(local.Agent)
+        agent.__dict__.update(id="s", mode="all", folder=os.path.join(sessions, "s"), check_stop=lambda: None)
+
+        def run(command, root, check_stop, left=None):
+            self.write(folder, "made.png")
+            return "Saved: made.png", False
+
+        with mock.patch.object(local, "SESSIONS", sessions), mock.patch.object(local, "run_command", run):
+            done = agent.act(mock.Mock(root=folder), "run_command", json.dumps({"command": "render"}))
+            self.assertNotIn("pictures", done)  # Not sent to the model, whose context is small.
+            (kept,) = done["previews"]
+            record = os.path.join(sessions, "s", "events.jsonl")
+            local.append_event("s", "assistant", calls=[{"id": "1", "name": "run_command", "arguments": "{}"}])
+            local.append_event("s", "tool", id="1", name="run_command", **done)
+            reader = app.LocalHistoryReader(record)
+            reader.poll()
+            self.assertEqual(reader.tools["1"]["message"]["images"], 1)
+            self.assertEqual(reader.tool_image("1", 0), ("image/png", self.PNG))
+            self.assertEqual(len(reader.tool_details("1")["images"]), 1)
+            reader.tools["1"]["pictures"] = [os.path.join(folder, "made.png")]  # Not one of the session's copies.
+            self.assertIsNone(reader.tool_image("1", 0))
+
+
 class LocalSteeringTests(unittest.TestCase):
     def test_a_message_sent_meanwhile_is_handed_over_and_the_request_is_kept(self):
         local = app.bullpen_local

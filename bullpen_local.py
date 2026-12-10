@@ -2312,6 +2312,33 @@ def run_command(command, folder, check_stop, left=None):
     return f"{status}\n{text or '(no output)'}", late or process.returncode != 0
 
 
+PICTURE_PATH = re.compile(r"""(["'])([^"'\r\n]{1,300}?\.(?:png|jpe?g|gif|webp))\1|([^\s"'=<>|;()]{1,300}\.(?:png|jpe?g|gif|webp))\b""", re.I)
+PREVIEW_BYTES = 5 * 1024 * 1024
+
+
+def pictures_made(text, folder, since):
+    """The pictures a command wrote, to show the user: those it or its output names, changed since it began, in the
+    project or the temporary folder. The last few, as a script that renders as it goes ends on the finished one."""
+    roots = [os.path.realpath(folder), os.path.realpath(tempfile.gettempdir())]
+    found = []
+    for match in reversed(list(PICTURE_PATH.finditer(text))):
+        name = match[2] or match[3]
+        if name.startswith(("//", "\\\\")) or "://" in name:
+            continue
+        try:
+            path = os.path.realpath(os.path.join(folder, os.path.expanduser(name)))
+            about = os.stat(path)
+        except (OSError, ValueError):
+            continue
+        # A second's grace: a file's time can be a little behind the clock's.
+        if (path not in found and about.st_mtime >= since - 1 and 0 < about.st_size <= PREVIEW_BYTES
+                and os.path.isfile(path) and any(inside(path, root) for root in roots)):
+            found.append(path)
+            if len(found) == MAX_PICTURES:
+                break
+    return found[::-1]
+
+
 WEB_BYTES = 2 * 1024 * 1024
 
 
@@ -3075,7 +3102,10 @@ READ_ABILITIES = ("Your tools only read: use list_files, search and read_file to
 ACT_ABILITIES = ("Use list_files, search and read_file to look at the project, write_file and edit_file to change it, and "
                  "run_command to run commands and tests with {shell}, starting in the project folder. When asked to make or "
                  "change something, do it with these tools rather than describing it. The user may be asked to allow a "
-                 "change or a command; if they refuse, don't try it another way.")
+                 "change or a command; if they refuse, don't try it another way. The user can't see what your commands do. "
+                 "After changing something that has a look (a 3D model, an image, a page), when you can, render or "
+                 "screenshot it to a PNG in the project folder (a sandboxed program's temporary folder is out of reach) "
+                 "and print the file's full path: the user is then shown it.")
 
 
 def with_files(text, files):
@@ -4088,9 +4118,13 @@ class Agent:
                         note = asked_for
                     elif not self.allowed("Run a command", command):
                         return refused
+                began = time.time()
                 result, failed = run_command(command, files.root, self.check_stop, lambda group: append_event(
                     self.id, "background", group=group, command=command[:300]))
-                return {"result": result + note, "failed": failed, "ran": True}
+                # "previews", not "pictures": for the user only. The model opens one with read_file if it needs to see it.
+                made = self.pictures_kept(pictures_made(f"{command}\n{result}", files.root, began))
+                return {"result": result + note, "failed": failed, "ran": True,
+                        **({"previews": made["pictures"]} if made else {})}
             plan = files.plan_write if name == "write_file" else files.plan_edit
             full, before, after = plan(**arguments)
             if before == after:

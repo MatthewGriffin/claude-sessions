@@ -5663,6 +5663,9 @@ class LocalHistoryReader(HistoryReader):
             diff = edit_diff(event.get("change"))
             if diff:
                 tool["message"].update(diff=diff, more=len(result) > HISTORY_TOOL_TEXT or diff["omittedLines"] > 0)
+            # What the model was shown, and what a command drew for the user.
+            tool["pictures"] = [*(event.get("pictures") or []), *(event.get("previews") or [])][:MAX_TOOL_IMAGES]
+            tool["message"]["images"] = len(tool["pictures"])
         elif kind == "tests":
             command = clean(str(event.get("command", "")))
             if not event.get("ran"):
@@ -5716,11 +5719,26 @@ class LocalHistoryReader(HistoryReader):
         result = self._read_entry(tool["result_at"]).get("result", "") if tool["result_at"] is not None else ""
         change = self._read_entry(tool["result_at"]).get("change") if tool["result_at"] is not None else None
         diff = edit_diff(change, MAX_DIFF_LINES_PER_FILE)
-        return {"input": history_text(readable_input(call.get("arguments", "")), FULL_TOOL_TEXT), "result": history_text(result, FULL_TOOL_TEXT), "images": [],
+        images = [self.tool_image(tool_id, n) for n in range(len(tool.get("pictures") or []))]
+        return {"input": history_text(readable_input(call.get("arguments", "")), FULL_TOOL_TEXT), "result": history_text(result, FULL_TOOL_TEXT),
+                "images": [f"data:{kind};base64,{base64.b64encode(data).decode()}" for kind, data in filter(None, images)],
                 **({"diff": diff} if diff else {})}
 
     def tool_image(self, tool_id, number):
-        return None
+        pictures = (self.tools.get(tool_id) or {}).get("pictures") or []
+        if not 0 <= number < len(pictures):
+            return None
+        # Only the copies kept with the session's record, whatever the record names.
+        path = os.path.realpath(pictures[number])
+        if not bullpen_local.inside(path, os.path.realpath(os.path.join(os.path.dirname(self.path), "pictures"))):
+            return None
+        try:
+            with open(path, "rb") as handle:
+                data = handle.read(MAX_UPLOAD_BYTES + 1)
+        except OSError:
+            return None
+        kind = image_type(data)
+        return (UPLOAD_TYPES[kind], data) if kind and len(data) <= MAX_UPLOAD_BYTES else None
 
     def subagent_summaries(self, states, open_ids):
         return []

@@ -305,6 +305,9 @@ the model, `/compact` and `/clear` wait until it's idle.
   as `mmproj-Qwen3.8-27B-F16.gguf` for `Qwen3.8-27B-UD-Q4_K_M.gguf`. It's used from the next time the model loads and
   needs that much more memory. The latest 3 pictures are given to the model; each takes context, and a summary doesn't
   keep them.
+- **Previews:** pictures the model opens, or its tools return, show in the chat. So do up to 3 that a command writes
+  in the project or temporary folder and names in its output, such as a headless Blender render. The model is asked to
+  make one after changing something that has a look, but may not.
 - **Documents and text files** can be attached: code and other plain text, PDF, Word, Excel, PowerPoint and
   OpenDocument. Their text is taken out on your computer (no macros run, nothing is uploaded elsewhere). Long ones
   send only their start, and the model reads on from a saved copy. PDFs need `pdftotext` (Poppler), which Windows
