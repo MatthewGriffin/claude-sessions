@@ -5628,6 +5628,10 @@ class LocalTranscript:
 class LocalHistoryReader(HistoryReader):
     """The conversation in a local session's record, as HistoryReader gives Claude's."""
 
+    def __init__(self, path, is_subagent=False):
+        super().__init__(path, is_subagent)
+        self.sent = {}  # Message id -> {"pictures": the ones it carried}, served as a tool's pictures are.
+
     def _ingest(self, event, position):
         kind = event.get("type")
         self.entry_at = event.get("at") or 0
@@ -5636,6 +5640,12 @@ class LocalHistoryReader(HistoryReader):
             attached = ", ".join(f["name"] for f in event.get("files") or [])
             text = history_text((event.get("text", "") + (f"\n[Attached: {attached}]" if attached else "")).strip(), HISTORY_TEXT)
             self.add({"role": "you", "text": text})
+            pictures = [f["picture"] for f in event.get("files") or [] if "picture" in f]
+            if pictures:
+                key = f"sent-{position}"
+                self.sent[key] = {"pictures": pictures}
+                for number in range(len(pictures)):
+                    self.add({"role": "system", "text": "[An image was attached here]", "sent": key, "number": number})
             self.previous_turn_at[id(self.turn)] = self.entry_at
             self.turn = self.new_turn(text, self.entry_at)
         elif kind == "assistant":
@@ -5725,7 +5735,7 @@ class LocalHistoryReader(HistoryReader):
                 **({"diff": diff} if diff else {})}
 
     def tool_image(self, tool_id, number):
-        pictures = (self.tools.get(tool_id) or {}).get("pictures") or []
+        pictures = (self.tools.get(tool_id) or self.sent.get(tool_id) or {}).get("pictures") or []
         if not 0 <= number < len(pictures):
             return None
         # Only the copies kept with the session's record, whatever the record names.
@@ -14130,10 +14140,12 @@ function messageRow(m,open,agent,openSet){
   addStamp(el('b','',r,m.model.by==='you'?'Model':'Model changed automatically'),m);r.append(m.text);
   return r;
  }
- if(m.picture){
+ if(m.picture||m.sent){
   addStamp(el('b','',r,'Picture'),m);
-  const a=el('a','picture',r);a.href=uploadUrl(m.picture);
-  const i=el('img','',a);i.src=uploadUrl(m.picture);i.alt='Picture you sent';i.loading='lazy';
+  // A local model's are the copies kept with its session, which outlast the uploads.
+  const url=m.sent?'/api/tool-image?id='+encodeURIComponent(histSession)+'&tool='+encodeURIComponent(m.sent)+'&n='+m.number:uploadUrl(m.picture);
+  const a=el('a','picture',r);a.href=url;
+  const i=el('img','',a);i.src=url;i.alt='Picture you sent';i.loading='lazy';
   return r;
  }
  if(m.shell)r.classList.add('shell');

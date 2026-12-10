@@ -2760,7 +2760,10 @@ def queued(session_id):
         item = read_json(os.path.join(folder, name))
         if item and item.get("type") == "message":
             attached = ", ".join(f["name"] for f in item.get("files") or [])
-            found.append({"id": name[:-len(".json")], "local": True,
+            # Still where they were uploaded to, so the page can show them by that name.
+            images = [os.path.basename(f["picture"]) for f in item.get("files") or []
+                      if re.fullmatch(r"[0-9a-f]{32}\.(?:jpg|png|gif|webp)", os.path.basename(f.get("picture", "")))]
+            found.append({"id": name[:-len(".json")], "local": True, **({"images": images} if images else {}),
                           "text": item.get("text", "") + (f"\n[Attached: {attached}]" if attached else "")})
     return found
 

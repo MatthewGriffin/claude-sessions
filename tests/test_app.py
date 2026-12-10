@@ -7134,6 +7134,27 @@ class LocalPreviewTests(unittest.TestCase):
             self.assertIsNone(reader.tool_image("1", 0))
 
 
+class LocalSentPictureTests(unittest.TestCase):
+    def test_an_attached_picture_shows_in_the_chat_and_while_queued(self):
+        local, folder = app.bullpen_local, os.path.realpath(tempfile.mkdtemp(prefix="local-sent-"))
+        self.addCleanup(shutil.rmtree, folder, True)
+        data = b"\xff\xd8\xff" + b"0" * 20
+        kept = os.path.join(folder, "s", "pictures", "a.jpg")
+        os.makedirs(os.path.dirname(kept))
+        with open(kept, "wb") as handle:
+            handle.write(data)
+        uploaded = os.path.join(folder, "f" * 32 + ".jpg")
+        with mock.patch.object(local, "SESSIONS", folder):
+            local.post("s", "message", text="look", files=[{"name": "screenshot.jpg", "picture": uploaded}])
+            self.assertEqual(local.queued("s")[0]["images"], ["f" * 32 + ".jpg"])
+            local.append_event("s", "user", text="look", files=[{"name": "screenshot.jpg", "picture": kept}])
+            reader = app.LocalHistoryReader(local.events_path("s"))
+            reader.poll()
+        said, picture = reader.messages
+        self.assertEqual(said["text"], "look\n[Attached: screenshot.jpg]")
+        self.assertEqual(reader.tool_image(picture["sent"], picture["number"]), ("image/jpeg", data))
+
+
 class LocalSteeringTests(unittest.TestCase):
     def test_a_message_sent_meanwhile_is_handed_over_and_the_request_is_kept(self):
         local = app.bullpen_local
