@@ -7049,6 +7049,41 @@ class LocalQuestionTests(unittest.TestCase):
         self.assertEqual((seen[0]["kind"], seen[0]["choices"]), ("question", ["red", "blue"]))
 
 
+class LocalPromptStatusTests(unittest.TestCase):
+    def status(self, asking, *posted, state="waiting"):
+        local = app.bullpen_local
+        folder = tempfile.mkdtemp(prefix="local-prompt-")
+        self.addCleanup(shutil.rmtree, folder, True)
+        with mock.patch.object(local, "SESSIONS", folder), \
+                mock.patch.object(local, "meta", lambda i: {"cwd": folder, "model": "m"}), \
+                mock.patch.object(local, "agent_state", lambda i: {"state": state, "asking": asking}), \
+                mock.patch.object(local, "all_sessions", lambda: ["s"]):
+            for kind, fields in posted:
+                local.post("s", kind, **fields)
+            (listed,) = local.live_sessions()
+        return listed["status"]
+
+    def test_a_queued_message_leaves_the_prompt_showing(self):
+        message = ("message", {"text": "and then this"})
+        for asking in ({"id": "p"}, {"id": "p", "kind": "question"}):
+            self.assertEqual(self.status(asking, message), "waiting")
+
+    def test_a_reply_to_the_prompt_or_a_stop_makes_it_busy(self):
+        for kind in ("allow", "deny", "allow-all"):
+            self.assertEqual(self.status({"id": "p"}, (kind, {"ask": "p"})), "busy", kind)
+        self.assertEqual(self.status({"id": "p", "kind": "question"}, ("answer", {"ask": "p", "text": "blue"})), "busy")
+        for kind in ("stop", "end", "now"):
+            self.assertEqual(self.status({"id": "p"}, (kind, {})), "busy", kind)
+
+    def test_a_reply_to_something_else_leaves_the_prompt_showing(self):
+        self.assertEqual(self.status({"id": "p"}, ("allow", {"ask": "old"})), "waiting")
+        self.assertEqual(self.status({"id": "p"}, ("answer", {"ask": "old", "text": "no"})), "waiting")
+        self.assertEqual(self.status({"id": "p", "kind": "question"}, ("allow", {"ask": "p"})), "waiting")
+
+    def test_an_idle_session_with_a_message_to_take_up_is_busy(self):
+        self.assertEqual(self.status(None, ("message", {"text": "hello"}), state="idle"), "busy")
+
+
 class LocalSteeringTests(unittest.TestCase):
     def test_a_message_sent_meanwhile_is_handed_over_and_the_request_is_kept(self):
         local = app.bullpen_local

@@ -2655,6 +2655,22 @@ def waiting_inbox(session_id):
         return False
 
 
+def answered(session_id, asking):
+    """Whether the inbox holds something that will end this prompt. A message queued meanwhile doesn't, and nor does a
+    reply to another prompt: calling either one busy would hide the prompt, with nothing left to end it."""
+    replies = ("answer",) if asking.get("kind") == "question" else ("allow", "deny", "allow-all")
+    folder = os.path.join(session_dir(session_id), "inbox")
+    try:
+        names = [n for n in os.listdir(folder) if n.endswith(".json")]
+    except OSError:
+        return False
+    for name in names:
+        item = read_json(os.path.join(folder, name)) or {}
+        if item.get("type") in ("stop", "end", "now") or item.get("type") in replies and item.get("ask") == asking.get("id"):
+            return True
+    return False
+
+
 def all_sessions():
     try:
         return [name for name in os.listdir(SESSIONS) if SESSION_ID.match(name) and meta(name)]
@@ -2685,7 +2701,7 @@ def live_sessions():
             about = meta(session_id)
             found.append({"provider": "local", "sessionId": session_id, "pid": state.get("pid"), "cwd": about["cwd"],
                           "name": about.get("name") or "", "model": about["model"], "startedAt": int(state.get("started", 0) * 1000),
-                          "status": "waiting" if state.get("asking") and not waiting_inbox(session_id) else
+                          "status": "waiting" if state.get("asking") and not answered(session_id, state["asking"]) else
                           "idle" if state.get("state") == "idle" and not waiting_inbox(session_id) else "busy", "kind": ""})
     return sorted(found, key=lambda s: s["startedAt"])
 
