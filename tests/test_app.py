@@ -7224,7 +7224,8 @@ class LocalReReadingTests(unittest.TestCase):
         agent.ask = lambda messages, tools=True: (asked.append(messages), ("Done.", [], {}))[1]
         agent.set_state, agent.beat, agent.check_stop = lambda state: None, lambda: None, lambda: None
         with mock.patch.object(local, "append_event", lambda i, kind, **f: events.append({"type": kind, **f})), \
-                mock.patch.object(local, "read_events", lambda p: events):
+                mock.patch.object(local, "read_events", lambda p: events), \
+                mock.patch.object(local, "named_paths", lambda text: f"\n- file: {path}" if path in text else ""):
             agent.answer("hello")
             agent.answer(f"now look at {path}")
             agent.answer("thanks")
