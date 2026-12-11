@@ -190,6 +190,10 @@ or autopilot, with a model of your choice), a Copilot session can be driven like
 - **Videos** can be attached like pictures, from a phone too (up to 1 GB, and it needs ffmpeg). The session gets a
   note about the video (length, size, where it is saved) and three pictures holding twelve frames spread through it.
   What is said in it isn't transcribed.
+- **Session titles** follow what a session is working on. A cheap model (Claude Haiku, or Copilot's cheapest) reads
+  its recent messages after every couple of your own and writes a short title, and again after a Fresh start. A
+  name you give with Rename, or type in a terminal, is never changed. Settings > General says who writes them; by
+  default each session's own AI does, so a local session is titled only if you choose Claude or Copilot there.
 - A request cut off by a dropped connection or a busy server is tried again by itself, up to three times in ten
   minutes (after 3, 20 and 60 seconds). After that, or for a limit or a payment problem, the **Retry now** button
   is left for you.

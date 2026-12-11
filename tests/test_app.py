@@ -57,6 +57,7 @@ CONFIG = tempfile.mkdtemp(prefix="claude-sessions-test-")
 os.environ["CLAUDE_CONFIG_DIR"] = CONFIG
 os.environ["CLAUDE_SESSIONS_SKILLS_DIR"] = tempfile.mkdtemp(prefix="skills-test-")  # Never the real ~/.agents/skills.
 os.environ["CLAUDE_SESSIONS_NO_TRAY"] = "1"  # No icons on the real desktop from tests.
+os.environ["CLAUDE_SESSIONS_NO_TITLES"] = "1"  # No title is ever asked of a real model from tests.
 os.environ["CLAUDE_SESSIONS_NO_MENU"] = "1"  # Setup runs in tests must leave the real applications menu alone.
 os.environ["COPILOT_HOME"] = tempfile.mkdtemp(prefix="copilot-sessions-test-")  # So no test sees the real Copilot sessions.
 os.environ["CLAUDE_SESSIONS_TMUX_SOCKET"] = "claude-sessions-test-" + secrets.token_hex(4)
@@ -7401,6 +7402,96 @@ class VideoUploadTests(unittest.TestCase):
         self.assertIn("frames 1", files[1]["label"])
         self.assertEqual(send("application/json")[0], 403)  # Not what a page of another site could send unasked.
         self.assertEqual(send("application/octet-stream", "notes.txt", b"hi")[0], 400)
+
+
+class TitleTests(unittest.TestCase):
+    class Transcript:
+        title, prompt = "HANDOFF.md progress notes", "This chat was just cleared"
+
+    class FakeMonitor:
+        def __init__(self, sessions, messages, count=2):
+            self.sessions, self.messages, self.count, self.changed = sessions, messages, count, 0
+
+        def snapshot(self):
+            return {"sessions": self.sessions}
+
+        def human_messages(self, session_id):
+            return self.count
+
+        def history(self, session_id, limit):
+            return {"messages": self.messages}
+
+        def invalidate(self):
+            self.changed += 1
+
+    @staticmethod
+    def forget():
+        for name in ("titles.json", "names.json", "title_by.json"):
+            with contextlib.suppress(OSError):
+                os.remove(os.path.join(app.MONITOR_DIR, name))
+
+    def setUp(self):
+        self.forget()  # Before, so none is left from another test, and after.
+        self.addCleanup(self.forget)
+        self.talk = [{"role": "you", "text": "Make videos attachable"}, {"role": "claude", "text": "Adding an upload route."}]
+        self.session = {"id": "s1", "provider": "claude", "status": "idle", "name": "HANDOFF.md progress notes", "autoName": True}
+
+    def sweep(self, monitor, answer="Video attachments for Bullpen", now=1000.0):
+        asked = []
+
+        def ask(who, text, model, prompt):
+            asked.append((who, text, prompt))
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+
+        return app.title_sweep(monitor, ask, now), asked
+
+    def test_a_title_is_written_from_the_talk_and_kept(self):
+        monitor = self.FakeMonitor([self.session], self.talk)
+        done, asked = self.sweep(monitor)
+        self.assertEqual(done, "s1")
+        self.assertEqual(asked[0][0], "claude")
+        self.assertIn("User: Make videos attachable", asked[0][1])
+        self.assertIn("Current title: HANDOFF.md progress notes", asked[0][2])
+        self.assertEqual(app.read_titles()["s1"]["title"], "Video attachments for Bullpen")
+        self.assertEqual(self.sweep(monitor, now=1010.0)[0], None)  # Nothing new since.
+
+    def test_the_users_own_names_and_busy_or_local_sessions_are_left_alone(self):
+        for change in ({"autoName": False}, {"status": "busy"}, {"provider": "local"}):
+            self.assertEqual(self.sweep(self.FakeMonitor([{**self.session, **change}], self.talk))[0], None, change)
+        app.write_names({"s1": "My own"})
+        self.assertEqual(self.sweep(self.FakeMonitor([self.session], self.talk))[0], None)
+
+    def test_bullpens_own_prompts_are_not_material(self):
+        own = [{"role": "you", "text": app.CONTINUE_PROMPT}, {"role": "you", "text": app.RETRY_PROMPT.format(reason="x")}]
+        self.assertEqual(self.sweep(self.FakeMonitor([self.session], own))[0], None)
+        done, asked = self.sweep(self.FakeMonitor([self.session], own + self.talk))
+        self.assertNotIn("This chat was just cleared", asked[0][1])
+
+    def test_a_failure_backs_off_and_a_non_title_is_not_used(self):
+        monitor = self.FakeMonitor([self.session], self.talk)
+        self.sweep(monitor, OSError("rate limit"), now=1000.0)
+        self.assertEqual(self.sweep(monitor, now=1100.0)[0], None)  # Within the wait.
+        self.assertEqual(self.sweep(monitor, "I can't write a title for that.", now=1700.0)[0], "s1")
+        self.assertNotIn("title", app.read_titles()["s1"])
+        self.assertEqual(app.clean_title('"Title: Meal planner video recipes."\nBecause...'), "Meal planner video recipes")
+        self.assertEqual(app.clean_title("one two three four five six seven eight nine ten eleven"), "")
+
+    def test_a_title_follows_the_session_to_its_new_id_and_is_looked_at_again(self):
+        app.write_titles({"old": {"title": "Video attachments", "at": 9, "time": 5.0}})
+        monitor = app.Monitor.__new__(app.Monitor)
+        monitor.sessions, monitor.pid_ids, monitor.id_changes, monitor.retired_ids = [{"sessionId": "new", "pid": 7}], {7: "old"}, [], set()
+        monitor._notice_new_ids()
+        carried = app.read_titles()
+        self.assertEqual((carried["new"]["title"], carried["new"]["stale"], "old" in carried), ("Video attachments", True, False))
+
+    def test_only_a_name_made_for_the_session_is_replaced(self):
+        transcript = self.Transcript()
+        self.assertTrue(app.automatic_name("HANDOFF.md progress notes", transcript))
+        self.assertTrue(app.automatic_name("", transcript))
+        self.assertFalse(app.automatic_name("Meal Planner", transcript))  # Typed with /rename in a terminal.
+        self.assertFalse(app.automatic_name("anything", None))
 
 
 class AutoRetryTests(unittest.TestCase):
