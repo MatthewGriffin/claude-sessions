@@ -36,6 +36,7 @@ import zipfile
 import zlib
 import urllib.parse
 import urllib.request
+import uuid
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SOURCE = os.path.join(ROOT, "claude-monitor")
@@ -54,6 +55,7 @@ def load(path, name):
 
 CONFIG = tempfile.mkdtemp(prefix="claude-sessions-test-")
 os.environ["CLAUDE_CONFIG_DIR"] = CONFIG
+os.environ["CLAUDE_SESSIONS_SKILLS_DIR"] = tempfile.mkdtemp(prefix="skills-test-")  # Never the real ~/.agents/skills.
 os.environ["CLAUDE_SESSIONS_NO_TRAY"] = "1"  # No icons on the real desktop from tests.
 os.environ["CLAUDE_SESSIONS_NO_MENU"] = "1"  # Setup runs in tests must leave the real applications menu alone.
 os.environ["COPILOT_HOME"] = tempfile.mkdtemp(prefix="copilot-sessions-test-")  # So no test sees the real Copilot sessions.
@@ -2652,6 +2654,24 @@ class LocalSessionTests(unittest.TestCase):
         roles = [m["role"] for m in self.monitor.history(session_id)["messages"]]
         self.assertIn("thinking", roles)
 
+    def test_a_fresh_start_saves_notes_clears_the_chat_and_carries_on(self):
+        session_id = self.start("hello")
+        self.ended_with(session_id, "assistant")
+        self.monitor.invalidate()
+        ok, message = app.save_and_refresh(self.monitor, {"id": session_id})
+        self.assertTrue(ok, message)
+        asked = wait_for(lambda: (local.agent_state(session_id) or {}).get("asking"), 30)
+        if asked:  # Writing the notes may be shown for approval, as any change may.
+            local.post(session_id, "allow", ask=asked["id"])
+        events = self.ended_with(session_id, "assistant", 3)
+        kinds = [e["type"] for e in events]
+        self.assertIn("clear", kinds, events)
+        after = events[kinds.index("clear") + 1:]
+        self.assertIn("This chat was just cleared", after[0]["text"])
+        with open(os.path.join(self.project, "HANDOFF.md")) as handle:
+            self.assertEqual(handle.read(), "Where I got to.\n")
+        self.assertEqual(local.queued(session_id), [])
+
     def test_send_now_stops_the_turn_and_takes_that_message_next(self):
         session_id = self.start("slow")
         # Until it is writing: "working" is said a moment before the reply is under way and can be stopped.
@@ -4164,7 +4184,7 @@ class CopilotHostedTests(unittest.TestCase):
         self.assertEqual((state["panel"], state["draft"]), (True, "half written"))
 
     def test_the_page_offers_both_programs(self):
-        self.assertIn("$('histRefresh').hidden=!s.hosted;", app.PAGE)  # Fresh start is offered for either program.
+        self.assertIn("renderRefresh(s,s.hosted);", app.PAGE)  # Fresh start is offered for either program.
         self.assertNotIn("histRefresh').hidden=!s.hosted||", app.PAGE)
         for expected in ('id="newProg"', "const NEW_MODES=", "provider:$('newProg').value", 'id="histAllow"', "'/allow-all'", "'/autopilot'"):
             self.assertIn(expected, app.PAGE)
@@ -7242,6 +7262,70 @@ class LocalReReadingTests(unittest.TestCase):
         self.assertFalse(local.pictures_worth_dropping(events, 256000))
 
 
+class LocalSkillWritingTests(unittest.TestCase):
+    def test_a_skill_can_be_written_to_the_shared_folder_and_is_always_shown_first(self):
+        local = app.bullpen_local
+        root = os.path.realpath(tempfile.mkdtemp(prefix="skill-project-"))  # Not inside Claude's own folder.
+        self.addCleanup(shutil.rmtree, root, True)
+        skill = os.path.join(local.SKILLS_DIR, "blender", "SKILL.md")
+        self.addCleanup(shutil.rmtree, os.path.dirname(skill), True)
+        files = local.Files(root)
+        agent = local.Agent.__new__(local.Agent)
+        agent.__dict__.update(id="s", mode="all", folder=root, turn="t", message="write a skill")
+        asked = []
+        agent.allowed = lambda line, detail, change=None: (asked.append(line), True)[1]
+        done = agent.act(files, "write_file", json.dumps({"path": skill, "content": "---\nname: blender\n---\nCheck UVs.\n"}))
+        self.assertFalse(done["failed"], done)
+        self.assertEqual(len(asked), 1)
+        self.assertIn("blender", local.find_skills())
+        self.assertTrue(app.bullpen_tools.find_skills(root)["blender"]["own"])  # On in later sessions.
+        old = os.path.join(local.OLD_SKILLS_DIR, "earlier", "SKILL.md")  # One saved before still counts.
+        os.makedirs(os.path.dirname(old))
+        self.addCleanup(shutil.rmtree, os.path.dirname(old), True)
+        with open(old, "w") as handle:
+            handle.write("Do it.\n")
+        self.assertIn("earlier", local.find_skills())
+        for refused in (os.path.join(os.path.dirname(skill), "run.sh"), os.path.join(local.BASE, "settings.json")):
+            with self.assertRaises(local.Refused):
+                files.plan_write(refused, "x")
+        with self.assertRaisesRegex(local.Refused, "SKILL.md"):  # Claude's own folder still isn't written, and it's told where.
+            local.Files(root, lambda folder: True).plan_write(os.path.join(CONFIG, "skills", "b", "SKILL.md"), "x")
+
+
+class LocalSummaryNotesTests(unittest.TestCase):
+    def compact(self, *replies):
+        local = app.bullpen_local
+        folder = tempfile.mkdtemp(dir=CONFIG)
+        agent = local.Agent.__new__(local.Agent)
+        agent.__dict__.update(id="n", folder=folder, context=0, context_limit=32000, about={"cwd": folder, "model": "m.gguf"})
+        left, events, doing = list(replies), [{"type": "user", "text": "fix it"}], []
+
+        def ask(messages, **options):
+            reply, agent.thought = left.pop(0)
+            doing.append(agent.doing)
+            return reply, [], {}
+
+        agent.ask = ask
+        with mock.patch.object(local, "append_event", lambda i, kind, **f: events.append({"type": kind, **f})), \
+                mock.patch.object(local, "read_events", lambda path: events), \
+                mock.patch.object(local, "session_dir", lambda i: folder):
+            agent.compact()
+        self.assertEqual((set(doing), agent.doing), ({"summarising the conversation"}, ""))
+        return events[-1]
+
+    def test_an_empty_answer_is_asked_for_again(self):
+        done = self.compact(("", []), ("Task: fix it.", []))
+        self.assertIn("Task: fix it.", done["text"])
+        self.assertEqual([t["reply"] for t in done["tries"]], [0, 13])
+
+    def test_what_it_thought_is_used_when_it_never_answers(self):
+        digest = "The task is the texture. " * 30
+        done = self.compact(("", [digest]), ("", [digest]))
+        self.assertIn("The task is the texture.", done["text"])
+        self.assertNotIn("didn't write notes", done["text"])
+        self.assertIn("didn't write notes", self.compact(("", []), ("", []))["text"])
+
+
 class LocalSteeringTests(unittest.TestCase):
     def test_a_message_sent_meanwhile_is_handed_over_and_the_request_is_kept(self):
         local = app.bullpen_local
@@ -7257,6 +7341,156 @@ class LocalSteeringTests(unittest.TestCase):
         kept = local.conversation(events)[-1]["content"]
         self.assertIn("fix a.py", kept)
         self.assertIn("but not b.py", kept)
+
+
+@unittest.skipUnless(shutil.which("ffmpeg"), "needs ffmpeg")
+class VideoUploadTests(unittest.TestCase):
+    def video(self, seconds=9, extension="mp4"):
+        path = os.path.join(tempfile.mkdtemp(dir=CONFIG), "clip." + extension)
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", f"testsrc=duration={seconds}:size=320x240:rate=10",
+                        "-f", "lavfi", "-i", f"sine=duration={seconds}", "-shortest", "-pix_fmt", "yuv420p", path], check=True)
+        return path
+
+    def test_a_video_becomes_a_note_and_pictures_of_its_frames(self):
+        path = self.video()
+        with open(path, "rb") as handle:
+            ok, files = app.save_video(handle, os.path.getsize(path), "My Clip.mp4")
+        self.assertTrue(ok, files)
+        names = [f["name"] for f in files]
+        self.assertTrue(app.UPLOAD_NAME.match(names[0]) and not app.PICTURE_NAME.match(names[0]))
+        self.assertEqual([bool(app.PICTURE_NAME.match(n)) for n in names[1:]], [True] * 3)
+        with open(app.upload_path(names[0]), encoding="utf-8") as handle:
+            note = handle.read()
+        self.assertIn("0:09 long, 320x240", note)
+        self.assertIn("with sound", note)
+        self.assertIn("9 frames", note)
+        self.assertIn("Picture 3: 0:08", note)
+        saved = re.search(r"saved on this computer at: (\S+)", note)[1]
+        self.assertTrue(os.path.isfile(saved))
+        for name in names[1:]:
+            self.assertEqual(app.image_type(open(app.upload_path(name), "rb").read()), "jpg")
+
+    def test_what_is_not_a_video_is_refused_and_not_kept(self):
+        before = set(os.listdir(app.uploads_dir())) if os.path.isdir(app.uploads_dir()) else set()
+        for name, data, why in (("notes.txt", b"hello", "look like a video"), ("fake.mp4", b"not a video at all" * 50, "ffmpeg can read")):
+            ok, result = app.save_video(io.BytesIO(data), len(data), name)
+            self.assertFalse(ok)
+            self.assertIn(why, result)
+        self.assertEqual(set(os.listdir(app.uploads_dir())), before)
+
+    def test_it_goes_up_over_http_as_the_request_body_and_only_so(self):
+        port = 21000 + secrets.randbelow(4000)
+        threading.Thread(target=app.run_web, args=(None, port, False), kwargs={"fixed_port": True}, daemon=True).start()
+        self.assertTrue(wait_for(lambda: app.app_answers(port), 10))
+        path = self.video(3)
+        with open(path, "rb") as handle:
+            data = handle.read()
+
+        def send(kind, name="phone.MOV", body=data):
+            connection = http.client.HTTPConnection("127.0.0.1", port, timeout=60)
+            connection.request("POST", "/api/sessions/upload-video?name=" + name, body=body, headers={
+                "Cookie": "monitor_token=" + app.access_token(), "Origin": f"http://127.0.0.1:{port}", "Content-Type": kind})
+            response = connection.getresponse()
+            body = response.read()
+            return response.status, (json.loads(body) if body[:1] == b"{" else body)
+
+        status, answer = send("application/octet-stream")
+        self.assertEqual(status, 200, answer)
+        files = answer["message"]["files"]
+        self.assertEqual(len(files), 2)  # Three seconds: three frames, one picture.
+        self.assertIn("frames 1", files[1]["label"])
+        self.assertEqual(send("application/json")[0], 403)  # Not what a page of another site could send unasked.
+        self.assertEqual(send("application/octet-stream", "notes.txt", b"hi")[0], 400)
+
+
+class AutoRetryTests(unittest.TestCase):
+    def failing(self, message="API Error: Connection lost mid-response.", at=100.0, **extra):
+        return {"s": {"id": "s", "hosted": True, "failure": {"message": message, "at": at, "resets": None}, **extra}}
+
+    def state(self):
+        return {"messages": {}, "retries": {}, "auto": {}, "checks": {}}
+
+    def test_a_dropped_connection_is_retried_after_a_short_wait_and_only_once_for_each_failure(self):
+        state, sessions = self.state(), self.failing()
+        app.auto_retries(state, sessions, 101.0)  # Too soon.
+        self.assertEqual(state["messages"], {})
+        app.auto_retries(state, sessions, 104.0)
+        self.assertEqual([i["label"] for i in state["messages"]["s"]], ["Retry the failed request"])
+        state["messages"]["s"].clear()
+        app.auto_retries(state, sessions, 110.0)  # Already tried for this failure.
+        self.assertEqual(state["messages"]["s"], [])
+
+    def test_it_waits_longer_each_time_and_gives_up_after_three(self):
+        state = self.state()
+        for at, waited in ((100.0, 3), (200.0, 20), (300.0, 60)):
+            app.auto_retries(state, self.failing(at=at), at + waited - 1)
+            self.assertFalse(state["messages"].get("s"), at)
+            app.auto_retries(state, self.failing(at=at), at + waited)
+            self.assertEqual(len(state["messages"]["s"]), 1, at)
+            state["messages"]["s"].clear()
+        app.auto_retries(state, self.failing(at=400.0), 500.0)
+        self.assertFalse(state["messages"]["s"])  # Left for the Retry now button.
+        app.auto_retries(state, self.failing(at=1000.0), 1010.0)  # Much later, it starts again.
+        self.assertEqual(len(state["messages"]["s"]), 1)
+
+    def test_limits_and_unhosted_sessions_are_left_alone(self):
+        for sessions in (self.failing("You've hit your 5-hour limit"), self.failing(hosted=False)):
+            state = self.state()
+            app.auto_retries(state, sessions, 500.0)
+            self.assertEqual(state["messages"], {})
+
+
+class LocalFreshStartTests(unittest.TestCase):
+    def setUp(self):
+        self.local = local = app.bullpen_local
+        self.id = str(uuid.uuid4())
+        self.addCleanup(shutil.rmtree, local.session_dir(self.id), True)
+        self.events = []
+        patches = (mock.patch.object(local, "append_event", lambda i, kind, **f: self.events.append({"type": kind, **f})),
+                   mock.patch.object(local, "read_events", lambda path: self.events))
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+        local.fresh_start(self.id, "Save. End with CODE1", "Carry on.", "CODE1")
+
+    def run_steps(self, said, wrote=True):
+        local = self.local
+        agent = local.Agent.__new__(local.Agent)
+        agent.__dict__.update(id=self.id, folder=local.session_dir(self.id), stop_turn=threading.Event())
+        agent.set_state = lambda state: None
+        done = []
+
+        def answer(message, files=(), advice=False):
+            local.post(self.id, "message", text="and this")
+            self.assertEqual(agent.steer() if agent.noting else False, False)  # It waits until after the clear.
+            self.events.append({"type": "user", "text": message})
+            if wrote:
+                self.events.append({"type": "tool", "name": "write_file", "change": {"filePath": "HANDOFF.md"}})
+            self.events.append({"type": "assistant", "text": said})
+            done.append(message)
+
+        agent.answer, agent.tidy = answer, done.append
+        while local.refresh_waiting(self.id):
+            name, item = local.refresh_waiting(self.id)[0]
+            self.assertTrue(local.claim(self.id, name))
+            agent.refresh_step(item)
+        return done
+
+    def test_notes_then_clear_then_carry_on(self):
+        self.assertEqual([i["label"] for i in self.local.queued(self.id)],
+                         ["Write notes", "Clear the chat, if progress was saved", "Read the docs and continue"])
+        self.assertEqual(self.run_steps("Saved. CODE1"), ["Save. End with CODE1", "clear", "Carry on."])
+
+    def test_nothing_is_cleared_unless_the_notes_were_written_and_confirmed(self):
+        for said, wrote in (("I couldn't.", True), ("Saved. CODE1", False)):
+            self.events.clear()
+            self.local.fresh_start(self.id, "Save. End with CODE1", "Carry on.", "CODE1")
+            self.assertEqual(self.run_steps(said, wrote), ["Save. End with CODE1"])
+            self.assertIn("wasn't cleared", self.events[-1]["message"])
+
+    def test_cancelling_one_step_cancels_them_all(self):
+        self.assertTrue(self.local.unqueue(self.id, self.local.queued(self.id)[0]["id"]))
+        self.assertEqual(self.local.queued(self.id), [])
 
 
 class LocalUndoTests(unittest.TestCase):

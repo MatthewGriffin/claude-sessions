@@ -116,6 +116,11 @@ BTW_FILE = os.path.join(MONITOR_DIR, "commands.json")  # Side questions (/btw) a
 KNOWN_FILE = os.path.join(MONITOR_DIR, "known_sessions.json")
 # Claude Code sometimes continues by itself shortly after a limit resets, so wait to see if it does.
 RETRY_GRACE_SECONDS = 90
+# A dropped connection or a busy server is tried again by itself, a few times with longer waits. A limit or a
+# payment problem isn't: that would only fail again.
+TRANSIENT_FAILURE = re.compile(r"Connection (?:lost|closed)|reach the API server|timed out|overloaded|API Error: 5\d\d", re.I)
+AUTO_RETRY_WAITS = (3, 20, 60)
+AUTO_RETRY_WINDOW_SECONDS = 600
 ARRIVAL_TIMEOUT_SECONDS = 30
 MAX_KNOWN_SESSIONS = 60
 MAX_KNOWN_CHILDREN = 500  # Sessions noted as started by another, so they are never offered as previous ones.
@@ -262,6 +267,9 @@ MAX_REPLY_BYTES = 32768
 MAX_IMAGES = 5  # Pictures and documents in one message.
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024  # One document, or one picture after the page has shrunk it.
 UPLOAD_REQUEST_BYTES = MAX_UPLOAD_BYTES * 4 // 3 + 4096
+MAX_VIDEO_BYTES = 1 << 30  # A video goes up as it is, not as text in a request, and is kept for ffmpeg to use.
+VIDEO_ENDINGS = {"mp4", "mov", "m4v", "webm", "mkv", "avi", "3gp", "mpg", "mpeg", "ts", "wmv", "ogv"}
+VIDEO_FRAMES, VIDEO_PER_PICTURE = 12, 4  # A video goes to a session as up to three pictures of four frames each.
 UPLOAD_KEEP_DAYS = 30
 # A picture is a random name; a document is a random name, then its own, made safe to type.
 UPLOAD_NAME = re.compile(r"^[0-9a-f]{32}(?:\.(?:jpg|png|gif|webp)|-[A-Za-z0-9._-]{0,79}[A-Za-z0-9_-])$")
@@ -5812,7 +5820,7 @@ def resume_local_session(monitor, session_id):
         return False, "That session is already running."
     if not os.path.isdir(about["cwd"]):
         return False, f"Its folder no longer exists: {about['cwd']}"
-    bullpen_local.take_inbox(session_id, only=("stop", "end", "message"))  # Meant for the agent that has gone.
+    bullpen_local.take_inbox(session_id, only=("stop", "end", "message", *bullpen_local.REFRESH))  # Meant for the agent that has gone.
     started, message = bullpen_local.start_agent(session_id)
     monitor.invalidate()
     return started, message
@@ -8717,10 +8725,10 @@ def read_queue():
             state = json.load(handle)
         return {
             "messages": state["messages"], "sent": state["sent"], "retries": state.get("retries", {}),
-            "checks": state.get("checks", {}), "dismissed": state.get("dismissed", {}),
+            "checks": state.get("checks", {}), "dismissed": state.get("dismissed", {}), "auto": state.get("auto", {}),
         }
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
-        return {"messages": {}, "sent": {}, "retries": {}, "checks": {}, "dismissed": {}}
+        return {"messages": {}, "sent": {}, "retries": {}, "checks": {}, "dismissed": {}, "auto": {}}
 
 
 # How long each step of sending a message took, for the request being handled on this thread.
@@ -8897,6 +8905,107 @@ def save_upload(monitor, request):
     with os.fdopen(descriptor, "wb") as handle:
         handle.write(data)
     return True, {"name": name}
+
+
+def video_facts(ffmpeg, path):
+    """{"seconds", "size", "codec", "sound"} for a video file, or None if it has no picture to show. Read from what
+    ffmpeg says about it, so that ffprobe isn't needed too."""
+    try:
+        said = subprocess.run([ffmpeg, "-hide_banner", "-nostdin", "-i", path], capture_output=True, text=True,
+                              encoding="utf-8", errors="replace", timeout=60).stderr
+    except (OSError, subprocess.SubprocessError):
+        return None
+    length = re.search(r"Duration: (\d+):(\d\d):(\d\d(?:\.\d+)?)", said)
+    video = re.search(r"Stream #\S+: Video: ([^,\n(]+).*?, (\d{2,5})x(\d{2,5})", said)
+    if not length or not video:
+        return None
+    hours, minutes, seconds = length.groups()
+    return {"seconds": int(hours) * 3600 + int(minutes) * 60 + float(seconds), "size": f"{video[2]}x{video[3]}",
+            "codec": video[1].strip(), "sound": bool(re.search(r"Stream #\S+: Audio:", said))}
+
+
+def clock(seconds):
+    seconds = int(seconds)
+    return f"{seconds // 3600}:{seconds % 3600 // 60:02d}:{seconds % 60:02d}" if seconds >= 3600 else f"{seconds // 60}:{seconds % 60:02d}"
+
+
+def video_attachments(ffmpeg, path, shown, folder):
+    """Turn a video into what a session can take: a note about it and up to three pictures of frames spread
+    through it. Returns (True, [{"name", "label"}...]) with the note first, or (False, why not)."""
+    facts = video_facts(ffmpeg, path)
+    if not facts:
+        return False, "That doesn't have a picture ffmpeg can read, so it can't be sent as a video."
+    seconds = max(facts["seconds"], 0.1)
+    count = max(1, min(VIDEO_FRAMES, int(seconds)))
+    pictures = -(-count // VIDEO_PER_PICTURE)
+    gap = seconds / count
+    work = tempfile.mkdtemp(prefix="video-", dir=folder)
+    try:
+        made = subprocess.run(
+            [ffmpeg, "-nostdin", "-v", "error", "-i", path, "-an", "-vf",
+             f"fps=1/{gap:.3f},scale=960:960:force_original_aspect_ratio=decrease,tile=2x2", "-frames:v", str(pictures),
+             "-q:v", "4", os.path.join(work, "sheet%d.jpg")], capture_output=True, text=True, encoding="utf-8",
+            errors="replace", timeout=300)
+        sheets = sorted(n for n in os.listdir(work) if n.startswith("sheet"))
+        if not sheets:
+            return False, "ffmpeg couldn't take pictures from that video" + (f": {made.stderr.strip()[-200:]}" if made.stderr.strip() else ".")
+        result = []
+        for number, sheet in enumerate(sheets, 1):
+            name = secrets.token_hex(16) + ".jpg"
+            os.replace(os.path.join(work, sheet), os.path.join(folder, name))
+            result.append({"name": name, "label": f"{shown}, frames {number}"})
+    except subprocess.TimeoutExpired:
+        return False, "Reading that video took too long."
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    times = [clock(k * gap) for k in range(count)]
+    lines = [f"A video was attached: {shown}",
+             f"It is {clock(seconds)} long, {facts['size']}, {facts['codec']}, "
+             f"{'with sound' if facts['sound'] else 'without sound'}, {os.path.getsize(path) / 1024 ** 2:.1f} MB.",
+             f"It is saved on this computer at: {path}", "",
+             f"The pictures with this are {count} frames spread evenly through it, {VIDEO_PER_PICTURE} to a picture, "
+             "left to right then top to bottom:"]
+    for number in range(len(result)):
+        lines.append(f"  Picture {number + 1}: " + ", ".join(times[number * VIDEO_PER_PICTURE:(number + 1) * VIDEO_PER_PICTURE]))
+    lines += ["", "Nothing was transcribed: what is said in it isn't known yet." if facts["sound"] else "It has no sound.",
+              "To take the sound out: ffmpeg -i \"" + path + "\" -vn -ac 1 -ar 16000 speech.wav",
+              "To take one frame at a time: ffmpeg -ss 0:30 -i \"" + path + "\" -frames:v 1 frame.jpg"]
+    note = f"{secrets.token_hex(16)}-video-{document_name(shown)}.txt"
+    with open(os.path.join(folder, note), "w", encoding="utf-8") as handle:
+        handle.write("\n".join(lines) + "\n")
+    os.chmod(os.path.join(folder, note), 0o600)
+    return True, [{"name": note, "label": f"{shown} (about the video)"}, *result]
+
+
+def save_video(source, length, own):
+    """Keep a video the page sent, read from `source` as it arrives. Returns (succeeded, attachments or why not)."""
+    extension = own.rsplit(".", 1)[-1].lower() if "." in own else ""
+    if extension not in VIDEO_ENDINGS:
+        return False, "That doesn't look like a video."
+    ffmpeg = find_ffmpeg()
+    if not ffmpeg:
+        return False, "Sending a video needs ffmpeg, which this computer doesn't have."
+    folder = uploads_dir()
+    os.makedirs(folder, mode=0o700, exist_ok=True)
+    stored = f"{secrets.token_hex(16)}-{document_name(own)}"
+    path = os.path.join(folder, stored)
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
+    try:
+        with os.fdopen(descriptor, "wb") as handle:
+            left = length
+            while left:
+                chunk = source.read(min(1 << 20, left))
+                if not chunk:
+                    raise OSError("The upload stopped partway.")
+                handle.write(chunk)
+                left -= len(chunk)
+        ok, result = video_attachments(ffmpeg, path, document_name(own), folder)
+    except OSError as exc:
+        ok, result = False, clean(exc) or "The video couldn't be saved."
+    if not ok:
+        with contextlib.suppress(OSError):
+            os.remove(path)
+    return ok, result
 
 
 def upload_path(name):
@@ -9896,6 +10005,9 @@ If the notes say something is waiting on me, ask me instead of guessing."""
 
 def save_and_refresh(monitor, request):
     """Queue the three steps: save progress, clear the chat if that worked, then carry on from the notes."""
+    local = local_session(monitor, request)
+    if local and local["provider"] == "local":
+        return local_fresh_start(monitor, local)
     session = hosted_session(monitor, request)
     if not session:
         return False, NOT_HOSTED
@@ -9913,9 +10025,50 @@ def save_and_refresh(monitor, request):
     return True, "Queued."
 
 
+def local_fresh_start(monitor, session):
+    """The same for a local model, whose agent does the steps itself, so they go on with this app closed."""
+    if session["status"] == "idle":
+        replaced, problem = replace_outdated_agent(session["id"])
+        if not replaced:
+            return False, problem
+    state = bullpen_local.agent_state(session["id"]) or {}
+    if state.get("build") != bullpen_local.BUILD:  # An older one would drop the steps it doesn't know.
+        return False, "This session is still running an older version of Bullpen. Try again once it's idle."
+    if state.get("mode") == "read":
+        return False, "It's set to Plan only, so it can't write notes. Change that with /permissions first."
+    code = "PROGRESS-SAVED-" + secrets.token_hex(4)
+    bullpen_local.fresh_start(session["id"], SAVE_PROMPT.format(code=code), CONTINUE_PROMPT, code)
+    monitor.invalidate()
+    return True, "Queued."
+
+
+def auto_retries(state, sessions, now):
+    """Queue a retry for a session whose last request was cut off by something temporary."""
+    for session_id, session in sessions.items():
+        failure = session.get("failure")
+        if not failure or not session.get("hosted") or failure.get("resets") or not TRANSIENT_FAILURE.search(failure["message"]):
+            continue
+        items = state["messages"].get(session_id, [])
+        if session_id in state["retries"] or any(i.get("retry") for i in items):
+            continue
+        at = failure.get("at") or now
+        tried = state["auto"].get(session_id) or {"n": 0, "at": 0, "failure": None}
+        if tried["failure"] == at:
+            continue  # This one has had its retry.
+        if now - tried["at"] > AUTO_RETRY_WINDOW_SECONDS:
+            tried["n"] = 0
+        if tried["n"] >= len(AUTO_RETRY_WAITS) or now < at + AUTO_RETRY_WAITS[tried["n"]]:
+            continue  # Out of tries, which leaves the Retry now button, or not yet.
+        items.insert(0, retry_item(failure))
+        state["messages"][session_id] = items
+        state["auto"][session_id] = {"n": tried["n"] + 1, "at": now, "failure": at}
+    state["auto"] = {sid: t for sid, t in state["auto"].items() if now - t["at"] <= AUTO_RETRY_WINDOW_SECONDS and sid in sessions}
+
+
 def settle_retries_and_checks(state, sessions, monitor):
     """Start retries that have come due, and flag messages that were typed but never arrived."""
     now = time.time()
+    auto_retries(state, sessions, now)
     for session_id, retry in list(state["retries"].items()):
         session = sessions.get(session_id)
         failure = session and session["failure"]
@@ -9940,12 +10093,13 @@ def settle_retries_and_checks(state, sessions, monitor):
 def deliver_queued(monitor):
     """Send the next message of each session that has gone idle, and drop those of ended sessions."""
     waiting = read_queue()
-    if not (waiting["messages"] or waiting["retries"] or waiting["checks"]):
-        monitor.take_id_changes()
-        return
+    quiet = not (waiting["messages"] or waiting["retries"] or waiting["checks"])
     snapshot = monitor.snapshot()
     if snapshot["error"]:
         return  # The session list may be out of date, so don't act on it.
+    if quiet and not any(s.get("failure") and s.get("hosted") for s in snapshot["sessions"]):
+        monitor.take_id_changes()
+        return
     changes = monitor.take_id_changes()
     if changes:
         # After /clear the session has a new id, and its queue goes with it.
@@ -13628,9 +13782,16 @@ function modelTitle(s){
  if(s.model!==s.modelNow&&s.modelNow)return 'Opus to plan, Sonnet to do the work. Answering now: '+s.modelNow;
  return 'The model this session is using';
 }
+function renderRefresh(s,can){
+ const refreshing=(s.queue||[]).filter(i=>i.refresh);
+ $('histRefresh').hidden=!can;
+ $('histRefresh').disabled=refreshing.length>0&&!refreshing.some(i=>i.error);
+ $('histRefresh').textContent=refreshing.some(i=>i.error)?'Try Fresh start again':refreshing.length?'Starting fresh…':'Fresh start';
+}
 // A local model session has no terminal: it's replied to, interrupted and ended through its agent.
 function localFoot(s){
- for(const id of ['histTerm','histAdopt','histAllow','histAuto','histRefresh','screen'])$(id).hidden=true;
+ for(const id of ['histTerm','histAdopt','histAllow','histAuto','screen'])$(id).hidden=true;
+ renderRefresh(s,true);
  $('histEnd').hidden=false;$('replyForm').hidden=false;answerFor=null;
  const busy=s.status==='busy';
  const question=s.status==='waiting'&&(s.attention||{}).kind==='question';
@@ -13716,10 +13877,7 @@ function updateFoot(s){
  const cop=s.provider==='copilot'&&s.hosted;
  $('histAllow').hidden=$('histAuto').hidden=!cop;
  if(cop){$('histAllow').disabled=/allow all/.test(s.mode||'');$('histAuto').disabled=/^Autopilot/.test(s.mode||'')}
- const refreshing=(s.queue||[]).filter(i=>i.refresh);
- $('histRefresh').hidden=!s.hosted;
- $('histRefresh').disabled=refreshing.length>0&&!refreshing.some(i=>i.error);
- $('histRefresh').textContent=refreshing.some(i=>i.error)?'Try Fresh start again':refreshing.length?'Starting fresh…':'Fresh start';
+ renderRefresh(s,s.hosted);
  $('replyForm').hidden=!s.hosted;
  const plan=s.status==='waiting'&&a.plan||'';
  // The plan is what's being decided, so the terminal's copy of it is only shown when asked for.
@@ -14699,7 +14857,7 @@ for(const [button,action] of [['failNow','now'],['failReset','reset'],['failCanc
 $('histRefresh').addEventListener('click',async()=>{
  const s=cards.get(histSession)&&cards.get(histSession).session;
  if(s&&s.status!=='idle'&&!await ask('It\u2019s still working. Make a fresh start once it finishes? (Writes notes, clears the chat, then reads the notes and carries on.)',{yes:'Fresh start after'}))return;
- if(s&&s.status==='idle'&&!await ask('Save progress to the project\u2019s notes, clear this chat, then read the notes and carry on? The old conversation stays on disk but can\u2019t be resumed from this app.',{yes:'Fresh start'}))return;
+ if(s&&s.status==='idle'&&!await ask('Save progress to the project\u2019s notes, clear this chat, then read the notes and carry on? '+(s.provider==='local'?'The messages stay here, but the model no longer sees them.':'The old conversation stays on disk but can\u2019t be resumed from this app.'),{yes:'Fresh start'}))return;
  act('refresh',{id:histSession});
 });
 $('histAdopt').addEventListener('click',async()=>{
@@ -14818,12 +14976,40 @@ function fileData(file){
 }
 // SVG is a picture to the browser but text to the session, so it goes as a document.
 const isPictureFile=f=>(f.type.startsWith('image/')&&f.type!=='image/svg+xml')||/\.(heic|heif|avif)$/i.test(f.name);
+const isVideoFile=f=>f.type.startsWith('video/')||/\.(mp4|mov|m4v|webm|mkv|avi|3gp|mpe?g|ts|wmv|ogv)$/i.test(f.name);
+// A video goes up as it is, with its progress shown. The computer sends back a note about it and some frames.
+function sendVideo(file){
+ return new Promise((done,fail)=>{
+  const x=new XMLHttpRequest();
+  x.open('POST','/api/sessions/upload-video?name='+encodeURIComponent(file.name));
+  x.setRequestHeader('Content-Type','application/octet-stream');
+  x.upload.onprogress=e=>{if(e.lengthComputable)$('replySlow').textContent='Sending '+file.name+': '+Math.round(e.loaded*100/e.total)+'%'};
+  x.upload.onload=()=>{$('replySlow').textContent='Reading '+file.name+'…'};
+  x.onerror=()=>fail(new Error('Lost connection to claude-monitor.'));
+  x.onload=()=>{
+   let d={};try{d=JSON.parse(x.responseText)}catch(e){}
+   if(x.status===200&&d.message&&d.message.files)done(d.message.files);else fail(new Error(file.name+': '+(d.error||'That did not work (HTTP '+x.status+').')));
+  };
+  x.send(file);
+ });
+}
+async function addVideo(file){
+ if(pendingImages.length+imagesLoading>1)throw new Error('A video takes up to 4 of the 5 file slots. Remove some files first.');
+ try{
+  for(const f of await sendVideo(file)){
+   pendingImages.push(PICTURE_FILE.test(f.name)?{name:f.name,url:uploadUrl(f.name),label:f.label}:{name:f.name,label:f.label});
+  }
+  renderPending();
+ }finally{$('replySlow').textContent=''}
+}
+const PICTURE_FILE=/^[0-9a-f]{32}\.(jpg|png|gif|webp)$/;
 async function addFiles(files){
  $('replyErr').textContent='';
  for(const file of [...files]){
   if(pendingImages.length+imagesLoading>=5){$('replyErr').textContent='Up to 5 files can go in one message.';break}
   imagesLoading++;
   try{
+   if(isVideoFile(file)){await addVideo(file);continue}
    if(!isPictureFile(file)){
     if(file.size>10*1024*1024)throw new Error(file.name+' is too large. The limit is 10 MB.');
     const d=await post('upload',{name:file.name,data:await fileData(file)});
@@ -16284,15 +16470,37 @@ def run_web(monitor, port, open_browser, app_browser_command=None, browser_pid=N
             if length.isdigit() and 0 < int(length) <= 65536:
                 self.rfile.read(int(length))
 
+        def take_video(self):
+            """A video sent as its own request body, which goes to disk as it arrives."""
+            own = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query).get("name", [""])[0]
+            length = self.headers.get("Content-Length", "")
+            if not length.isdigit() or not 0 < int(length) <= MAX_VIDEO_BYTES:
+                self.close_connection = True  # The body isn't read, so this one can't be used again.
+                self.send_json(400, {"error": f"A video can be up to {MAX_VIDEO_BYTES >> 30} GB."})
+                return
+            self.connection.settimeout(120)
+            try:
+                ok, result = save_video(self.rfile, int(length), own)
+            except OSError:
+                self.close_connection = True
+                return
+            self.send_json(200 if ok else 400, {"message": {"files": result}} if ok else {"error": result})
+
         def do_POST(self):
             # Starts a program, so also require a same-origin JSON request from a tokened browser.
             if self.on_phone:
                 origin_ok = self.headers.get("Origin") == "http://" + str(self.headers.get("Host"))
             else:
                 origin_ok = self.headers.get("Origin") in allowed_origins
-            is_json = self.headers.get("Content-Type", "").split(";")[0].strip() == "application/json"
+            kind = self.headers.get("Content-Type", "").split(";")[0].strip()
+            video = urllib.parse.urlsplit(self.path).path == "/api/sessions/upload-video"
+            # A video is the file itself, which a page of another site can't send without being asked first.
+            is_json = kind == "application/octet-stream" if video else kind == "application/json"
             if not self.host_ok() or not origin_ok or not is_json or not self.authorized():
                 self.refuse_post(403, b"forbidden")
+                return
+            if video:
+                self.take_video()
                 return
             if self.path == "/api/window-code" and not self.on_phone:
                 self.drain()

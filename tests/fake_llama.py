@@ -11,11 +11,13 @@ same key and streams replies the same way. What it replies depends on the last m
   "offered"                    names the tools it was offered
   "mute"                       only ever reasons, and replies with nothing
   "mumble"                     does that once, then answers when told
+  a Fresh start's save prompt   writes HANDOFF.md, then ends with the code it was given
   anything else                "You said: ..."
 """
 import http.server
 import json
 import os
+import re
 import sys
 import time
 
@@ -64,7 +66,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if asked == "mute" or told and any(m.get("content") == "mute" for m in request["messages"]) or asked == "mumble":
             self.send({"reasoning_content": "hmm"})
             return self.finish("stop")
-        if asked == "loop":
+        if asked.startswith("Before this chat is cleared"):
+            if last["role"] == "user":
+                return self.call("write_file", {"path": "HANDOFF.md", "content": "Where I got to.\n"})
+            self.send({"content": "Saved. " + re.search(r"PROGRESS-SAVED-[0-9a-f]+", asked)[0]})
+            self.finish("stop")
+        elif asked == "loop":
             self.call("list_files", {})
         elif asked.startswith(("write ", "w ")) and last["role"] == "user":
             self.call("write_file", {"path": asked.splitlines()[0].split(" ", 1)[1], "content": "made\n"})

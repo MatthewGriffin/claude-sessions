@@ -35,6 +35,9 @@ WINDOWS = sys.platform == "win32"
 CLAUDE_DIR = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")
 COPILOT_DIR = os.environ.get("COPILOT_HOME") or os.path.expanduser("~/.copilot")
 BASE = os.path.join(CLAUDE_DIR, "monitor")
+# Where local models save skills: the folder other tools share too, since neither Claude's nor Copilot's is theirs to write.
+SKILLS_DIR = os.environ.get("CLAUDE_SESSIONS_SKILLS_DIR") or os.path.join(os.path.expanduser("~"), ".agents", "skills")
+OLD_SKILLS_DIR = os.path.join(BASE, "local", "skills")  # Where they were kept before: still read.
 MCP_FILE = os.path.join(BASE, "mcp.json")
 CHOICES_FILE = os.path.join(BASE, "tools.json")
 TOKENS_FILE = os.path.join(BASE, "mcp-tokens.json")  # What signing in gave. In Bullpen's folder, which its file tools can't read.
@@ -209,8 +212,9 @@ def front_matter(text):
 def skill_folders(cwd):
     home = os.path.expanduser("~")
     project = [os.path.join(cwd, *parts) for parts in ((".claude", "skills"), (".github", "skills"), (".agents", "skills"))] if cwd else []
-    yield from ((folder, True) for folder in project)
-    yield os.path.join(BASE, "local", "skills"), False  # Bullpen's own, which local models have had on all along.
+    yield from ((folder, True) for folder in project if folder != SKILLS_DIR)  # The home folder as a project.
+    yield SKILLS_DIR, False  # These two are the user's own, which local models have on unless switched off.
+    yield OLD_SKILLS_DIR, False
     for folder in (os.path.join(CLAUDE_DIR, "skills"), *glob.glob(os.path.join(glob.escape(CLAUDE_DIR), "skills", "synced", "*")),
                    os.path.join(COPILOT_DIR, "skills"), os.path.join(home, ".agents", "skills")):
         yield folder, False
@@ -230,7 +234,7 @@ def find_skills(cwd=""):
             if re.match(r"^[\w.:-]{1,80}$", name) and name not in found:
                 found[name] = {"name": name, "description": " ".join(fields.get("description", "").split())[:300],
                                "file": path, "folder": os.path.dirname(path), "project": project,
-                               "own": folder == os.path.join(BASE, "local", "skills")}
+                               "own": folder in (SKILLS_DIR, OLD_SKILLS_DIR)}
     return found
 
 

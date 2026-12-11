@@ -187,6 +187,12 @@ or autopilot, with a model of your choice), a Copilot session can be driven like
   The panels other commands open (`/model`, `/permissions`, `/session`, `/tasks`, `/rewind`, `/limits`, `/help`)
   are shown live with a button for each key their hint line offers, and what one showed is kept under Commands
   once it closes. Nothing is typed into the session while a panel is open; messages wait instead.
+- **Videos** can be attached like pictures, from a phone too (up to 1 GB, and it needs ffmpeg). The session gets a
+  note about the video (length, size, where it is saved) and three pictures holding twelve frames spread through it.
+  What is said in it isn't transcribed.
+- A request cut off by a dropped connection or a busy server is tried again by itself, up to three times in ten
+  minutes (after 3, 20 and 60 seconds). After that, or for a limit or a payment problem, the **Retry now** button
+  is left for you.
 - **Fresh start** saves progress to the project's notes, clears the chat with `/clear`, and carries on from the
   notes. The session keeps its name and its queue across the new id.
 - The **Context** tab shows how full its window is, and **Check now** types `/context` into the session to show
@@ -259,9 +265,11 @@ the model, `/compact` and `/clear` wait until it's idle.
   and shown the exact words and where they'll apply: **this project only**, or **every project** (such as how to
   switch GitHub accounts). The notes are plain text you can edit or delete, in `~/.claude/monitor/local/memory.md`
   (every project) and `~/.claude/monitor/local/memory/` (one file a project); `/memory` shows both.
-- **Skills:** instructions you write for particular tasks, each in `~/.claude/monitor/local/skills/<name>/SKILL.md`
+- **Fresh start** works as it does for Claude: the model saves its progress to the project's notes, the chat is
+  cleared, and it carries on from the notes. It's only cleared if the model confirms the save and did write something.
+- **Skills:** instructions you write for particular tasks, each in `~/.agents/skills/<name>/SKILL.md`
   (a `description:` line at the top says what it's for). The model is told their names and descriptions, and reads
-  one only when a task calls for it. Nothing is downloaded; `/skills` lists them. Up to 20.
+  one only when a task calls for it. Bullpen downloads none; `/skills` lists them. Up to 20.
 - **Tests:** `/tests YOUR TEST COMMAND` (off until you set it; `/tests off` stops it) runs that command after the
   model changes files, and sends failures back to it, up to twice for a message. You're asked to allow it exactly as
   for any command. Existing test files it changed with its editing tools are pointed out; changes made by commands
@@ -356,6 +364,9 @@ can only be edited on the computer running Bullpen. `${NAME}` takes an environme
 
 For a **local model**, each tool takes up part of a small context, so switch on only what the job needs.
 
+- A local model asked to write a skill saves it as `~/.agents/skills/<name>/SKILL.md`, after showing
+  it to you. Skills there are on for local sessions unless you switch them off. Other tools that read that folder see
+  them too.
 - **Skills** are read from the project's `.claude/skills`, `.github/skills` and `.agents/skills`, then yours in
   `~/.claude`, `~/.copilot` and `~/.agents`. The model is told each one's description and reads the rest when it
   uses it. `/skill-name` in the reply box sends a skill's instructions with your message, whether or not it's on.

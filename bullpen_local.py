@@ -82,7 +82,8 @@ MEMORY_FILE = os.path.join(BASE, "memory.md")  # Facts the user approved, for ev
 PROJECT_MEMORY_DIR = os.path.join(BASE, "memory")  # And a file for each project folder, for its sessions only.
 MAX_MEMORY = 3000  # Characters of memory given to the model, and as much as it may add up to.
 MAX_FACT = 300
-SKILLS_DIR = os.path.join(BASE, "skills")  # The user's own: <name>/SKILL.md. Nothing is downloaded into it.
+SKILLS_DIR = bullpen_tools.SKILLS_DIR  # The user's own: <name>/SKILL.md.
+OLD_SKILLS_DIR = os.path.join(BASE, "skills")
 MAX_SKILLS, MAX_SKILL_LINE, MAX_SKILL = 20, 160, MAX_PAGE
 MAX_INSTRUCTIONS = 4000  # Characters of them given to the model, as context is limited.
 COMMAND_SECONDS = 600
@@ -1857,6 +1858,7 @@ class Files:
         self.permit, self.granted = permit, [os.path.realpath(folder) for folder in granted]
         claude = os.path.dirname(os.path.dirname(BASE))  # Claude's own folder, which holds Bullpen's.
         self.claude, self.own = os.path.realpath(claude), os.path.realpath(os.path.dirname(BASE))
+        self.skills = os.path.realpath(SKILLS_DIR)  # The user's skills: read freely, written only after asking.
 
     def allowed_here(self, full):
         return any(inside(full, folder) for folder in (self.root, *self.granted))
@@ -1883,7 +1885,8 @@ class Files:
             raise Refused(f"{name} is private to Bullpen or Claude, and can't be used.")
         if os.path.exists(full) and not (os.path.isfile(full) or os.path.isdir(full)):
             raise Refused(f"{name} isn't a file or a folder.")  # A device or a pipe, such as NUL.
-        if not self.allowed_here(full) and (writing or not any(inside(full, folder) for folder in self.readable)):
+        if (not self.allowed_here(full) and not inside(full, self.skills)  # Writing a skill is shown to the user anyway.
+                and (writing or not any(inside(full, folder) for folder in self.readable))):
             if not self.permit:
                 raise Refused(f"Only files in the project folder can be read, and {name} is outside it.")
             folder = full if os.path.isdir(full) else os.path.dirname(full)
@@ -2048,8 +2051,13 @@ class Files:
             raise Refused(f"{path} is a folder, not a file.")
         if self.attached and inside(full, self.attached):
             raise Refused("Attached files can't be changed. Write a copy in the project folder.")
-        if os.path.basename(full).lower() == ".claude.json" or (inside(full, self.claude) and not inside(self.root, self.claude)):
-            raise Refused("Claude's settings can't be changed.")  # Its hooks run commands.
+        if inside(full, self.skills) and not inside(self.root, self.skills):
+            if os.path.dirname(os.path.dirname(full)) != self.skills or os.path.basename(full) != "SKILL.md":
+                raise Refused(f"A skill is one file: {os.path.join(self.skills, '<name>', 'SKILL.md')}")
+        elif os.path.basename(full).lower() == ".claude.json" or (inside(full, self.claude) and not inside(self.root, self.claude)):
+            # Its hooks run commands.
+            raise Refused("Claude's settings can't be changed. To save a skill for the user, write "
+                          f"{os.path.join(self.skills, '<name>', 'SKILL.md')}")
         if any(part.lower() == ".git" for part in self.shown(full).split("/")):
             raise Refused("Files inside .git can't be changed.")
         return full
@@ -2205,10 +2213,13 @@ def memory_notes(root=None):
 
 
 def find_skills():
-    """The user's skills as {name: (description, path)}: each folder of the skills folder with a SKILL.md."""
+    """The user's skills as {name: (description, path)}: each folder of their skills folders with a SKILL.md."""
     found = {}
-    for path in sorted(glob.glob(os.path.join(glob.escape(SKILLS_DIR), "*", "SKILL.md")))[:MAX_SKILLS]:
+    for path in (path for folder in (SKILLS_DIR, OLD_SKILLS_DIR)
+                 for path in sorted(glob.glob(os.path.join(glob.escape(folder), "*", "SKILL.md")))):
         name = os.path.basename(os.path.dirname(path))
+        if name in found or len(found) >= MAX_SKILLS:
+            continue
         try:
             with open(path, "rb") as handle:
                 text = handle.read(4000).decode("utf-8", "replace")
@@ -2243,7 +2254,7 @@ def use_skill(raw, room, skills=None):
             text = handle.read(MAX_SKILL * 4).decode("utf-8", "replace")
     except OSError as exc:
         return {"result": f"The skill couldn't be read: {exc}", "failed": True}
-    if not inside(found[1], SKILLS_DIR):  # One from elsewhere may come with files of its own, which can be read.
+    if os.listdir(os.path.dirname(found[1])) != ["SKILL.md"]:  # Files of its own, which can be read.
         text = f"Its files are in {os.path.dirname(found[1])}\n\n{text}"
     return {"result": text if len(text) <= room else text[:room] + "\n(cut short)", "failed": False}
 
@@ -2748,6 +2759,46 @@ def previous_sessions():
     return found
 
 
+# Fresh start, as three things for the agent. Not "message", which a turn under way takes in between its tools.
+REFRESH = {"notes": "Write notes", "clear-if-saved": "Clear the chat, if progress was saved",
+           "carry-on": "Read the docs and continue"}
+
+
+def refresh_waiting(session_id):
+    """The steps of a Fresh start still to be done, as [(name, item)], in order."""
+    folder = os.path.join(session_dir(session_id), "inbox")
+    try:
+        names = sorted(n for n in os.listdir(folder) if n.endswith(".json"))
+    except OSError:
+        return []
+    return [(name, item) for name in names for item in [read_json(os.path.join(folder, name))]
+            if item and item.get("type") in REFRESH]
+
+
+def fresh_start(session_id, notes, carry_on, code):
+    """Have progress saved, the chat cleared if that worked, and the work taken up again from the notes."""
+    for name, _ in refresh_waiting(session_id):  # Asking again replaces what was waiting.
+        claim(session_id, name)
+    post(session_id, "notes", text=notes, code=code)
+    post(session_id, "clear-if-saved", code=code)
+    post(session_id, "carry-on", text=carry_on)
+
+
+def unsaved(events, code):
+    """Why the turn that was asked for notes with this code doesn't count as having saved them, or ""."""
+    asked = next((i for i in range(len(events) - 1, -1, -1)
+                  if events[i].get("type") == "user" and code in events[i].get("text", "")), None)
+    turn = [] if asked is None else events[asked + 1:]
+    said = next((e.get("text", "") for e in reversed(turn) if e.get("type") == "assistant"), "")
+    if code not in said or any(e.get("type") == "stopped" for e in turn):
+        return "It didn't confirm that its progress was saved, so the chat wasn't cleared."
+    # A small model can give the code without having done anything, and what's cleared is gone from its view.
+    if not any(e.get("type") == "tool" and not e.get("failed") and (e.get("change") or e.get("name") == "run_command")
+               for e in turn):
+        return "It didn't write any notes, so the chat wasn't cleared."
+    return ""
+
+
 def queued(session_id):
     """The messages waiting their turn, oldest first, as the page's queue takes them."""
     folder = os.path.join(session_dir(session_id), "inbox")
@@ -2758,7 +2809,11 @@ def queued(session_id):
     found = []
     for name in names:
         item = read_json(os.path.join(folder, name))
-        if item and item.get("type") == "message":
+        if item and item.get("type") in REFRESH:
+            found.append({"id": name[:-len(".json")], "local": True, "refresh": True, "label": REFRESH[item["type"]],
+                          "text": item.get("text", "/clear"),
+                          **({"guard": item["code"]} if item["type"] == "clear-if-saved" else {})})
+        elif item and item.get("type") == "message":
             attached = ", ".join(f["name"] for f in item.get("files") or [])
             # Still where they were uploaded to, so the page can show them by that name.
             images = [os.path.basename(f["picture"]) for f in item.get("files") or []
@@ -2770,7 +2825,12 @@ def queued(session_id):
 
 def unqueue(session_id, item_id):
     """Take a waiting message back. False if it's gone, as when it has started."""
-    return bool(re.fullmatch(r"[0-9a-f-]+", str(item_id))) and claim(session_id, item_id + ".json")
+    if not re.fullmatch(r"[0-9a-f-]+", str(item_id)):
+        return False
+    steps = refresh_waiting(session_id)
+    if any(name == item_id + ".json" for name, _ in steps):  # They only make sense together.
+        return any([claim(session_id, name) for name, _ in steps])
+    return claim(session_id, item_id + ".json")
 
 
 def send_now(session_id, item_id):
@@ -2797,6 +2857,14 @@ def live_view(progress, thought, text, calls):
         done = max(0, progress["processed"] - progress.get("cache", 0))
         return {"head": f"Reading the conversation \u00b7 {min(100, 100 * done // new)}% of {new:,} new tokens", "text": ""}
     return None
+
+
+def summary_view(progress, thought, text):
+    """What to show while the conversation is summarised, which can take minutes: how far it has got, not the notes."""
+    written = sum(map(len, thought)) + sum(map(len, text))
+    stage = (live_view(progress, [], [], {}) or {}).get("head", "")
+    stage = f"writing notes, {written:,} characters" if written else stage[:1].lower() + stage[1:]
+    return {"head": "Summarising the conversation" + (f" \u00b7 {stage}" if stage else ""), "text": ""}
 
 
 def live(session_id):
@@ -2947,7 +3015,7 @@ def run_due_schedules(now=None):
             return
         due["next"] = now + due["every"]  # From now, so that runs missed while closed don't pile up.
         previous = agent_state(due.get("session", "")) if due.get("session") else None
-        working = any((agent_state(s) or {}).get("state") in ("working", "waiting") for s in live_ids())
+        working = any((agent_state(s) or {}).get("state", "idle") != "idle" for s in live_ids())
         skip = ("a local session was busy or waiting for you" if working else "the graphics card was busy" if gpu_busy()
                 else "the model or folder has gone" if not (usable_model(due["model"]) and os.path.isdir(due["cwd"])) else "")
         if not skip:
@@ -3108,7 +3176,9 @@ ACT_ABILITIES = ("Use list_files, search and read_file to look at the project, w
                  "change or a command; if they refuse, don't try it another way. The user can't see what your commands do. "
                  "After changing something that has a look (a 3D model, an image, a page), when you can, render or "
                  "screenshot it to a PNG in the project folder (a sandboxed program's temporary folder is out of reach) "
-                 "and print the file's full path: the user is then shown it.")
+                 "and print the file's full path: the user is then shown it. A skill the user asks you to write goes in "
+                 "{skill} and starts with a --- header giving its name and description; don't put it in another "
+                 "program's folder.")
 
 
 def with_files(text, files):
@@ -3566,13 +3636,17 @@ class Agent:
         folder = os.path.join(self.folder, "inbox")
         path = os.path.join(folder, item_id + ".json")
         message, turn = read_json(path), self.turn
-        if not message or message.get("type") != "message":
+        if not message or message.get("type") not in ("message", "notes"):
             return
-        if not claim(self.id, item_id + ".json"):  # It has just been taken up, which is as good.
-            return
-        # "next", not "message": the turn being stopped mustn't take it in between its tools.
-        self.jumps += 1  # Ahead of every posted one, and behind any jumped before it.
-        write_json(os.path.join(folder, f"{self.jumps:020d}-{secrets.token_hex(4)}.json"), {**message, "type": "next"})
+        # A Fresh start goes ahead whole, so nothing else lands between the notes and the clear.
+        moving = refresh_waiting(self.id) if message["type"] == "notes" else [(item_id + ".json", message)]
+        for name, item in moving:
+            if not claim(self.id, name):  # It has just been taken up, which is as good.
+                return
+            # "next", not "message": the turn being stopped mustn't take it in between its tools.
+            self.jumps += 1  # Ahead of every posted one, and behind any jumped before it.
+            write_json(os.path.join(folder, f"{self.jumps:020d}-{secrets.token_hex(4)}.json"),
+                       {**item, "type": "next" if item["type"] == "message" else item["type"]})
         if self.state != "idle" and self.turn == turn:
             self.stop_turn.set()
 
@@ -3678,16 +3752,21 @@ class Agent:
             remote["context"] = size
             write_json(SETTINGS_FILE, saved)
 
+    doing = ""  # What to say the session is doing, in place of "working".
+    tries = ()  # What came back from each request for notes, kept in the record to explain a poor summary.
+
     def write_notes(self, asked):
         """The model's notes; "" if it answered with something else; None if it couldn't answer whole."""
         try:
-            reply = self.ask(asked, tools=None, shown_live=False,
-                             limits={"max_tokens": NOTES_TOKENS, "chat_template_kwargs": {"enable_thinking": False}})[0]
+            reply, calls = self.ask(asked, tools=None, shown_live=False,
+                                    limits={"max_tokens": NOTES_TOKENS, "chat_template_kwargs": {"enable_thinking": False}})[:2]
         except Full:
             return None
-        if not reply or getattr(self, "cut", False):
+        cut, thought = getattr(self, "cut", False), "".join(getattr(self, "thought", ()))
+        self.tries = [*self.tries, {"cut": cut, "reply": len(reply), "thought": len(thought), "calls": len(calls)}]
+        if cut:
             return None
-        return notes_from(reply)
+        return notes_from(reply)  # "" if there's nothing, as when it put its whole answer in its thinking.
 
     def compact(self, keep=True):
         """Make room: add what has happened to the session's log, and carry on from the log and the latest exchanges.
@@ -3704,16 +3783,25 @@ class Agent:
         happened = transcript_text(messages, room - len(so_far), each=max(1500, min(8000, room // 8)))
         asked = [{"role": "system", "content": SUMMARY_PROMPT},
                  {"role": "user", "content": f"The log so far:\n{so_far}\n\nWhat happened since:\n{happened}"}]
-        text = self.write_notes(asked)
-        if text == "":  # It wrote something, but not notes: once more, told how.
-            text = self.write_notes([*asked, {"role": "user", "content": SUMMARY_AGAIN}])
+        self.doing, self.tries, self.thought = "summarising the conversation", [], []
+        try:
+            text = self.write_notes(asked)
+            if text == "":  # It wrote nothing, or not notes: once more, told how.
+                text = self.write_notes([*asked, {"role": "user", "content": SUMMARY_AGAIN}])
+            if text == "":  # What it thought, if that is long enough to be a digest, says more than Bullpen's own list.
+                thought = notes_from("".join(self.thought))
+                text = f"(Taken from the model's thinking, as it wrote no notes.)\n{thought[-7900:]}" if len(thought) >= 400 else ""
+        finally:
+            self.doing = ""
+            if getattr(self, "folder", None):
+                remove(os.path.join(self.folder, "live.json"))
         text = text or plain_notes(messages)
         log = fit_log([*log, text[:8000]], share)
         write_file = os.path.join(session_dir(self.id), "log.md")  # For the user to read; the record is what's used.
         with contextlib.suppress(OSError):
             with open(write_file, "w", encoding="utf-8") as handle:
                 handle.write("\n\n---\n\n".join(log) + "\n")
-        append_event(self.id, "summary", text="\n\n".join(log) + done_so_far(events) + read_so_far(events), log=log,
+        append_event(self.id, "summary", text="\n\n".join(log) + done_so_far(events) + read_so_far(events), log=log, tries=self.tries,
                      tail=latest_exchanges(messages, share) if keep else [])
         self.context = 0
 
@@ -3742,7 +3830,7 @@ class Agent:
         """One try at a reply. What's written shows while it's being written."""
         server = self.server()
         away = server.get("host")  # Another computer's model, whose loading and reading happen out of sight here.
-        self.set_state(f"waiting for {away}" if away else "working")
+        self.set_state(f"waiting for {away}" if away else self.doing or "working")
         offered = {"tools": self.offered()} if tools else {}
         messages = with_pictures(messages, can_see(self.about["model"]))
         self.cut = False  # Whether the reply stopped at its length limit.
@@ -3801,7 +3889,7 @@ class Agent:
                     delta = choice.get("delta") or {}
                     if away and not replying:
                         replying = True
-                        self.set_state("working")
+                        self.set_state(self.doing or "working")
                     finish = choice.get("finish_reason") or finish
                     if delta.get("reasoning_content"):
                         thought.append(delta["reasoning_content"])
@@ -3813,8 +3901,8 @@ class Agent:
                         function = part.get("function") or {}
                         call["name"] += function.get("name") or ""
                         call["arguments"] += function.get("arguments") or ""
-                if shown_live and time.time() - shown > 0.5:
-                    view = live_view(reading, thought, text, calls)
+                if (shown_live or self.doing) and time.time() - shown > 0.5:
+                    view = live_view(reading, thought, text, calls) if shown_live else summary_view(reading, thought, text)
                     if view:
                         shown = time.time()
                         with contextlib.suppress(OSError):  # A view that couldn't be saved mustn't end the reply.
@@ -3866,7 +3954,7 @@ class Agent:
                 append_event(self.id, "error", message=problem[:600])
 
     def session_skills(self):
-        """{name: (description, path)}: the user's skills in Bullpen's folder unless switched off, and those from
+        """{name: (description, path)}: the user's own skills unless switched off, and those from
         Claude, Copilot and the project that are switched on."""
         choices = bullpen_tools.read_choices(getattr(self, "about", {}).get("tools"))
         found = {name: skill for name, skill in find_skills().items() if choices.get("skill:" + name, True)}
@@ -4144,7 +4232,8 @@ class Agent:
             change = change_record(full, before, after)
             note = ""
             # A project's instructions shape every later session, so changing them is always shown first, in every mode.
-            lasting = os.path.basename(full).lower() in (name.lower() for name in INSTRUCTION_FILES)
+            lasting = (os.path.basename(full).lower() in (name.lower() for name in INSTRUCTION_FILES)
+                       or inside(full, os.path.realpath(SKILLS_DIR)))  # A skill shapes later sessions too.
             if self.mode == "auto" and not lasting and asked_for_file(self.message, files.shown(full)):
                 note = asked_for
             elif self.mode in ("ask", "auto") or lasting:
@@ -4193,9 +4282,40 @@ class Agent:
         os.chmod(path, 0o600)
         return {"result": "Remembered.", "failed": False}
 
+    noting = False  # Writing the notes of a Fresh start.
+    saved = ""  # The code of the one whose notes are saved, until anything else happens.
+    why_unsaved = ""
+
+    def refresh_step(self, item):
+        """One of the three steps of a Fresh start."""
+        kind, code = item["type"], str(item.get("code", ""))
+        saved, self.saved = self.saved, ""
+        if kind == "clear-if-saved":
+            if code and saved == code:
+                self.tidy("clear")
+                return
+            take_inbox(self.id, only=("carry-on",))
+            append_event(self.id, "error", message=self.why_unsaved
+                         or "It didn't confirm that its progress was saved, so the chat wasn't cleared.")
+            return
+        self.set_state("working")
+        self.stop_turn.clear()
+        self.noting = kind == "notes"
+        try:
+            self.answer(str(item.get("text", "")), (), kind == "carry-on")  # Carrying on approves nothing by itself.
+        finally:
+            self.noting = False
+            self.stop_turn.clear()
+        if kind == "notes":
+            self.why_unsaved = unsaved(read_events(events_path(self.id)), code)
+            self.saved = "" if self.why_unsaved else code
+        self.set_state("idle")
+
     def steer(self):
         """Hand over messages sent while it was working, between one round of tools and the next. Returns whether any were."""
         taken = False
+        if self.noting:  # What it's sent while writing notes waits, or the clear would take it away.
+            return taken
         for item in take_inbox(self.id, only=("message",)):
             text, files = str(item.get("text", "")), item.get("files") or ()
             if not text.strip() and not files:
@@ -4258,7 +4378,8 @@ class Agent:
         compacted = False
         summaries = 0
         abilities = READ_ABILITIES if self.mode == "read" else ACT_ABILITIES.format(
-            shell="the Windows command prompt (cmd)" if WINDOWS else "a Linux shell (sh)")
+            shell="the Windows command prompt (cmd)" if WINDOWS else "a Linux shell (sh)",
+            skill=os.path.join(SKILLS_DIR, "<name>", "SKILL.md"))
         memory = project_instructions(files.root) + memory_notes(files.root)
         system = {"role": "system", "content": SYSTEM_PROMPT.format(project=files.root, abilities=abilities,
                   web=web_instructions(), narrate=NARRATE)
@@ -4439,7 +4560,12 @@ class Agent:
             while not self.ending.is_set() and time.time() - last < AGENT_IDLE_SECONDS and os.path.isdir(self.folder):
                 items = take_inbox(self.id)
                 for item in items:
-                    if item.get("type") in ("message", "next") and (str(item.get("text", "")).strip() or item.get("files")):
+                    if item.get("type") in REFRESH:
+                        self.refresh_step(item)
+                        self.beat()
+                        last = time.time()
+                    elif item.get("type") in ("message", "next") and (str(item.get("text", "")).strip() or item.get("files")):
+                        self.saved = ""
                         self.set_state("working")
                         self.stop_turn.clear()
                         self.answer(str(item.get("text", "")), item.get("files") or (), bool(item.get("advice")))
@@ -4450,6 +4576,7 @@ class Agent:
                     elif item.get("type") == "set":
                         self.apply(item)
                     elif item.get("type") in ("clear", "compact"):
+                        self.saved = ""
                         self.tidy(item["type"])
                         self.beat()
                         last = time.time()
