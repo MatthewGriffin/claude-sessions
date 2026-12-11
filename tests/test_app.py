@@ -7209,6 +7209,38 @@ class LocalRepeatedPictureTests(unittest.TestCase):
         self.assertEqual(shown, [1, 0, 0, 1, 1, 1])
 
 
+class LocalReReadingTests(unittest.TestCase):
+    """The model keeps what it has read only as far as a request starts the same as the one before."""
+
+    def test_a_message_naming_a_path_leaves_the_start_as_it_was(self):
+        local = app.bullpen_local
+        root = os.path.realpath(tempfile.mkdtemp(dir=CONFIG))
+        path = os.path.join(root, "a.txt")
+        open(path, "w").close()
+        agent = local.Agent.__new__(local.Agent)
+        agent.__dict__.update(id="k", folder=root, mode="all", context=0, context_limit=32000, thought=[], partial=[],
+                              about={"cwd": root, "model": "m.gguf"})
+        events, asked = [], []
+        agent.ask = lambda messages, tools=True: (asked.append(messages), ("Done.", [], {}))[1]
+        agent.set_state, agent.beat, agent.check_stop = lambda state: None, lambda: None, lambda: None
+        with mock.patch.object(local, "append_event", lambda i, kind, **f: events.append({"type": kind, **f})), \
+                mock.patch.object(local, "read_events", lambda p: events):
+            agent.answer("hello")
+            agent.answer(f"now look at {path}")
+            agent.answer("thanks")
+        first, second, third = asked
+        self.assertEqual(second[:len(first)], first)
+        self.assertEqual(third[:len(second)], second)
+        self.assertIn(f"- file: {path}", second[-1]["content"])
+
+    def test_pictures_are_dropped_for_room_only_where_it_makes_some(self):
+        local = app.bullpen_local
+        events = [{"type": "user", "text": "look", "files": [{"name": "a.png", "picture": "a.png"}]},
+                  {"type": "assistant", "text": "A cat."}]
+        self.assertTrue(local.pictures_worth_dropping(events, 16000))
+        self.assertFalse(local.pictures_worth_dropping(events, 256000))
+
+
 class LocalSteeringTests(unittest.TestCase):
     def test_a_message_sent_meanwhile_is_handed_over_and_the_request_is_kept(self):
         local = app.bullpen_local

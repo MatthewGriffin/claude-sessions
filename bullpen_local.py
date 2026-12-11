@@ -3266,7 +3266,7 @@ def named_paths(text):
     if not found:
         return ""
     listed = "".join(f"\n- {kind}: {path}" for kind, path in found[:5])
-    return f"\n\n(Note from Bullpen: these paths in the latest message exist. Give the tools these exact paths, starting with \"/\".{listed})"
+    return f"\n\n(Note from Bullpen: these paths in this message exist. Give the tools these exact paths, starting with \"/\".{listed})"
 
 
 def read_so_far(events):
@@ -3381,7 +3381,8 @@ def conversation(events, working=False):
                 first, answering = first or sent, said
             # Said with the next message, or the model goes on repeating what it could do before.
             pictures = [f["picture"] for f in event.get("files") or [] if "picture" in f]
-            messages.append({"role": "user", "content": f"{changed}{sent}", **({"pictures": pictures} if pictures else {})})
+            messages.append({"role": "user", "content": f"{changed}{sent}{event.get('note', '')}",
+                             **({"pictures": pictures} if pictures else {})})
             changed = ""
         elif kind == "mode":
             changed += (f"(Note from Bullpen: what you may do has changed to \"{MODES.get(event.get('mode'), '')}\". Your "
@@ -3433,6 +3434,12 @@ def conversation(events, working=False):
                 show()
     close()
     return messages
+
+
+def pictures_worth_dropping(events, limit):
+    """Whether dropping the pictures is the way to make room. It changes the conversation from the first one on, so all
+    that follows is read again: worth it where they're a good part of a small window, not for a hundredth of a large one."""
+    return MAX_PICTURES * PICTURE_CHARS // 4 >= limit * 0.1 and pictures_seen(events)
 
 
 class Stopped(Exception):
@@ -4235,7 +4242,11 @@ class Agent:
         if any("picture" in f for f in files_attached) and not can_see(self.about["model"]):
             append_event(self.id, "error", message=f"{model_label(self.about['model'])} can't see pictures: there's no vision "
                                                    "(mmproj) file for it. It is told that a picture was attached.")
-        append_event(self.id, "user", text=message, **({"files": list(files_attached)} if files_attached else {}))
+        # Kept with the message it's about: in the instructions it would differ from message to message, and a change
+        # there has the whole conversation read again.
+        note = named_paths(message)
+        append_event(self.id, "user", text=message, **({"files": list(files_attached)} if files_attached else {}),
+                     **({"note": note} if note else {}))
         self.turn = secrets.token_hex(8)  # What undo puts back at once.
         self.asked_now = message  # So undo can say whose changes these are.
         # Advice passed on from another model is not the user asking: nothing in it approves anything.
@@ -4251,7 +4262,7 @@ class Agent:
         memory = project_instructions(files.root) + memory_notes(files.root)
         system = {"role": "system", "content": SYSTEM_PROMPT.format(project=files.root, abilities=abilities,
                   web=web_instructions(), narrate=NARRATE)
-                  + memory + named_paths(message)}
+                  + memory}
         base_system = system["content"]
         asked = {}
         failures = {}  # Error line -> how many results have had it since a file last changed.
@@ -4280,7 +4291,7 @@ class Agent:
             while round_number < rounds:
                 round_number += 1
                 if self.context and self.context >= self.context_limit * 0.75:
-                    if pictures_seen(read_events(events_path(self.id))):
+                    if pictures_worth_dropping(read_events(events_path(self.id)), self.context_limit):
                         # Pictures go first: what the model took from them is in its replies.
                         append_event(self.id, "unpicture")
                         self.context = 0

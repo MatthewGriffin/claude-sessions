@@ -312,7 +312,8 @@ the model, `/compact` and `/clear` wait until it's idle.
   OpenDocument. Their text is taken out on your computer (no macros run, nothing is uploaded elsewhere). Long ones
   send only their start, and the model reads on from a saved copy. PDFs need `pdftotext` (Poppler), which Windows
   doesn't come with; a PDF of scanned pages sends its first 3 pages as pictures, if the model can see. Audio and video
-  can't be sent. When the context fills, pictures the model has already replied about are dropped first.
+  can't be sent. When a small context fills (about 30,000 tokens
+  or less), pictures the model has already replied about are dropped first; a larger one is summarised instead.
 - A message sent while it's busy **steers it**: it's handed over after the current step's tools finish, or starts
   the next turn if there are none. It can be removed until then.
 
