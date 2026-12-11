@@ -7178,6 +7178,37 @@ class LocalSentPictureTests(unittest.TestCase):
         self.assertEqual(reader.tool_image(picture["sent"], picture["number"]), ("image/jpeg", data))
 
 
+class LocalRepeatedPictureTests(unittest.TestCase):
+    def test_a_render_the_model_then_opens_shows_once(self):
+        folder = os.path.realpath(tempfile.mkdtemp(prefix="local-repeat-"))
+        self.addCleanup(shutil.rmtree, folder, True)
+        os.makedirs(os.path.join(folder, "pictures"))
+
+        def picture(name, body):
+            path = os.path.join(folder, "pictures", name)
+            with open(path, "wb") as handle:
+                handle.write(b"\x89PNG\r\n\x1a\n" + body)
+            return path
+
+        # Each is kept as a copy with a name of its own.
+        render, opened, other, again = picture("a.png", b"1"), picture("b.png", b"1"), picture("c.png", b"2"), picture("d.png", b"1")
+        steps = [{"previews": [render]}, {}, {"pictures": [opened]}, {"previews": [other]}, {"pictures": [again]}]
+        record = os.path.join(folder, "events.jsonl")
+        with open(record, "w") as handle:
+            for number, step in enumerate(steps):
+                call = {"id": str(number), "name": "run_command", "arguments": "{}"}
+                handle.write(json.dumps({"type": "assistant", "calls": [call]}) + "\n")
+                handle.write(json.dumps({"type": "tool", "id": str(number), "result": "", **step}) + "\n")
+            handle.write(json.dumps({"type": "user", "text": "show me"}) + "\n")
+            handle.write(json.dumps({"type": "assistant", "calls": [{"id": "9", "name": "read_file", "arguments": "{}"}]}) + "\n")
+            handle.write(json.dumps({"type": "tool", "id": "9", "result": "", "pictures": [again]}) + "\n")
+        reader = app.LocalHistoryReader(record)
+        reader.poll()
+        shown = [m["images"] for m in reader.messages if m["role"] == "tool"]
+        # Again after a different one, or after you've said something, it shows.
+        self.assertEqual(shown, [1, 0, 0, 1, 1, 1])
+
+
 class LocalSteeringTests(unittest.TestCase):
     def test_a_message_sent_meanwhile_is_handed_over_and_the_request_is_kept(self):
         local = app.bullpen_local

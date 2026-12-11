@@ -5634,6 +5634,15 @@ class LocalHistoryReader(HistoryReader):
     def __init__(self, path, is_subagent=False):
         super().__init__(path, is_subagent)
         self.sent = {}  # Message id -> {"pictures": the ones it carried}, served as a tool's pictures are.
+        self.latest = set()  # What the latest pictures in the chat hold, as digests, so one isn't shown twice in a row.
+
+    @staticmethod
+    def digest(path):
+        try:
+            with open(path, "rb") as handle:
+                return hashlib.sha256(handle.read(MAX_UPLOAD_BYTES + 1)).hexdigest()
+        except OSError:
+            return path
 
     def _ingest(self, event, position):
         kind = event.get("type")
@@ -5644,6 +5653,7 @@ class LocalHistoryReader(HistoryReader):
             text = history_text((event.get("text", "") + (f"\n[Attached: {attached}]" if attached else "")).strip(), HISTORY_TEXT)
             self.add({"role": "you", "text": text})
             pictures = [f["picture"] for f in event.get("files") or [] if "picture" in f]
+            self.latest = {self.digest(path) for path in pictures}
             if pictures:
                 key = f"sent-{position}"
                 self.sent[key] = {"pictures": pictures}
@@ -5677,7 +5687,11 @@ class LocalHistoryReader(HistoryReader):
             if diff:
                 tool["message"].update(diff=diff, more=len(result) > HISTORY_TOOL_TEXT or diff["omittedLines"] > 0)
             # What the model was shown, and what a command drew for the user.
-            tool["pictures"] = [*(event.get("pictures") or []), *(event.get("previews") or [])][:MAX_TOOL_IMAGES]
+            made = {self.digest(path): path for path in [*(event.get("pictures") or []), *(event.get("previews") or [])]}
+            # Such as a render the model then opens to look at: it's already there, just above.
+            tool["pictures"] = [path for key, path in made.items() if key not in self.latest][:MAX_TOOL_IMAGES]
+            if made and not event.get("failed"):  # A failed step's pictures are folded away, so they don't count as shown.
+                self.latest = set(made)
             tool["message"]["images"] = len(tool["pictures"])
         elif kind == "tests":
             command = clean(str(event.get("command", "")))
@@ -5709,6 +5723,7 @@ class LocalHistoryReader(HistoryReader):
             # As in Claude Code, the chat starts again. The session's record on disk keeps what came before.
             self.messages.clear()
             self.tools.clear()
+            self.latest = set()
             self.requests.clear()
             self.previous_turn_at.clear()
             self.turn, self.changed_turn = self.new_turn("", 0), None
