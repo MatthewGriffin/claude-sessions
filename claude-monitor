@@ -1081,13 +1081,16 @@ class Monitor:
             files = read_session_files()
             listed = None if files is None else self._from_session_files(files)
             if listed is None:
+                helpers = set(helper_pids)  # Taken before and after, as one may finish or start while it lists.
                 with timed("listing sessions (claude agents)"):
                     result = subprocess.run(
                         ["claude", "agents", "--json"], capture_output=True, text=True, timeout=15
                     )
                 if result.returncode != 0:
                     raise RuntimeError(clean(result.stderr) or f"exit code {result.returncode}")
-                listed = sorted(json.loads(result.stdout), key=lambda s: s.get("startedAt", 0))
+                helpers |= set(helper_pids)
+                listed = sorted((s for s in json.loads(result.stdout) if s.get("pid") not in helpers),
+                                key=lambda s: s.get("startedAt", 0))
                 self.raw_sessions = [dict(s) for s in listed]
                 self.agents_at, self.agents_files = time.monotonic(), files
             # Claude Code's "shell" (its turn is over, background shells still run) is "busy" to

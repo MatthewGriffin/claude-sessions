@@ -822,6 +822,29 @@ class SessionFileTests(unittest.TestCase):
         monitor.refresh()
         self.assertEqual(self.calls, 5)
 
+    def test_the_app_s_own_check_is_not_listed(self):
+        mine = {"pid": 11, "sessionId": "aaa", "status": "idle", "startedAt": 1, "cwd": "/p"}
+        check = {"pid": 12, "sessionId": "ccc", "status": "busy", "startedAt": 2, "cwd": "/p", "name": "p-d6"}
+        self.agents = [mine, check]
+        self.write(11, sessionId="aaa", status="idle")
+        self.write(12, sessionId="ccc", status="busy")  # A context check runs in the session's own folder.
+        monitor = app.Monitor()
+        with mock.patch.object(app, "helper_pids", {12}):
+            monitor.refresh()
+            self.assertEqual([s["sessionId"] for s in monitor.sessions], ["aaa"])
+            monitor.refresh()
+            self.assertEqual(self.calls, 1)  # Nor does it keep the list being asked for again.
+
+        def run(command, *args, **kwargs):
+            app.helper_pids.discard(12)  # It finishes while the list is being fetched.
+            return subprocess.CompletedProcess(command, 0, json.dumps(self.agents), "")
+
+        app.subprocess.run = run
+        monitor = app.Monitor()
+        with mock.patch.object(app, "helper_pids", {12}):
+            monitor.refresh()
+        self.assertEqual([s["sessionId"] for s in monitor.sessions], ["aaa"])
+
 
 class NewSessionModelTests(unittest.TestCase):
     def setUp(self):
