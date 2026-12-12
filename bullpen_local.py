@@ -1690,6 +1690,7 @@ class Manager:
 
     def __init__(self):
         self.process = None
+        self.vision = ""  # The vision file the loaded model was given.
         self.job = None
         self.model = ""
         self.port = 0
@@ -1735,8 +1736,9 @@ class Manager:
         self.options, self.context = llama_options(), settings()["context"]
         arguments = [*program, "-m", model, *self.options, "--host", "127.0.0.1", "--port", str(self.port),
                      "-np", "1", "--jinja", "--offline"]
-        if vision_file(model):
-            arguments += ["--mmproj", vision_file(model)]
+        self.vision = vision_file(model)
+        if self.vision:
+            arguments += ["--mmproj", self.vision]
         environment = {**os.environ, "LLAMA_API_KEY": self.key}  # Not on the command line, where other programs could read it.
         options = {"stdin": subprocess.DEVNULL, "env": environment, "close_fds": True}
         if WINDOWS:
@@ -1788,6 +1790,13 @@ class Manager:
                 self.ready = True
             elif now - self.started > LOAD_SECONDS:
                 self.fail(self.model, "The model took too long to load.")
+        # A vision file put beside a model already loaded: sessions would send it pictures it can't take. One that has
+        # gone is left alone, as the model holds it already and loading again could only lose it.
+        if self.process and self.ready:
+            vision = vision_file(self.model)
+            if vision and vision != self.vision and not processing(self.port, self.key):
+                self.load(self.model)
+                self.save()
         asked = read_json(reload_file())
         if asked and asked.get("unload") and self.process:
             # A load still going is simply given up; a reply being written is waited for.

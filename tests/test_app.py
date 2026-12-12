@@ -2673,6 +2673,19 @@ class LocalSessionTests(unittest.TestCase):
             self.assertEqual(handle.read(), "Where I got to.\n")
         self.assertEqual(local.queued(session_id), [])
 
+    def test_a_vision_file_added_later_has_the_model_loaded_again(self):
+        session_id = self.start("hello")
+        self.ended_with(session_id, "assistant")
+        first = local.read_json(local.SERVER_FILE)["port"]
+        with open(os.path.join(self.project, "mmproj-tiny-F16.gguf"), "wb") as handle:
+            handle.write(b"GGUF")
+
+        def loaded_again():
+            state = local.read_json(local.SERVER_FILE) or {}
+            return state.get("ready") and state.get("port") != first
+
+        self.assertTrue(wait_for(loaded_again, 30), local.read_json(local.SERVER_FILE))
+
     def test_send_now_stops_the_turn_and_takes_that_message_next(self):
         session_id = self.start("slow")
         # Until it is writing: "working" is said a moment before the reply is under way and can be stopped.
