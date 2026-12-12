@@ -7327,6 +7327,52 @@ class LocalSummaryNotesTests(unittest.TestCase):
         self.assertIn("didn't write notes", self.compact(("", []), ("", []))["text"])
 
 
+class LocalPrefixTests(unittest.TestCase):
+    def test_old_pictures_go_in_batches_so_the_prefix_stays_the_same_between(self):
+        local = app.bullpen_local
+        self.assertEqual(local.picture_cap(384000), (23, 11))
+        self.assertEqual(local.picture_cap(32000), (3, 1))  # A small window is as it was.
+        self.assertEqual(local.picture_cap(None), (3, 1))
+        dropped = [local.pictures_dropped(total, 384000) for total in range(1, 60)]
+        self.assertEqual(dropped[:23], [0] * 23)  # Up to the most, none.
+        self.assertEqual(sorted(set(dropped)), [0, 11, 22, 33, 44])  # Then eleven at a time.
+        self.assertEqual(dropped, sorted(dropped))  # Never fewer than before.
+        self.assertEqual([local.pictures_dropped(n, 32000) for n in range(1, 7)], [0, 0, 0, 1, 2, 3])
+
+    def test_only_the_oldest_pictures_are_left_out_and_each_is_said_to_be(self):
+        local = app.bullpen_local
+        folder = tempfile.mkdtemp(dir=CONFIG)
+        paths = []
+        for number in range(26):
+            paths.append(os.path.join(folder, f"{number}.png"))
+            with open(paths[-1], "wb") as handle:
+                handle.write(b"\x89PNG" + bytes([number]))
+        messages = [{"role": "user", "content": f"m{n}", "pictures": [path]} for n, path in enumerate(paths)]
+        sent = local.with_pictures(messages, True, 384000)
+        shown = [isinstance(m["content"], list) for m in sent]
+        self.assertEqual(shown, [False] * 11 + [True] * 15)  # 26 pictures: the oldest eleven out.
+        self.assertIn("1 attached picture(s) are not shown", sent[0]["content"])
+        self.assertEqual([m["role"] for m in sent], ["user"] * 26)  # In the order given.
+
+    def test_what_changed_in_what_was_sent_before_is_noted_and_only_that(self):
+        local = app.bullpen_local
+        agent = local.Agent.__new__(local.Agent)
+        agent.folder = tempfile.mkdtemp(dir=CONFIG)
+        tools = [{"function": {"name": "read_file"}}]
+        talk = [{"role": "system", "content": "rules"}, {"role": "user", "content": "one"}, {"role": "assistant", "content": "two"}]
+        agent.note_prefix(talk, tools)
+        agent.note_prefix([*talk, {"role": "user", "content": "three"}], tools)  # Added to.
+        self.assertFalse(os.path.exists(os.path.join(agent.folder, "prefix.log")))
+        agent.note_prefix([talk[0], {"role": "user", "content": "ONE"}, talk[2], {"role": "user", "content": "x"}], tools)
+        with open(os.path.join(agent.folder, "prefix.log")) as handle:
+            note = handle.read()
+        self.assertIn("message 0 of 3 (user)", note)
+        self.assertIn("the 3 after it are read again", note)
+        agent.note_prefix(talk, [])
+        with open(os.path.join(agent.folder, "prefix.log")) as handle:
+            self.assertIn("changed at the tools", handle.read())
+
+
 class LocalSteeringTests(unittest.TestCase):
     def test_a_message_sent_meanwhile_is_handed_over_and_the_request_is_kept(self):
         local = app.bullpen_local
@@ -8218,8 +8264,27 @@ class LocalPictureTests(unittest.TestCase):
         seeing = self.put("mmproj-Qwen3.8-27B-F16.gguf")
         for name in ("Qwen3.8-27B-UD-Q4_K_M.gguf", "Qwen3.8-27B-Q8_0.gguf", "Qwen3.8-27B.gguf"):
             self.assertEqual(self.local.vision_file(os.path.join(self.folder, name)), seeing, name)
-        for name in ("Qwen3.8-27B-Instruct-Q4_K_M.gguf", "Qwen3.8-2-Q4_K_M.gguf", "Qwen3.8-27Bx.gguf", "Llama-Q4_K_M.gguf"):
+        for name in ("Qwen3.8-2-Q4_K_M.gguf", "Qwen3.8-27Bx.gguf", "Llama-Q4_K_M.gguf"):
             self.assertEqual(self.local.vision_file(os.path.join(self.folder, name)), "", name)
+
+    def test_two_builds_of_one_model_each_get_their_own_vision_file(self):
+        plain = self.put("mmproj-Qwen4-35B-A3B-F16.gguf")
+        other = self.put("mmproj-Qwen4-35B-A3B-Uncensored-BF16.gguf")
+        for name in ("Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf", "Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf"):
+            self.put(name)
+            self.assertEqual(self.local.vision_file(os.path.join(self.folder, name)), plain, name)
+        self.assertEqual(self.local.vision_file(os.path.join(self.folder, "Qwen4-35B-A3B-Uncensored-Q4_K_M.gguf")), other)
+        # With no file of its own, a build takes its base model's; the base model never takes a build's.
+        os.remove(other)
+        self.assertEqual(self.local.vision_file(os.path.join(self.folder, "Qwen4-35B-A3B-Uncensored-Q4_K_M.gguf")), plain)
+        os.remove(plain)
+        self.put("mmproj-Qwen4-35B-A3B-Uncensored-BF16.gguf")
+        self.assertEqual(self.local.vision_file(os.path.join(self.folder, "Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf")), "")
+
+    def test_of_two_that_fit_the_one_named_more_closely_wins(self):
+        self.put("mmproj-Qwen4-35B-A3B-F16.gguf")
+        closer = self.put("mmproj-Qwen4-35B-A3B-UD-F16.gguf")
+        self.assertEqual(self.local.vision_file(os.path.join(self.folder, "Qwen4-35B-A3B-UD-Q4_K_M.gguf")), closer)
 
     def test_documents_are_read_here_and_a_huge_unpacking_is_refused(self):
         path = os.path.join(self.folder, "a.xlsx")

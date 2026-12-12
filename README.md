@@ -314,9 +314,12 @@ the model, `/compact` and `/clear` wait until it's idle.
   Read it before allowing it. It's stopped after 10 minutes, or when you press **Interrupt**.
 - The **Files** tab lists everything git sees as changed or untracked in the project (without git, the files it changed). Windows opened by its commands show in the live view.
 - **Pictures** can be attached when the model can see: put its vision file (`mmproj`) beside it, named after it, such
-  as `mmproj-Qwen3.8-27B-F16.gguf` for `Qwen3.8-27B-UD-Q4_K_M.gguf`. It's used from the next time the model loads and
-  needs that much more memory. The latest 3 pictures are given to the model; each takes context, and a summary doesn't
-  keep them.
+  as `mmproj-Qwen3.8-27B-F16.gguf` for `Qwen3.8-27B-UD-Q4_K_M.gguf`. A build of that model with more after its name,
+  such as an uncensored one, uses the same file unless it has its own. It's used from the next time the model loads and
+  needs that much more memory. Each picture takes context, and a summary doesn't keep them. How many the model is
+  given depends on the window: 3 in a small one, up to 24 in a large one (6% of it). Past that the oldest are left
+  out in batches rather than one at a time, since each change makes llama.cpp read the conversation after it again.
+  Where the sent text stops matching the last request, `prefix.log` in the session's folder says where.
 - **Previews:** pictures the model opens, or its tools return, show in the chat. So do up to 3 that a command writes
   in the project or temporary folder and names in its output, such as a headless Blender render. The model is asked to
   make one after changing something that has a look, but may not.

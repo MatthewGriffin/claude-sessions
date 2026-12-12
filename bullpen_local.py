@@ -262,21 +262,29 @@ MMPROJ_NAME = re.compile(r"mmproj-(.+)-(?:BF16|F16|F32|Q8_0)\.gguf", re.I)
 # What may follow that name in the model's own: only how it was shrunk, never another model's name ("-Instruct", "-Coder").
 QUANT_TAGS = re.compile(r"(?:-(?:UD|I?Q\d\w*|BF16|F16|F32|\d{5}-of-\d{5}))*", re.I)
 ATTACHED_CHARS = 20_000  # What attached text puts into one message itself.
-MAX_PICTURES = 3  # The latest ones the model is given again each time. Each takes up context.
+MAX_PICTURES = 3  # Of one tool's result, and the most a small window gives the model of the whole conversation.
+PICTURE_SHARE, MOST_PICTURES = 0.06, 24  # The part of a window the pictures may take, and the most there ever are.
 PICTURE_KINDS = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png", ".gif": "image/gif", ".webp": "image/webp"}
 
 
 def vision_file(model):
-    """The file that lets this model see, or "". Only one named for exactly this model: another's would give nonsense."""
+    """The file that lets this model see, or "". One named for exactly this model comes first. Failing that, one named
+    for the model this one is built from, as its name starts with that one's ("-Uncensored" after it, say): such a
+    build mostly keeps the same vision part. Never another model's, which would give nonsense. Of two that fit equally
+    well, the one whose name says more."""
     folder, name = os.path.split(str(model))
     name = name.removesuffix(".gguf")
     matches = []
     with contextlib.suppress(OSError):
         for other in sorted(os.listdir(folder or ".")):
             found = MMPROJ_NAME.fullmatch(other)
-            if found and name.lower().startswith(found[1].lower()) and QUANT_TAGS.fullmatch(name[len(found[1]):]):
-                matches.append(os.path.join(folder, other))
-    return matches[0] if matches else ""
+            if not found or not name.lower().startswith(found[1].lower()):
+                continue
+            rest = name[len(found[1]):]
+            exact = bool(QUANT_TAGS.fullmatch(rest))
+            if exact or rest.startswith("-"):
+                matches.append((exact, len(found[1]), os.path.join(folder, other)))
+    return max(matches, key=lambda match: match[:2])[2] if matches else ""
 
 
 def can_see(model):
@@ -285,24 +293,40 @@ def can_see(model):
     return bool(vision_file(model))
 
 
-def with_pictures(messages, sees):
-    """The messages as sent: the latest pictures as pictures, and a note for any the model isn't given."""
-    left = MAX_PICTURES
+def picture_cap(window):
+    """(the most pictures the model is given, how many go at once when there are more). A picture is about a
+    thousand tokens. Each one dropped changes the conversation from there on, so all after it is read again: the
+    oldest go in batches, once per many pictures rather than once per picture."""
+    most = max(MAX_PICTURES, min(MOST_PICTURES, int((window or 0) * PICTURE_SHARE * 4 // PICTURE_CHARS)))
+    return most, max(1, most // 2)
+
+
+def pictures_dropped(total, window):
+    """How many of the oldest pictures are left out, going only from how many there are, so that what was sent
+    last time is what is sent now until a batch goes."""
+    most, batch = picture_cap(window)
+    return 0 if total <= most else ((total - most - 1) // batch + 1) * batch
+
+
+def with_pictures(messages, sees, window=None):
+    """The messages as sent: the pictures as pictures, but the oldest of many, and a note for any the model isn't given."""
+    gone = pictures_dropped(sum(len(m.get("pictures") or []) for m in messages), window)
+    seen = 0
     ready = []
-    for message in reversed(messages):
+    for message in messages:
         pictures = message.get("pictures")
         message = {key: value for key, value in message.items() if key != "pictures"}
         if pictures:
             parts, missing = [], 0
             for path in pictures:
+                seen += 1
                 try:
-                    if not sees or not left:
+                    if not sees or seen <= gone:
                         raise OSError
                     with open(path, "rb") as handle:
                         data = base64.b64encode(handle.read()).decode()
                     kind = PICTURE_KINDS[os.path.splitext(path)[1].lower()]
                     parts.append({"type": "image_url", "image_url": {"url": f"data:{kind};base64,{data}"}})
-                    left -= 1
                 except (OSError, KeyError):
                     missing += 1
             note = (f"\n(Note from Bullpen: {missing} attached picture(s) are not shown to you"
@@ -310,7 +334,7 @@ def with_pictures(messages, sees):
             text = message.get("content", "") + note
             message["content"] = [{"type": "text", "text": text}, *parts] if parts else text
         ready.append(message)
-    return ready[::-1]
+    return ready
 
 
 # ---- documents, read on this computer: no macros are run, and nothing is sent anywhere to be converted
@@ -3509,7 +3533,7 @@ def conversation(events, working=False):
 def pictures_worth_dropping(events, limit):
     """Whether dropping the pictures is the way to make room. It changes the conversation from the first one on, so all
     that follows is read again: worth it where they're a good part of a small window, not for a hundredth of a large one."""
-    return MAX_PICTURES * PICTURE_CHARS // 4 >= limit * 0.1 and pictures_seen(events)
+    return picture_cap(limit)[0] * PICTURE_CHARS // 4 >= limit * 0.1 and pictures_seen(events)
 
 
 class Stopped(Exception):
@@ -3826,13 +3850,43 @@ class Agent:
                 self.stop_turn.wait(HOST_RETRY_SECONDS)
                 self.check_stop()
 
+    sent_marks = None
+
+    def note_prefix(self, messages, offered):
+        """Say, in prefix.log beside the session's record, where what is sent now stops being what was sent last
+        time. llama.cpp keeps what it has read only as far as the two agree: past the first difference it reads
+        again, which on a long conversation takes minutes. Only a change in what was already there is noted."""
+        try:
+            marks = [hashlib.sha1(json.dumps(part, sort_keys=True).encode()).hexdigest()[:8]
+                     for part in (offered, *messages)]
+            before, self.sent_marks = self.sent_marks, marks
+            if not before:
+                return
+            same = next((i for i, (a, b) in enumerate(zip(before, marks)) if a != b), min(len(before), len(marks)))
+            if same >= len(before):
+                return  # Only added to.
+            where = ("the tools" if same == 0 else "the system text" if same == 1 else
+                     f"message {same - 2} of {len(messages) - 1} ({messages[same - 1].get('role')})")
+            path = os.path.join(self.folder, "prefix.log")
+            line = f"{time.strftime('%H:%M:%S')} changed at {where}; the {len(before) - same} after it are read again\n"
+            with open(path, "a", encoding="utf-8") as handle:
+                handle.write(line)
+            if os.path.getsize(path) > 100_000:
+                with open(path, encoding="utf-8") as handle:
+                    kept = handle.readlines()[-100:]
+                with open(path, "w", encoding="utf-8") as handle:
+                    handle.writelines(kept)
+        except (OSError, TypeError, ValueError):
+            pass  # Only a note.
+
     def reply(self, messages, tools=True, shown_live=True, limits=None):
         """One try at a reply. What's written shows while it's being written."""
         server = self.server()
         away = server.get("host")  # Another computer's model, whose loading and reading happen out of sight here.
         self.set_state(f"waiting for {away}" if away else self.doing or "working")
         offered = {"tools": self.offered()} if tools else {}
-        messages = with_pictures(messages, can_see(self.about["model"]))
+        messages = with_pictures(messages, can_see(self.about["model"]), self.context_limit)
+        self.note_prefix(messages, offered)
         self.cut = False  # Whether the reply stopped at its length limit.
         body = json.dumps({"messages": messages, **offered, **reply_options(), **(limits or {}), "stream": True,
                            "stream_options": {"include_usage": True}, "cache_prompt": True,
