@@ -3865,7 +3865,8 @@ class Agent:
             same = next((i for i, (a, b) in enumerate(zip(before, marks)) if a != b), min(len(before), len(marks)))
             if same >= len(before):
                 return  # Only added to.
-            where = ("the tools" if same == 0 else "the system text" if same == 1 else
+            where = ("the end, which is gone" if same == len(marks) else "the tools" if same == 0 else
+                     "the system text" if same == 1 else
                      f"message {same - 2} of {len(messages) - 1} ({messages[same - 1].get('role')})")
             path = os.path.join(self.folder, "prefix.log")
             line = f"{time.strftime('%H:%M:%S')} changed at {where}; the {len(before) - same} after it are read again\n"

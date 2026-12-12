@@ -2839,7 +2839,7 @@ class LocalSessionTests(unittest.TestCase):
         self.assertTrue(say("/plan")[0])
         self.assertTrue(wait_for(lambda: local.meta(session_id)["mode"] == "read", 20))
         self.assertTrue(say("/permissions accept-edits")[0])
-        self.assertTrue(wait_for(lambda: local.agent_state(session_id).get("mode") == "edits", 20))
+        self.assertTrue(wait_for(lambda: (local.agent_state(session_id) or {}).get("mode") == "edits", 20))
         self.assertEqual((say("/permissions sideways")[0], say("/nonsense")[0]), (False, False))
         self.monitor.invalidate()
         self.assertTrue(say("w made.txt")[0])  # Accept edits: no question.
@@ -7371,6 +7371,9 @@ class LocalPrefixTests(unittest.TestCase):
         agent.note_prefix(talk, [])
         with open(os.path.join(agent.folder, "prefix.log")) as handle:
             self.assertIn("changed at the tools", handle.read())
+        agent.note_prefix(talk[:2], [])  # Shorter, as after a summary.
+        with open(os.path.join(agent.folder, "prefix.log")) as handle:
+            self.assertIn("changed at the end, which is gone; the 1 after it", handle.read())
 
 
 class LocalSteeringTests(unittest.TestCase):
