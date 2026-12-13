@@ -1671,6 +1671,21 @@ def processing(port, key):
         connection.close()
 
 
+def shared_pool(port, key, context):
+    """The context that llama.cpp's chats share between them, or 0 where each has its own (or it won't say)."""
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+    try:
+        connection.request("GET", "/slots", headers={"Authorization": "Bearer " + key})
+        response = connection.getresponse()
+        slots = json.loads(response.read(8 * 1024 * 1024)) if response.status == 200 else []
+        # Several chats that could each take all of it: they draw on one pool (--kv-unified).
+        return context if len(slots) > 1 and slots[0].get("n_ctx", 0) >= context > 0 else 0
+    except (OSError, http.client.HTTPException, ValueError, AttributeError, TypeError, KeyError):
+        return 0
+    finally:
+        connection.close()
+
+
 def leases():
     """What each live session's agent has said it wants."""
     found = {}
@@ -3554,6 +3569,19 @@ TOO_LONG = re.compile(r"exceed_context_size|exceeds? the (available )?context|co
                       r"too (long|large)", re.I)
 
 
+# What llama.cpp says when chats that share its context have filled it between them. The second is how it fails when
+# it is drafting ahead (MTP) at the time.
+CROWDED = re.compile(r"context size has been exceeded|speculative batch index \d+ is not inside", re.I)
+CROWDED_TRIES = 3
+CROWDED_WAIT = float(os.environ.get("CLAUDE_SESSIONS_CROWDED_WAIT") or 30)  # Seconds to give the other sessions, when this one has little to summarise.
+
+
+def crowded():
+    full = Full()
+    full.crowded = True
+    return full
+
+
 def too_long(problem):
     """Full, with the sizes the server gave, if that is why it refused."""
     if not TOO_LONG.search(problem):
@@ -3575,6 +3603,7 @@ def refusal(status, problem, away=""):
 
 class Full(Exception):
     need = window = 0  # Tokens the request came to, and the most the model takes, where the server says.
+    crowded = False  # Whether it was other chats' share of the model's memory that left no room.
 
     pass
 
@@ -3701,6 +3730,18 @@ class Agent:
 
     # ---- the model
 
+    pool = 0  # The context the model's chats share, when they do.
+    probed = None  # The server last asked about that.
+
+    def share_out(self):
+        """Where chats share the model's context, this one's limit is an equal part of it among the sessions working now,
+        so that each summarises before they fill it between them."""
+        if not self.pool:
+            return
+        others = sum(1 for name, lease in leases().items() if name != self.id and not name.startswith("once-")
+                     and lease.get("busy") and lease.get("model") == self.about["model"])
+        self.context_limit = self.pool // (others + 1)
+
     def server(self):
         """The running server with this session's model, asking the manager for it and waiting."""
         if self.about["model"].startswith(REMOTE):
@@ -3724,6 +3765,10 @@ class Agent:
                 if not reloading() and state.get("ready") and state.get("model") == self.about["model"] \
                         and healthy(state["port"], state["key"]):
                     self.context_limit = state.get("context") or self.context_limit
+                    if self.probed != (state["port"], state["key"]):
+                        self.probed = (state["port"], state["key"])
+                        self.pool = shared_pool(state["port"], state["key"], self.context_limit)
+                    self.share_out()
                     return state
                 other = state.get("model") and state.get("model") != self.about["model"] and state.get("ready")
                 self.set_state("reloading the model" if reloading() else
@@ -3759,6 +3804,9 @@ class Agent:
 
     def does_not_fit(self, full):
         """What to tell the user when a request can't be made to fit."""
+        if full.crowded:
+            return ("The model's memory is shared between sessions, and there isn't room for this one while the others are "
+                    "working. Wait for one to finish, or stop one, then send \"continue\".")
         window = full.window or self.context_limit
         elsewhere = self.about["model"].startswith(REMOTE)
         tools = self.tool_tokens()
@@ -3920,6 +3968,8 @@ class Agent:
                 if away and response.status == 401:
                     raise ModelError(f"{away} no longer allows this computer, or has stopped sharing. Connect again under "
                                      "Settings, Model sharing.")
+                if self.pool and not away and CROWDED.search(problem):
+                    raise crowded()
                 raise refusal(response.status, problem, away)
             done, replying, started = False, False, True
             for line in iter(response.readline, b""):
@@ -3942,11 +3992,14 @@ class Agent:
                                    else f"{away} is busy: {piece['bullpen'][:80]}")
                     continue
                 if piece.get("error"):
+                    if self.pool and not away and CROWDED.search(str(piece["error"])):
+                        raise crowded()
                     if piece.get("status"):
                         raise refusal(piece["status"], str(piece["error"]), away)
                     if away:  # Why it couldn't run the model: all of it, as the end says what it did about it.
                         raise ModelError(f"The other computer couldn't run the model: {str(piece['error'])[:1500]}")
-                    raise ModelError(f"The model's server failed: {str(piece['error'])[:300]}")
+                    problem = str(piece["error"])
+                    raise too_long(problem) or ModelError(f"The model's server failed: {problem[:300]}")
                 usage = piece.get("usage") or usage
                 reading = piece.get("prompt_progress") or reading
                 for choice in piece.get("choices") or []:
@@ -4441,6 +4494,7 @@ class Agent:
         files.sees = can_see(self.about["model"])
         compacted = False
         summaries = 0
+        squeezed = 0  # Times running that the other sessions left no room.
         abilities = READ_ABILITIES if self.mode == "read" else ACT_ABILITIES.format(
             shell="the Windows command prompt (cmd)" if WINDOWS else "a Linux shell (sh)",
             skill=os.path.join(SKILLS_DIR, "<name>", "SKILL.md"))
@@ -4475,6 +4529,7 @@ class Agent:
             round_number = 0
             while round_number < rounds:
                 round_number += 1
+                self.share_out()
                 if self.context and self.context >= self.context_limit * 0.75:
                     if pictures_worth_dropping(read_events(events_path(self.id)), self.context_limit):
                         # Pictures go first: what the model took from them is in its replies.
@@ -4511,6 +4566,25 @@ class Agent:
                         self.note_context(messages, True, memory, skill_names)
                         text, calls, usage = self.ask(messages)
                 except Full as full:
+                    if full.crowded:
+                        squeezed += 1
+                        if squeezed > CROWDED_TRIES:
+                            raise
+                        self.partial = []
+                        remove(os.path.join(self.folder, "live.json"))
+                        self.share_out()
+                        size = self.context or len(json.dumps(messages)) // 4
+                        # A short conversation has nothing to give up, so it waits; a second failure summarises anyway.
+                        if size >= self.context_limit // 2 or squeezed > 1:
+                            self.compact()
+                            asked.clear()
+                            repeats = 0
+                        else:
+                            self.set_state("waiting for room in the model's memory")
+                            self.stop_turn.wait(CROWDED_WAIT)
+                            self.check_stop()
+                            self.set_state("working")
+                        continue
                     self.measured(refused=full.need, **({"window": full.window} if full.window else {}))
                     # Once for each message: if that didn't help, nothing will. Nor will it when the tools alone don't fit.
                     if compacted or self.tool_tokens() >= (full.window or self.context_limit) * 0.9:
@@ -4521,6 +4595,7 @@ class Agent:
                     repeats = 0
                     continue
                 self.partial = []
+                squeezed = 0
                 self.context = int(usage.get("prompt_tokens", 0)) + int(usage.get("completion_tokens", 0)) or self.context
                 remove(os.path.join(self.folder, "live.json"))
                 self.measured(prompt=int(usage.get("prompt_tokens", 0)), reply=int(usage.get("completion_tokens", 0)))

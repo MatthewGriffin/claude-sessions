@@ -2655,6 +2655,19 @@ class LocalSessionTests(unittest.TestCase):
         roles = [m["role"] for m in self.monitor.history(session_id)["messages"]]
         self.assertIn("thinking", roles)
 
+    def test_running_out_of_shared_memory_is_put_right_without_being_asked(self):
+        with mock.patch.dict(os.environ, {"CLAUDE_SESSIONS_CROWDED_WAIT": "0.1"}):
+            session_id = self.start("crowd")
+            events = self.ended_with(session_id, "assistant")
+        self.assertEqual([e["type"] for e in events], ["session", "user", "assistant"])
+        self.assertEqual(events[-1]["text"], "You said: crowd")
+
+    def test_running_out_again_summarises_the_conversation_first(self):
+        with mock.patch.dict(os.environ, {"CLAUDE_SESSIONS_CROWDED_WAIT": "0.1"}):
+            session_id = self.start("crowd twice")
+            events = self.ended_with(session_id, "assistant")
+        self.assertEqual([e["type"] for e in events], ["session", "user", "summary", "assistant"])
+
     def test_a_fresh_start_saves_notes_clears_the_chat_and_carries_on(self):
         session_id = self.start("hello")
         self.ended_with(session_id, "assistant")
@@ -7338,6 +7351,49 @@ class LocalSummaryNotesTests(unittest.TestCase):
         self.assertIn("The task is the texture.", done["text"])
         self.assertNotIn("didn't write notes", done["text"])
         self.assertIn("didn't write notes", self.compact(("", []), ("", []))["text"])
+
+
+class LocalSharedContextTests(unittest.TestCase):
+    """Chats that share the model's context take a part each, and running out between them is put right."""
+
+    SEEN = ("{'code': 500, 'message': 'got exception: speculative batch index 4 is not inside the current sub-batch "
+            "[0, 4)', 'type': 'server_error'}")
+
+    def test_what_running_out_looks_like(self):
+        local = app.bullpen_local
+        self.assertTrue(local.CROWDED.search(self.SEEN))
+        self.assertTrue(local.CROWDED.search("Context size has been exceeded."))
+        self.assertTrue(local.too_long("Context size has been exceeded."))  # Where the chat has it all to itself.
+        self.assertTrue(local.too_long("request (9 tokens) exceeds the available context size (8 tokens), try increasing it"))
+        self.assertIn("shared between sessions", local.Agent.does_not_fit(None, local.crowded()))
+
+    def test_the_context_is_shared_only_between_slots_that_can_each_take_all_of_it(self):
+        local = app.bullpen_local
+
+        def pool(slots, status=200):
+            response = mock.Mock(status=status)
+            response.read.return_value = json.dumps(slots).encode()
+            with mock.patch.object(local.http.client, "HTTPConnection") as connection:
+                connection.return_value.getresponse.return_value = response
+                return local.shared_pool(1, "k", 900)
+
+        self.assertEqual(pool([{"n_ctx": 900}] * 3), 900)
+        self.assertEqual(pool([{"n_ctx": 900}]), 0)
+        self.assertEqual(pool([{"n_ctx": 300}] * 3), 0)
+        self.assertEqual(pool({}, status=404), 0)
+
+    def test_each_working_session_has_an_equal_part(self):
+        local = app.bullpen_local
+        agent = local.Agent.__new__(local.Agent)
+        agent.__dict__.update(id="a", about={"model": "m"}, context_limit=900, pool=900)
+        busy = {"busy": True, "model": "m"}
+        others = {"a": busy, "b": busy, "c": busy, "once-1": busy, "d": {"busy": True, "model": "other"}}
+        with mock.patch.object(local, "leases", lambda: others):
+            agent.share_out()
+        self.assertEqual(agent.context_limit, 300)
+        with mock.patch.object(local, "leases", lambda: {"a": busy}):
+            agent.share_out()
+        self.assertEqual(agent.context_limit, 900)
 
 
 class LocalPrefixTests(unittest.TestCase):

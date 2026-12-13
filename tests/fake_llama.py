@@ -6,6 +6,8 @@ same key and streams replies the same way. What it replies depends on the last m
   "w NAME" / "x COMMAND"        the same, in words that don't themselves ask for it
   "slow"                       writes a word and then nothing for a long time
   "full"                       refuses, as llama.cpp does when the conversation doesn't fit
+  "crowd"                      fails once as llama.cpp does when its chats have filled the memory they share
+  "crowd twice"                does so twice running
   "loop"                       asks to list the files again and again
   "call NAME JSON"             asks for that tool with those arguments
   "offered"                    names the tools it was offered
@@ -36,7 +38,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(text.encode())
 
+    crowded = 0  # How often "crowd" has failed.
+
     def do_GET(self):
+        if self.path == "/slots":  # Two chats, each of which could take the whole context.
+            size = int(arguments[arguments.index("-c") + 1])
+            return self.refuse(200, json.dumps([{"id": n, "n_ctx": size, "is_processing": False} for n in range(2)]))
         self.refuse(200, "ok") if self.path == "/health" else self.refuse(404, "no")
 
     def do_POST(self):
@@ -58,6 +65,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
+        if asked.startswith("crowd") and Handler.crowded < (2 if asked == "crowd twice" else 1):
+            Handler.crowded += 1
+            problem = {"code": 500, "message": "got exception: speculative batch index 4 is not inside the current "
+                       "sub-batch [0, 4)", "type": "server_error"}
+            self.wfile.write(f"data: {json.dumps({'error': problem})}\n\n".encode())
+            return
         if asked == "slow":
             self.send({"content": "Thinking it over "})
             time.sleep(60)
