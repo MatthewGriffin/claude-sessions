@@ -8,6 +8,8 @@ same key and streams replies the same way. What it replies depends on the last m
   "full"                       refuses, as llama.cpp does when the conversation doesn't fit
   "crowd"                      fails once as llama.cpp does when its chats have filled the memory they share
   "crowd twice"                does so twice running
+  "batch NAME"                 asks to make two changes to that file at once
+  "repeat"                     does the same, but answers once told its tools are off
   "loop"                       asks to list the files again and again
   "call NAME JSON"             asks for that tool with those arguments
   "offered"                    names the tools it was offered
@@ -84,7 +86,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self.call("write_file", {"path": "HANDOFF.md", "content": "Where I got to.\n"})
             self.send({"content": "Saved. " + re.search(r"PROGRESS-SAVED-[0-9a-f]+", asked)[0]})
             self.finish("stop")
-        elif asked == "loop":
+        elif asked.startswith("batch ") and last["role"] == "user":
+            self.call("edit_file", {"path": asked.split(" ", 1)[1], "edits": [
+                {"old_text": "RETRIES = 7", "new_text": "RETRIES = 9"}, {"old_text": "MAX_", "new_text": "MOST_"}]})
+        elif asked in ("repeat", "loop") or asked.startswith("(Note from Bullpen: you kept repeating") and any(
+                m.get("content") == "loop" for m in request["messages"]):  # "loop" takes no notice.
             self.call("list_files", {})
         elif asked.startswith(("write ", "w ")) and last["role"] == "user":
             self.call("write_file", {"path": asked.splitlines()[0].split(" ", 1)[1], "content": "made\n"})

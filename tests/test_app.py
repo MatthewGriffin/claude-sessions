@@ -2671,6 +2671,31 @@ class LocalSessionTests(unittest.TestCase):
         self.assertEqual([e["type"] for e in events], ["session", "user", "assistant"])
         self.assertEqual(events[-1]["text"], "You said: crowd")
 
+    def test_several_changes_to_a_file_are_made_by_one_request(self):
+        session_id = self.start("batch settings.py")
+        asked = wait_for(lambda: (local.agent_state(session_id) or {}).get("asking"), 30)
+        if asked:
+            local.post(session_id, "allow", ask=asked["id"])
+        events = self.ended_with(session_id, "assistant")
+        with open(os.path.join(self.project, "settings.py")) as handle:
+            self.assertEqual(handle.read(), "MOST_RETRIES = 9\n")
+        self.assertEqual([e["failed"] for e in events if e["type"] == "tool"], [False])
+
+    def test_a_model_that_ignores_the_cut_off_is_asked_again_without_tools(self):
+        session_id = self.start("loop")
+        events = self.ended_with(session_id, "assistant")
+        self.assertEqual(events[-1]["text"], "notes taken")  # What the stand-in says when it's offered no tools.
+
+    def test_a_repeating_model_is_stopped_without_its_tool_list_changing(self):
+        session_id = self.start("repeat")
+        events = self.ended_with(session_id, "assistant")
+        self.assertIn("your tools are off", events[-1]["text"])
+        self.assertEqual(len([e for e in events if e["type"] == "tool"]), 2 + local.MAX_REPEATS)
+        log = os.path.join(local.session_dir(session_id), "prefix.log")  # Says where a request stopped matching the last.
+        if os.path.exists(log):
+            with open(log) as handle:
+                self.assertNotIn("the tools", handle.read())
+
     def test_running_out_again_summarises_the_conversation_first(self):
         with mock.patch.dict(os.environ, {"CLAUDE_SESSIONS_CROWDED_WAIT": "0.1"}):
             session_id = self.start("crowd twice")
@@ -6944,8 +6969,9 @@ class LocalTestRunTests(unittest.TestCase):
         events, asked = [], []
 
         def ask(messages, tools=True):
-            asked.append(tools)
-            if not tools:
+            off = "your tools are off" in str(messages[-1].get("content"))
+            asked.append(not off)
+            if off:
                 return "Stuck.", [], {}
             arguments = json.dumps({"path": "a.txt", "content": "same"})
             return "Writing.", [{"id": str(len(asked)), "name": "write_file", "arguments": arguments}], {}
@@ -6988,8 +7014,9 @@ class LocalTestRunTests(unittest.TestCase):
         events, asked = [], []
 
         def ask(messages, tools=True):
-            asked.append(tools)
-            if not tools:
+            off = "your tools are off" in str(messages[-1].get("content"))
+            asked.append(not off)
+            if off:
                 return "It needs DOTNET_ROOT.", [], {}
             command = json.dumps({"command": f"X={len(asked)} coverlet a | sed -n 1,{len(asked)}p"})
             return "", [{"id": str(len(asked)), "name": "run_command", "arguments": command}], {}
@@ -7027,8 +7054,9 @@ class LocalTestRunTests(unittest.TestCase):
         events, asked = [], []
 
         def ask(messages, tools=True):
-            asked.append(tools)
-            if not tools:
+            off = "your tools are off" in str(messages[-1].get("content"))
+            asked.append(not off)
+            if off:
                 return "Stuck.", [], {}
             return "", [{"id": str(len(asked)), "name": "list_files", "arguments": "{}"}], {}
 
@@ -7390,6 +7418,40 @@ class LocalSummaryNotesTests(unittest.TestCase):
         self.assertIn("The task is the texture.", done["text"])
         self.assertNotIn("didn't write notes", done["text"])
         self.assertIn("didn't write notes", self.compact(("", []), ("", []))["text"])
+
+
+class LocalBatchEditTests(unittest.TestCase):
+    def setUp(self):
+        self.folder = tempfile.mkdtemp(dir=CONFIG)
+        with open(os.path.join(self.folder, "a.ini"), "w", encoding="utf-8", newline="") as handle:
+            handle.write("one = 1\r\ntwo = 2\r\nsay \u201chi\u201d\r\n")
+        self.files = app.bullpen_local.Files(self.folder)
+
+    def change(self, *pairs, **more):
+        return self.files.plan_edit("a.ini", edits=[{"old_text": o, "new_text": n} for o, n in pairs], **more)
+
+    def refused(self, *pairs, **more):
+        with self.assertRaises(app.bullpen_local.Refused) as caught:
+            self.change(*pairs, **more)
+        return str(caught.exception)
+
+    def test_changes_are_made_in_order_as_one(self):
+        after = self.change(("one = 1", "one = 10"), ("one = 10\ntwo = 2", "one = 11\ntwo = 22"), ('say "hi"', "say bye"))[2]
+        self.assertEqual(after, "one = 11\r\ntwo = 22\r\nsay bye\r\n")
+        listed = json.dumps([{"old_text": "two = 2", "new_text": "two = 3"}])
+        self.assertIn("two = 3", self.files.plan_edit("a.ini", edits=listed)[2])
+
+    def test_one_that_fails_is_named_and_stops_them_all(self):
+        said = self.refused(("one = 1", "one = 10"), ("three", "3"))
+        self.assertIn("Change 2 of 2", said)
+        self.assertIn("Nothing was written", said)
+
+    def test_one_way_or_the_other(self):
+        self.assertIn("not both", self.refused(("one", "1"), old_text="two", new_text="2"))
+        self.assertIn("not both", self.refused())
+        with self.assertRaises(app.bullpen_local.Refused):
+            self.files.plan_edit("a.ini", edits=[{"old_text": "one"}])
+        self.assertEqual(app.bullpen_local.read_arguments("edit_file", json.dumps({"path": "a", "edits": []}))[1], "")
 
 
 class LocalSharedContextTests(unittest.TestCase):

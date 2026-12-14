@@ -2132,17 +2132,41 @@ class Files:
             content = content.replace("\r\n", "\n").replace("\n", "\r\n")
         return full, before, content
 
-    def plan_edit(self, path, old_text, new_text):
+    def plan_edit(self, path, old_text=None, new_text=None, edits=None):
+        """One change, as old_text and new_text, or several to the same file, as edits: made in order, all or none."""
         full = self.writable(path)
         before = self.current(full, path)
         if before is None:
             raise Refused(f"No such file: {self.tried(path)}. Use write_file to make a new one.")
-        old, new = str(old_text), str(new_text)
+        single = old_text is not None or new_text is not None
+        if isinstance(edits, str):  # Some models send a list as its JSON.
+            with contextlib.suppress(ValueError):
+                edits = json.loads(edits)
+        if edits and not single:
+            if not isinstance(edits, list) or not all(isinstance(e, dict) and {"old_text", "new_text"} <= set(e) for e in edits):
+                raise Refused("edits must be a list, each with old_text and new_text.")
+            pairs = [(e["old_text"], e["new_text"]) for e in edits]
+        elif old_text is not None and new_text is not None and not edits:
+            pairs = [(old_text, new_text)]
+        else:
+            raise Refused("Give old_text and new_text for one change, or edits for several, not both.")
+        after = before
+        for number, (old, new) in enumerate(pairs, 1):
+            try:
+                after = self.replaced(path, after, str(old), str(new))
+            except Refused as exc:
+                if len(pairs) == 1:
+                    raise
+                raise Refused(f"Change {number} of {len(pairs)}: {exc} Nothing was written, so send them all again.") from None
+        return full, before, after
+
+    def replaced(self, path, before, old, new):
+        """The text with its one old made into new."""
         if "\r\n" in before:
             old, new = (text.replace("\r\n", "\n").replace("\n", "\r\n") for text in (old, new))
         found = before.count(old) if old else 0
         if found == 1:
-            return full, before, before.replace(old, new)
+            return before.replace(old, new)
         if not found and old.strip():
             span = loose_match(before, old)
             if span:
@@ -2150,9 +2174,9 @@ class Files:
                 ending = "\r\n" if "\r\n" in before else "\n"
                 if before[start:end].endswith(ending):  # Whole lines were matched, so whole lines go back.
                     new = new if not new or new.endswith(ending) else new + ending
-                return full, before, before[:start] + new + before[end:]
+                return before[:start] + new + before[end:]
         raise Refused(f"old_text must appear exactly once in {path}, and it appears {found} times. "
-                      "Read the file and copy the text exactly, with enough lines around it to be the only one."
+                      "Read the file and copy the text exactly, with only as much around it as makes it the only one."
                       + ("" if found else closest_line(before, old)))
 
 
@@ -2511,10 +2535,16 @@ TOOLS = [
 EDIT_TOOLS = [
     tool("write_file", "Make a new file, or replace all of one.", ["path", "content"],
          path=("string", "File, relative to the project"), content=("string", "Everything the file should contain")),
-    tool("edit_file", "Replace one piece of text in a file.", ["path", "old_text", "new_text"],
-         path=("string", "File, relative to the project"), old_text=("string", "Exact text there now, found only once"),
-         new_text=("string", "Text to put in its place")),
+    tool("edit_file", "Replace text in a file. For one change give old_text and new_text. For several changes to the same "
+         "file give them all at once in edits, rather than one call each.", ["path"],
+         path=("string", "File, relative to the project"),
+         old_text=("string", "Exact text there now, found only once. No longer than it needs to be for that"),
+         new_text=("string", "Text to put in its place"),
+         edits=("array", "Several changes, made in order. All are made, or none")),
 ]
+EDIT_TOOLS[1]["function"]["parameters"]["properties"]["edits"]["items"] = {
+    "type": "object", "properties": {"old_text": {"type": "string"}, "new_text": {"type": "string"}},
+    "required": ["old_text", "new_text"], "additionalProperties": False}
 COMMAND_TOOL = tool("run_command", "Run a command in the project folder and get its output.", ["command"],
                     command=("string", "The command line"))
 ACTION_TOOLS = [*EDIT_TOOLS, COMMAND_TOOL]
@@ -4590,10 +4620,14 @@ class Agent:
                                          "request. Either call a tool now, outside your thinking, or give your answer.)"})
                     if repeats >= MAX_REPEATS:
                         messages.append({"role": "user", "content": "(Note from Bullpen: you kept repeating a request that had been "
-                                         "refused, or kept meeting the same error, so your tools are off for this reply. Say what you found, what didn't work, and "
-                                         "what the user could do.)"})
-                        self.note_context(messages, False, memory, skill_names)
-                        text, _, usage = self.ask(messages, tools=False)
+                                         "refused, or kept meeting the same error, so your tools are off for this reply and any request for one is ignored. "
+                                         "Say what you found, what didn't work, and what the user could do.)"})
+                        self.note_context(messages, True, memory, skill_names)
+                        # The tools are still listed, though none is run: without the list the request would differ from its
+                        # first line on, and the model would read the whole conversation again.
+                        text, calls, usage = self.ask(messages)
+                        if calls and not text:  # It took no notice, so without them after all: that gets an answer.
+                            text, _, usage = self.ask(messages, tools=False)
                         calls = []
                         text = text or "I got stuck repeating the same request, and couldn't finish."
                     else:
