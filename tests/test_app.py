@@ -1369,6 +1369,55 @@ class PictureTests(unittest.TestCase):
         self.assertEqual([m.get("picture") for m in history.messages if m.get("picture")], [name])
 
 
+class SentPictureTests(unittest.TestCase):
+    """Pictures in the user's messages to Claude Code, shown in the chat however they were sent."""
+
+    def setUp(self):
+        self.folder = tempfile.mkdtemp(prefix="claude-sessions-pictures-")
+        self.addCleanup(shutil.rmtree, self.folder, True)
+        patcher = mock.patch.object(app, "MONITOR_DIR", self.folder)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        os.makedirs(app.uploads_dir())
+
+    def block(self, data):
+        return {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": base64.b64encode(data).decode()}}
+
+    def read(self, *entries):
+        path = os.path.join(self.folder, "t.jsonl")
+        write_text(path, "".join(json.dumps(entry) + "\n" for entry in entries))
+        reader = app.HistoryReader(path)
+        reader.poll()
+        return reader
+
+    def queued(self, *images):
+        return {"type": "attachment", "uuid": "q", "attachment": {"type": "queued_command", "origin": {"kind": "human"},
+                "prompt": [{"type": "text", "text": "Look [Image #1]"}, *images]}}
+
+    def test_one_sent_while_it_was_working_is_shown(self):
+        name = "0123456789abcdef0123456789abcdef.png"
+        with open(os.path.join(app.uploads_dir(), name), "wb") as handle:
+            handle.write(b"sent from here")
+        reader = self.read(self.queued(self.block(b"sent from here"), self.block(b"pasted there")))
+        said, ours, theirs = reader.messages
+        self.assertEqual((said["role"], said["text"], ours["picture"]), ("you", "Look [Image #1]", name))
+        self.assertEqual(reader.tool_image(theirs["sent"], theirs["number"]), ("image/png", b"pasted there"))
+
+    def test_one_pasted_into_the_terminal_is_shown(self):
+        reader = self.read({"type": "user", "uuid": "1", "message": {"content": [
+            {"type": "text", "text": "Look"}, self.block(b"one"), self.block(b"two")]}})
+        self.assertEqual([reader.tool_image(m["sent"], m["number"])[1] for m in reader.messages[1:]], [b"one", b"two"])
+        self.assertIsNone(reader.tool_image(reader.messages[1]["sent"], 2))
+
+    def test_the_files_of_several_are_put_in_order(self):
+        names = [character * 32 + ".png" for character in "ab"]
+        notes = [{"type": "text", "text": f"[Image: source: {os.path.join(app.uploads_dir(), name)}]"} for name in names]
+        reader = self.read({"type": "user", "uuid": "1", "message": {"content": [
+            {"type": "text", "text": "Look"}, self.block(b"one"), self.block(b"two")]}},
+            {"type": "user", "uuid": "2", "isMeta": True, "message": {"content": notes}})
+        self.assertEqual([(m.get("picture"), m.get("sent")) for m in reader.messages[1:]], [(names[0], None), (names[1], None)])
+
+
 class PhoneTests(unittest.TestCase):
     """Phone access has its own token, and only answers to an address, never a domain name."""
 
@@ -2460,6 +2509,80 @@ class ModelTests(unittest.TestCase):
 
 
 @unittest.skipUnless(shutil.which("node"), "needs node")
+@unittest.skipUnless(shutil.which("node"), "needs node")
+class CommandListTests(unittest.TestCase):
+    """The reply box's list of commands, run in node with a small stand-in for the page."""
+
+    STUB = """
+class Node{constructor(tag){this.tag=tag;this.children=[];this.attrs={};this.listeners={};this.value='';this.hidden=true}
+ append(x){this.children.push(x)}replaceChildren(...x){this.children=x}setAttribute(k,v){this.attrs[k]=v}removeAttribute(k){delete this.attrs[k]}
+ addEventListener(k,f){this.listeners[k]=f}set textContent(t){this.children=[String(t)]}focus(){}setSelectionRange(){}scrollIntoView(){}requestSubmit(){sent.push(nodes.replyText.value);nodes.replyText.value='';typingCommand=false}}
+const nodes={},sent=[];const $=id=>nodes[id]||(nodes[id]=new Node(id));
+const document={createElement:t=>new Node(t),get activeElement(){return $('replyText')}};
+const histSession='s';let reads=0;const fetch=async()=>{reads++;return{ok:false}};
+const el=(tag,cls,parent,text)=>{const n=new Node(tag);n.className=cls;if(text!==undefined)n.textContent=text;if(parent)parent.append(n);return n};
+"""
+
+    def run_js(self, body):
+        page = app.PAGE
+        start = page.index("let commandList=[]")
+        code = page[start:page.index("const NEW_MODES=", start)]
+        setup = """
+commandsFor='s';commandList=[
+ {name:'model',hint:'[name]',description:'Use another model',source:'built-in',current:'Opus',options:[{value:'opus',description:'',current:true},{value:'opusplan',description:''}]},
+ {name:'goal',hint:'[text]',description:'Keep one objective',source:'built-in',current:'ship it'},
+ {name:'llama',hint:'',description:'Settings',source:'built-in',options:[{value:'temperature',description:'',now:'0.7'}]},
+ {name:'compact',hint:'',description:'Summarise',source:'built-in'}];
+const text=n=>typeof n==='string'?n:n.children.map(text).join(' ');
+const rows=()=>$('cmdList').hidden?[]:$('cmdList').children.map(text);
+const type=v=>{$('replyText').value=v;$('replyText').listeners.input();return rows()};
+const key=k=>{let stopped=false;$('replyText').listeners.keydown({key:k,preventDefault(){stopped=true},stopPropagation(){}});return stopped};
+for(let i=0;i<9;i++)$('cmd-'+i);
+const out={};
+"""
+        result = subprocess.run(["node", "-e", self.STUB + code + setup + body + "\nconsole.log(JSON.stringify(out))"],
+                                capture_output=True, text=True, encoding="utf-8", timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout.strip().splitlines()[-1])
+
+    def test_it_stays_open_on_a_whole_name_and_shows_what_is_set(self):
+        out = self.run_js("""
+out.name=type('/model');key('Enter');out.sent=sent.slice();
+out.compact=type('/compact');
+out.value=type('/model opus');out.tabbed=key('Tab');
+out.free=type('/goal fix it');out.freeTab=key('Tab');out.text=$('replyText').value;key('Enter');out.sentFree=sent.at(-1);
+out.one=type('/llama temperature 0.2');
+out.none=type('/compact ');
+type('/goal ');out.escaped=key('Escape');out.after=rows();
+type('');reads=0;type('/');type('/go');key('Enter');key('Enter');type('/');out.reads=reads;
+""")
+        self.assertEqual(out["reads"], 2)  # Once for each command begun, not for each key.
+        self.assertIn("Now: Opus", out["name"][0])
+        self.assertEqual(out["sent"], ["/model"])
+        self.assertIn("/compact", out["compact"][0])
+        self.assertIn("current", out["value"][0])
+        self.assertEqual(len(out["value"]), 2)
+        self.assertFalse(out["tabbed"])
+        self.assertIn("Now: ship it", out["free"][0])
+        self.assertEqual((out["freeTab"], out["text"], out["sentFree"]), (False, "/goal fix it", "/goal fix it"))
+        self.assertIn("Now: 0.7", out["one"][0])
+        self.assertEqual((out["none"], out["escaped"], out["after"]), ([], True, []))
+
+    def test_effort_is_read_from_what_the_command_said(self):
+        said = lambda text: app.effort_change_in({"type": "user", "message": {"content": f"<local-command-stdout>{text}</local-command-stdout>"}})
+        self.assertEqual(said("Set effort level to high (saved as your default for new sessions)"), "high")
+        self.assertEqual(said("Effort level set to auto"), "auto")
+        self.assertEqual(said("Couldn't set effort level: no"), "")
+
+    def test_commands_say_what_they_are_set_to(self):
+        options = [{"value": "low", "description": ""}, {"value": "high", "description": ""}]
+        listed = [{"name": "effort", "source": "built-in", "options": options}, {"name": "goal", "source": "skill"}]
+        effort, goal = app.with_current(listed, {"effort": "high", "goal": "x"}, {"effort": "high"})
+        self.assertEqual((effort["current"], [o.get("current", False) for o in effort["options"]]), ("high", [False, True]))
+        self.assertNotIn("current", goal)  # A skill of the same name is something else.
+        self.assertNotIn("current", options[1])  # The shared list isn't changed.
+
+
 class MarkdownTests(unittest.TestCase):
     """Claude's replies drawn from Markdown, run in node with a small stand-in for the page."""
 
@@ -2670,6 +2793,21 @@ class LocalSessionTests(unittest.TestCase):
             events = self.ended_with(session_id, "assistant")
         self.assertEqual([e["type"] for e in events], ["session", "user", "assistant"])
         self.assertEqual(events[-1]["text"], "You said: crowd")
+
+    def test_a_session_without_git_can_be_reviewed(self):
+        session_id = self.start("batch settings.py")
+        asked = wait_for(lambda: (local.agent_state(session_id) or {}).get("asking"), 30)
+        if asked:
+            local.post(session_id, "allow", ask=asked["id"])
+        self.ended_with(session_id, "assistant")
+        self.monitor.invalidate()
+        session = next(s for s in self.monitor.snapshot()["sessions"] if s["id"] == session_id)
+        changes = self.monitor.history(session_id)["changes"]
+        self.assertTrue(changes["whole"])
+        self.assertEqual([(f["name"], f["added"], f["removed"]) for f in changes["files"]], [("settings.py", 1, 1)])
+        diff, files, problem, only, _ = app.review_work(self.monitor, session, "HEAD")
+        self.assertEqual((files, only, problem), (["settings.py"], ["settings.py"], ""))
+        self.assertIn("-MAX_RETRIES = 7\n+MOST_RETRIES = 9", diff)
 
     def test_several_changes_to_a_file_are_made_by_one_request(self):
         session_id = self.start("batch settings.py")
@@ -3069,6 +3207,7 @@ class LocalSessionTests(unittest.TestCase):
         return [e["result"] for e in local.read_events(local.events_path(session_id)) if e["type"] == "tool"]
 
     def test_an_mcp_tool_and_a_skill_are_used_once_switched_on(self):
+        shutil.rmtree(os.path.join(os.environ["CLAUDE_SESSIONS_SKILLS_DIR"], "handoff"), ignore_errors=True)  # Setup's, from another test.
         self.outside_tools()
         session_id = self.start("offered")
         offered = self.ended_with(session_id, "assistant")[-1]["text"].split()
@@ -3697,6 +3836,41 @@ class AdoptTests(unittest.TestCase):
         with open(module.ADOPT_SKILL, "w", encoding="utf-8") as handle:
             handle.write("my own skill")
         self.assertFalse(module.install_adopt_skill())
+
+    def test_bullpens_skills_are_installed_for_every_agent_but_not_over_the_users_own(self):
+        module = load(SOURCE, "core_skills_" + secrets.token_hex(4))
+        folder = tempfile.mkdtemp(prefix="claude-sessions-core-")
+        self.addCleanup(shutil.rmtree, folder, ignore_errors=True)
+        claude, shared = os.path.join(folder, "claude"), os.path.join(folder, "agents")
+        for target, name, value in ((module, "CONFIG_DIR", claude), (module.bullpen_tools, "SKILLS_DIR", shared),
+                                    (module.bullpen_tools, "COPILOT_DIR", os.path.join(folder, "copilot"))):
+            patcher = mock.patch.object(target, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        write_text(os.path.join(claude, "skills", "handoff", "SKILL.md"), "my own skill")
+        self.assertEqual(module.install_core_skills(), ["shared-memory"])
+        self.assertEqual(module.install_core_skills(), [])
+        self.assertFalse(os.path.exists(os.path.join(shared, "handoff")))  # It would hide the user's.
+        for base in (os.path.join(claude, "skills"), shared):
+            with open(os.path.join(base, "shared-memory", "SKILL.md"), encoding="utf-8") as handle:
+                text = handle.read()
+            self.assertTrue(text.startswith("---\nname: shared-memory\n"))
+            self.assertIn("--remember", text)
+        with mock.patch.object(module.bullpen_local, "SKILLS_DIR", shared):
+            self.assertNotIn("shared-memory", module.bullpen_local.find_skills())  # Built in for local models.
+
+    def test_a_note_added_by_a_session_is_read_back(self):
+        folder = tempfile.mkdtemp(prefix="claude-sessions-note-")
+        self.addCleanup(shutil.rmtree, folder, ignore_errors=True)
+
+        def run(*arguments):
+            return subprocess.run([sys.executable, SOURCE, *arguments, "--folder", folder], capture_output=True, text=True,
+                                  encoding="utf-8", timeout=60)
+
+        self.assertIn("Remembered", run("--remember", "project", "Tests take  a minute \u2014 wait.").stdout)
+        self.assertIn("already", run("--remember", "project", "Tests take a minute \u2014 wait.").stdout)
+        self.assertEqual(run("--remember", "everywhere", "x").returncode, 1)
+        self.assertIn("- Tests take a minute \u2014 wait.", run("--memory").stdout)
 
     @unittest.skipUnless(shutil.which("tmux") and not WINDOWS, "needs tmux on Linux")
     def test_a_terminal_session_is_closed_and_resumed_in_the_app(self):
@@ -7418,6 +7592,101 @@ class LocalSummaryNotesTests(unittest.TestCase):
         self.assertIn("The task is the texture.", done["text"])
         self.assertNotIn("didn't write notes", done["text"])
         self.assertIn("didn't write notes", self.compact(("", []), ("", []))["text"])
+
+
+class NoGitReviewTests(unittest.TestCase):
+    """A session's work is reviewed from its own edits where there's no git to say what changed."""
+
+    def setUp(self):
+        self.folder = os.path.realpath(tempfile.mkdtemp(prefix="nogit-"))
+        self.addCleanup(shutil.rmtree, self.folder, True)
+
+    def write(self, name, text):
+        path = os.path.join(self.folder, name)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8", newline="") as handle:
+            handle.write(text)
+        return path
+
+    def recorded(self, path, before, after):
+        return app.bullpen_local.change_record(path, before, after)
+
+    def test_several_edits_are_shown_as_one_change_from_the_start(self):
+        texts = ["".join(f"k{n} = 0\n" for n in range(20))]
+        for old, new in (("k2 = 0", "k2 = 1"), ("k15 = 0", "k15 = 1"), ("k2 = 1", "k2 = 2")):
+            texts.append(texts[-1].replace(old, new))
+        path = self.write("a.ini", texts[-1])
+        log = [(at, self.recorded(path, texts[at], texts[at + 1])) for at in range(3)]
+        (change,) = app.session_work(log)
+        self.assertTrue(change["exact"])
+        self.assertEqual((change["added"], change["removed"]), (2, 2))
+        changed = [line for hunk in change["hunks"] for line in hunk["lines"] if line[0] in "+-"]
+        self.assertEqual(changed, ["-k2 = 0", "+k2 = 2", "-k15 = 0", "+k15 = 1"])
+
+    def test_a_kept_copy_is_used_unless_it_was_taken_after_an_edit(self):
+        path = self.write("a.txt", "three\n")
+        log = [(100, self.recorded(path, "one\n", "two\n")), (200, self.recorded(path, "two\n", "three\n"))]
+        lines = lambda first: [l for h in app.session_work(log, {path: first})[0]["hunks"] for l in h["lines"] if l[:1] == "-"]
+        self.assertEqual(lines((99, b"zero\n")), ["-zero"])
+        self.assertEqual(lines((150, b"two\n")), ["-one"])
+
+    def test_edits_that_cannot_be_undone_are_listed_as_made(self):
+        path = self.write("a.txt", "changed by a script\n")
+        (change,) = app.session_work([(1, self.recorded(path, "one\n", "two\n"))])
+        self.assertFalse(change["exact"])
+        self.assertIn("+two", change["hunks"][0]["lines"])
+        self.assertIn("worked out", change["note"])
+
+    def test_new_files_are_whole_and_ones_put_back_are_left_out(self):
+        new, same = self.write("new.py", "print(1)\n"), self.write("same.py", "a\n")
+        log = [(1, self.recorded(new, None, "print(1)\n")), (2, self.recorded(same, "a\n", "b\n")),
+               (3, self.recorded(same, "b\n", "a\n"))]
+        (change,) = app.session_work(log)
+        self.assertEqual((change["path"], change["created"]), (new, True))
+        diff, names, left = app.work_as_text([change], self.folder)
+        self.assertIn("=== New file new.py ===\nprint(1)", diff)
+        self.assertEqual((names, left), (["new.py"], []))
+
+    def test_only_files_in_the_folder_that_are_not_hidden_are_sent(self):
+        other = tempfile.mkdtemp(prefix="elsewhere-")
+        self.addCleanup(shutil.rmtree, other, True)
+        outside = os.path.join(os.path.realpath(other), "keys.txt")
+        with open(outside, "w") as handle:
+            handle.write("secret\n")
+        inside, hidden = self.write("src/a.py", "x\n"), self.write(".env", "KEY=1\n")
+        work = app.session_work([(n, self.recorded(p, None, t)) for n, (p, t) in
+                                 enumerate(((outside, "secret\n"), (inside, "x\n"), (hidden, "KEY=1\n")))])
+        diff, names, left = app.work_as_text(work, self.folder)
+        self.assertEqual(names, ["src/a.py"])
+        self.assertEqual(sorted(left), sorted([outside, hidden]))
+        self.assertNotIn("secret", diff)
+        self.assertNotIn("KEY=1", diff)
+        said = app.left_out_note(left)
+        self.assertIn("2 changed files weren't sent", said)
+        self.assertNotIn("keys.txt", said + diff)
+        copy = tempfile.mkdtemp(dir=CONFIG)
+        self.assertEqual(app.copy_project(self.folder, copy, only=names), "")
+        self.assertEqual(sorted(os.listdir(copy)), ["src"])
+
+    def test_the_tab_is_cut_down_but_a_review_is_not(self):
+        long = "x" * 900 + "\n"
+        log = [(n, self.recorded(self.write(f"f{n}.txt", long * 3), None, long * 3)) for n in range(5)]
+        work = app.session_work(log)
+        with mock.patch.object(app, "MAX_GIT_FILES", 3), mock.patch.object(app, "MAX_ALL_DIFF_LINES", 4):
+            shown = app.work_shown(work, self.folder)
+        self.assertEqual(len(shown), 3)
+        self.assertEqual(sum(len(h["lines"]) for f in shown for h in f["hunks"]), 4)
+        self.assertTrue(all(len(line) <= 500 for f in shown for h in f["hunks"] for line in h["lines"]))
+        self.assertEqual(len(work), 5)
+        self.assertEqual(app.work_as_text(work, self.folder)[0].count("x" * 900), 15)
+
+    def test_the_first_copy_outlasts_undo(self):
+        local = app.bullpen_local
+        record, path = tempfile.mkdtemp(dir=CONFIG), self.write("a.txt", "original\n")
+        for turn in range(local.MAX_CHECKPOINTS + 3):
+            local.keep_before(record, str(turn), path, b"later\n")
+            self.write("a.txt", "later\n")
+        self.assertEqual(local.first_copies(record)[path][1], b"original\n")
 
 
 class LocalBatchEditTests(unittest.TestCase):

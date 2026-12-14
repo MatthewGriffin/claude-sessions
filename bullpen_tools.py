@@ -234,6 +234,7 @@ def find_skills(cwd=""):
             if re.match(r"^[\w.:-]{1,80}$", name) and name not in found:
                 found[name] = {"name": name, "description": " ".join(fields.get("description", "").split())[:300],
                                "file": path, "folder": os.path.dirname(path), "project": project,
+                               "local": fields.get("bullpen-local") != "skip",
                                "own": folder in (SKILLS_DIR, OLD_SKILLS_DIR)}
     return found
 
@@ -1124,7 +1125,7 @@ def catalog(provider, cwd, choices, report=None):
         groups.append({"title": "Skills", "items": [
             item("skill:" + ("./" if s["project"] else "") + name, name + (" (this project)" if s["project"] else ""),
                  s["description"], default=s["own"], tokens=(len(name) + len(s["description"])) // 4 + 4)
-            for name, s in sorted(skills.items())]})
+            for name, s in sorted(skills.items()) if s["local"]]})
     if provider != "claude":
         groups.append({"title": "Copilot extensions", "items": [
             item("ext:" + ("./" if e["project"] else "") + name, name + (" (this project)" if e["project"] else ""),

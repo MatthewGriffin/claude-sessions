@@ -69,6 +69,10 @@ such as KDE Plasma, and PyGObject. Without a tray, the window is the app, as bef
 `claude-monitor --adopt`, which waits for the turn to end, closes the terminal copy and resumes the
 same session inside the app.
 
+**Commands:** typing `/` in the reply box lists the session's commands. The list stays open once a name is typed
+in full, and says what the command is set to where that's known: the model, effort, permissions and the like. Press
+Enter to send what you typed.
+
 ## GitHub Copilot CLI sessions
 
 Running `copilot` sessions are listed beside Claude's, each marked with a **Claude** or **Copilot** badge
@@ -151,7 +155,11 @@ feedback not yet sent.
 **Second opinion:** **Review** on an open session has Claude, Copilot or a local model look over that folder's
 changes, as a pull request would show them: everything committed on the branch since it left the main branch, and
 what isn't committed yet (on the main branch itself, what isn't pushed). You see which files would be sent first. The reviewer also gets the names in the project's top
-folder, how git treats each (tracked, untracked or ignored) and the `.gitignore`, but no other file's contents. Claude and Copilot reviews send them off the computer and
+folder, how git treats each (tracked, untracked or ignored) and the `.gitignore`, but no other file's contents. In a folder
+that isn't in git, the review covers what that session changed with its edit tools, over the whole session, each file
+compared with how it was before (where that can't be worked out, its edits are listed as made, and it says so). Only
+files inside the session's folder, not hidden ones, are sent; what shell commands changed isn't tracked, and no commands
+can be run on the copy. The **Files changed** tab lists the whole session there too. Claude and Copilot reviews send them off the computer and
 use your allowance; nothing is changed, and nothing runs unless you press it. You pick the model (and Claude's effort
 level), or which local model. Reviews are listed in the session's **Reviews** tab, where **Send to this session** passes
 one back for it to work on, after you confirm. Every reviewer reads the
@@ -274,7 +282,7 @@ the model, `/compact` and `/clear` wait until it's idle.
 - **Edits** still need the old text to be in the file exactly once, but curly quotes, long dashes, unusual spaces and
   trailing spaces are forgiven. Indentation isn't.
 - **Reading** a long file gives about a tenth of the context at a time.
-- **Memory:** the model can offer to remember a short fact. You're always asked first, in every permission level,
+- **Memory** (shared with Claude and Copilot sessions, see [Built-in skills](#built-in-skills)): the model can offer to remember a short fact. You're always asked first, in every permission level,
   and shown the exact words and where they'll apply: **this project only**, or **every project** (such as how to
   switch GitHub accounts). The notes are plain text you can edit or delete, in `~/.claude/monitor/local/memory.md`
   (every project) and `~/.claude/monitor/local/memory/` (one file a project); `/memory` shows both.
@@ -282,7 +290,7 @@ the model, `/compact` and `/clear` wait until it's idle.
   cleared, and it carries on from the notes. It's only cleared if the model confirms the save and did write something.
 - **Skills:** instructions you write for particular tasks, each in `~/.agents/skills/<name>/SKILL.md`
   (a `description:` line at the top says what it's for). The model is told their names and descriptions, and reads
-  one only when a task calls for it. Bullpen downloads none; `/skills` lists them. Up to 20.
+  one only when a task calls for it. Bullpen downloads none; `/skills` lists them, including its own `handoff`. Up to 20.
 - **Tests:** `/tests YOUR TEST COMMAND` (off until you set it; `/tests off` stops it) runs that command after the
   model changes files, and sends failures back to it, up to twice for a message. You're asked to allow it exactly as
   for any command. Existing test files it changed with its editing tools are pointed out; changes made by commands
@@ -360,6 +368,23 @@ the model, `/compact` and `/clear` wait until it's idle.
   files fills that quickly. When it gets long, the model
   writes notes on it and carries on from those, which can lose detail.
 - Small models make mistakes. Check what one tells you.
+
+## Built-in skills
+
+Every install gets these. `--setup` and each start of the app write them to `~/.claude/skills` (Claude Code) and
+`~/.agents/skills` (Copilot and local models), and bring them up to date.
+
+- **shared-memory:** one set of notes for Claude Code, Copilot and local sessions, per project and for every project,
+  in the files a local model's `remember` writes. Claude and Copilot read them with `claude-monitor --memory` and add
+  with `--remember`, once they use the skill: unlike local models, they aren't given the notes automatically. The
+  skill tells them to ask you first; where their permissions let commands run unasked, nothing else enforces that.
+  Local models don't see this skill, as they have `remember` already.
+- **handoff:** writes down where the work stands (in `HANDOFF.md` or the project's existing notes) for another session
+  or agent to carry on.
+
+A skill of your own with the same name is never overwritten. To change one of these, edit it and remove the line
+saying Bullpen keeps it up to date (in both folders). To not use one, switch it off under Tools; deleting it only lasts
+until the app next starts.
 
 ## Tools, MCP servers, skills and extensions
 

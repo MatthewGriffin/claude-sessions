@@ -2284,6 +2284,31 @@ def memory_notes(root=None):
             "tools would ask about.\n" + "\n".join(parts))
 
 
+def memory_entry(fact, scope, root):
+    """(the note on one line, the file it goes in, what is wrong with it) for a fact to remember."""
+    fact, scope = " ".join(str(fact).split()), str(scope).strip().lower()
+    if scope not in ("project", "all"):
+        return fact, "", 'scope must be "project" or "all".'
+    path = MEMORY_FILE if scope == "all" else project_memory_file(root)
+    if not fact or len(fact) > MAX_FACT:
+        return fact, path, f"A fact is one sentence of up to {MAX_FACT} characters."
+    if f"- {fact}" not in read_memory(path).split("\n") and len(read_memory(path)) + len(fact) + 3 > MAX_MEMORY:
+        return fact, path, f"The memory file is full. The user can shorten it: {path}"
+    return fact, path, ""
+
+
+def add_memory(fact, path):
+    """Write a note the user has approved. Returns whether it is new."""
+    before = read_memory(path)  # Read now: it may have been edited while the question waited.
+    if f"- {fact}" in before.split("\n"):
+        return False
+    private_folder(os.path.dirname(path))
+    with open(path, "a", encoding="utf-8", newline="\n") as handle:
+        handle.write(("\n" if before and not before.endswith("\n") else "") + f"- {fact}\n")
+    os.chmod(path, 0o600)
+    return True
+
+
 def find_skills():
     """The user's skills as {name: (description, path)}: each folder of their skills folders with a SKILL.md."""
     found = {}
@@ -2298,6 +2323,8 @@ def find_skills():
         except OSError:
             continue
         header = text[3:].partition("\n---")[0] if text.startswith("---") else ""
+        if re.search(r"(?m)^bullpen-local:[ \t]*skip", header):  # Built in for local models, such as memory.
+            continue
         described = re.search(r"(?m)^description:[ \t]*(.+)$", header)
         about = described.group(1).strip().strip("'\"") if described else next(
             (line.strip("# ").strip() for line in text.split("\n") if line.strip("#- ").strip()), "")
@@ -3164,9 +3191,45 @@ def checkpoints(folder):
     return found if isinstance(found, list) else []
 
 
+FIRST_COPY_BYTES = 2 * 1024 * 1024  # A bigger file is compared by undoing its edits instead.
+
+
+def keep_first(folder, full):
+    """Keep the file as it was before the session first wrote it, so that all its work can be reviewed without git.
+    Unlike the copies for Undo, these are never thrown away while the session lasts."""
+    index = os.path.join(folder, "undo", "first.json")
+    found = read_json(index, {}) or {}
+    if full in found:
+        return
+    saved = None
+    if os.path.exists(full):
+        if os.path.getsize(full) > FIRST_COPY_BYTES:
+            return
+        saved = "first-" + secrets.token_hex(12)
+        shutil.copyfile(full, os.path.join(folder, "undo", saved))
+    found[full] = {"saved": saved, "at": time.time()}
+    write_json(index, found)
+
+
+def first_copies(folder):
+    """{path: (when it was kept, its bytes, or None where there was no file)}."""
+    copies = {}
+    for full, entry in (read_json(os.path.join(folder, "undo", "first.json"), {}) or {}).items():
+        data = None
+        if entry.get("saved"):
+            try:
+                with open(os.path.join(folder, "undo", entry["saved"]), "rb") as handle:
+                    data = handle.read()
+            except OSError:
+                continue
+        copies[full] = (entry.get("at", 0), data)
+    return copies
+
+
 def keep_before(folder, turn, full, after, asked=""):
     """Note what is at this path now, before "after" (bytes) is written there."""
     private_folder(os.path.join(folder, "undo"))
+    keep_first(folder, full)
     saved = None
     if os.path.exists(full):
         saved = secrets.token_hex(12)
@@ -4443,24 +4506,15 @@ class Agent:
         arguments, wrong = read_arguments("remember", raw)
         if wrong:
             return {"result": wrong, "failed": True}
-        fact, scope = " ".join(str(arguments["fact"]).split()), str(arguments["scope"]).strip().lower()
-        if scope not in ("project", "all"):
-            return {"result": 'scope must be "project" or "all".', "failed": True}
-        path = MEMORY_FILE if scope == "all" else project_memory_file(self.about["cwd"])
-        if not fact or len(fact) > MAX_FACT:
-            return {"result": f"A fact is one sentence of up to {MAX_FACT} characters.", "failed": True}
+        fact, path, problem = memory_entry(arguments["fact"], arguments["scope"], self.about["cwd"])
+        if problem:
+            return {"result": problem, "failed": True}
         if f"- {fact}" in read_memory(path).split("\n"):
             return {"result": "That is remembered already.", "failed": False}
-        if len(read_memory(path)) + len(fact) + 3 > MAX_MEMORY:
-            return {"result": f"The memory file is full. The user can shorten it: {path}", "failed": True}
-        where = "every later local session, in any folder" if scope == "all" else "later local sessions in this project only"
-        if not self.allowed(f"Remember this in {where}", fact):
+        where = "every later session, in any folder" if path == MEMORY_FILE else "later sessions in this project only"
+        if not self.allowed(f"Remember this for {where}", fact):
             return {"result": "The user didn't want that remembered.", "failed": True}
-        before = read_memory(path)  # Again: it may have been edited while the question waited.
-        private_folder(os.path.dirname(path))
-        with open(path, "a", encoding="utf-8", newline="\n") as handle:
-            handle.write(("\n" if before and not before.endswith("\n") else "") + f"- {fact}\n")
-        os.chmod(path, 0o600)
+        add_memory(fact, path)
         return {"result": "Remembered.", "failed": False}
 
     noting = False  # Writing the notes of a Fresh start.

@@ -27,6 +27,7 @@ import collections
 import concurrent.futures
 import contextlib
 import datetime
+import difflib
 import glob
 import hashlib
 import hmac
@@ -169,6 +170,8 @@ MAX_COMMAND_OUTPUT = 20_000
 MODEL_SET = re.compile(r"^(?:Set model to |Fast mode ON \u00b7 model set )`*([^`\n]+?)`*(?: and saved as your default for new sessions)?\s*$")
 # An automatic switch, e.g. "Switched to Sonnet 5.5 due to high demand for Opus 5.5".
 MODEL_SWITCHED = re.compile(r"^Switched to `*([^`\n]+?)`*(?=\s+(?:due to|for this session|\u2014|\u00b7)|\.(?:\s|$)|\s*$)")
+# What Claude Code says after /effort.
+EFFORT_SET = re.compile(r"^(?:Set effort level to|Effort level set to) (low|medium|high|xhigh|max|auto)\b")
 MODEL_ID = re.compile(r"^(?:claude-)?(?:(\d+)-(\d+)-)?([a-z]+)(?:-(\d+))?(?:-(\d{1,2}))?(?:-\d{8})?(?:\[.*\])?$")
 LIVE_RULE = re.compile(r"^\s*─{10,}")
 # One symbol, then words ending in an ellipsis: "✽ Moseying… (12m 13s · ↓ 8.8k tokens)".
@@ -536,6 +539,7 @@ class Transcript:
         self.title = self.prompt = self.text = self.model = self.branch = ""
         self.model_at = 0  # When the model was last seen, to compare with the status line's.
         self.resume_model = None  # The model alias the user last picked with /model ("" for the default), for Resume.
+        self.effort = ""  # The effort level of the latest reply.
         self.context = 0
         self.actions = collections.deque(maxlen=8)
         self.edits = {}  # Tool call id -> (tool, input) for file edits not yet carried out.
@@ -598,6 +602,7 @@ class Transcript:
             self.entrypoint = str(entry["entrypoint"])
         kind = entry.get("type")
         if kind in ("user", "system") and not entry.get("isSidechain") and not self.is_subagent:
+            self.effort = effort_change_in(entry) or self.effort
             change = model_change_in(entry)
             if change:
                 self.model, self.model_at = change[1], entry_time(entry) or time.time()
@@ -634,6 +639,8 @@ class Transcript:
             blocks = content if isinstance(content, list) else []
             self._note_outcome(entry, kind, content, blocks)
             if kind == "assistant":
+                if isinstance(entry.get("effort"), str):
+                    self.effort = clean(entry["effort"])[:20]
                 self._ingest_assistant(message, blocks, entry.get("timestamp"))
             else:
                 self._note_task_ends(content)
@@ -1605,11 +1612,13 @@ class Monitor:
             path = transcript.path if transcript else None
         if not session:
             return None
+        state = next((s for s in (self.cached or {}).get("sessions", []) if s["id"] == session_id), {})
         if session.get("provider") == "local":
-            return local_commands(session.get("cwd") or "", (bullpen_local.meta(session_id) or {}).get("model", ""))
+            listed = local_commands(session.get("cwd") or "", (bullpen_local.meta(session_id) or {}).get("model", ""))
+            return with_current(listed, *local_current(session_id, state))
         if session.get("provider") == "copilot":
             found = {c["name"]: c for c in [*copilot_commands(), *copilot_skills(session.get("cwd") or "")]}  # Skills after commands: what is typed runs the later one.
-            return sorted(found.values(), key=lambda c: c["name"])
+            return with_current(sorted(found.values(), key=lambda c: c["name"]), *self.copilot_current(session_id, state, transcript))
         skills = transcript_skills(path) if path else {}
         found = {name: {"name": name, "hint": hint, "description": text, "source": "built-in"} for name, hint, text in builtin_commands()}
         for name, text in skills.items():
@@ -1623,7 +1632,47 @@ class Monitor:
                 options = command_options(command["name"], command["hint"], session.get("cwd") or "")
                 if options:
                     command["options"] = options
-        return sorted(found.values(), key=lambda c: c["name"])
+        return with_current(sorted(found.values(), key=lambda c: c["name"]), *self.claude_current(session_id, state, transcript))
+
+    def claude_current(self, session_id, state, transcript):
+        """({command: what it is set to now}, {command: the option that is}) for a Claude Code session. Only what
+        Claude Code has said: nothing is guessed from its settings files, which a session may have left behind."""
+        saved = {}
+        if SESSION_ID.match(session_id):
+            saved = bullpen_tools.read_json(os.path.join(STATUS_DIR, session_id + ".json"), {})
+        now, picked = {}, {}
+        if state.get("model"):
+            now["model"] = state["model"]
+            alias = transcript.resume_model if transcript and transcript.resume_model is not None else None
+            if alias is None:
+                alias = self.chosen_models.get(session_id) or model_alias(state.get("modelNow", ""))
+            picked["model"] = "default" if alias == "" else alias
+        effort = saved.get("effort") or getattr(transcript, "effort", "")
+        for name, value in (("effort", effort), ("output-style", saved.get("style"))):
+            if isinstance(value, str) and value:
+                now[name] = picked[name] = clean(value)[:60]
+        if isinstance(saved.get("fast"), bool):
+            now["fast"] = picked["fast"] = "on" if saved["fast"] else "off"
+        if state.get("name"):
+            now["rename"] = state["name"]
+        mode = getattr(transcript, "permission_mode", "")
+        if mode:
+            now["plan"] = "on" if mode == "plan" else "off"
+        return now, picked
+
+    def copilot_current(self, session_id, state, transcript):
+        """The same for a Copilot session."""
+        now = {}
+        if state.get("model"):
+            now["model"] = state["model"]
+        if state.get("name"):
+            now["rename"] = state["name"]
+        footer = (self.copilot_modes.get(session_id) or (0, None))[1]  # Only a hosted session's screen says.
+        if footer:
+            now["allow-all"] = "on" if footer["approval"] == "allow-all" else "off"
+            now["autopilot"] = "on" if footer["run"] == "autopilot" else "off"
+            now["plan"] = "on" if footer["run"] == "plan" else "off"
+        return now, dict(now)
 
     def history(self, session_id, limit=HISTORY_LIMIT, since=None):
         """Conversation for a live session, or just {"unchanged"} if it matches revision `since`."""
@@ -1660,6 +1709,12 @@ class Monitor:
                         messages = messages[:place]
                 messages = messages[-limit:]
                 changes = with_git_changes(reader.changes(), git_state)
+                if not git_state:  # All the session changed, as there's no git to say what's waiting to be kept.
+                    cwd = next((x.get("cwd", "") for x in self.sessions if x["sessionId"] == session_id), "")
+                    work = reader_work(reader)
+                    latest = max(reversed(reader.edit_log), key=lambda item: item[0] or 0, default=(0, {}))[1]
+                    changes = {**changes, "files": work_shown(work, cwd), "total": len(work), "whole": True,
+                               "latestPath": latest.get("filePath", "")}
                 return {
                     "rev": revision,
                     "messages": messages,
@@ -3772,6 +3827,16 @@ def resume_model_flag(model):
     return [f"--model={model}"] if model and base in NEW_SESSION_MODELS else []
 
 
+def effort_change_in(entry):
+    """The effort level a transcript entry says /effort set, or "". """
+    content = entry.get("content") if entry.get("type") == "system" else (entry.get("message") or {}).get("content")
+    if not isinstance(content, str) or len(content) > 2000:
+        return ""
+    output = COMMAND_OUTPUT.search(content)
+    found = EFFORT_SET.match(ANSI_CODES.sub("", output.group(1)).strip()) if output else None
+    return found.group(1) if found else ""
+
+
 def model_change_in(entry):
     """model_change() for a transcript entry: /model's output (a user or system entry) or a system notice."""
     content = entry.get("content") if entry.get("type") == "system" else (entry.get("message") or {}).get("content")
@@ -3826,6 +3891,37 @@ def readable_input(value):
         else:
             parts.append(f"{key}: {json.dumps(item, indent=1, ensure_ascii=False)}")
     return "\n\n".join(parts)
+
+
+def user_images(entry):
+    """The picture blocks of a user's message, or of one queued while Claude was working."""
+    content = (entry.get("attachment") or {}).get("prompt") or (entry.get("message") or {}).get("content")
+    return [b for b in content if isinstance(b, dict) and b.get("type") == "image"] if isinstance(content, list) else []
+
+
+def image_data(block):
+    """(media type, bytes) of a transcript image block, or None if it isn't a picture the page takes."""
+    source = block.get("source") or {}
+    if source.get("type") != "base64" or source.get("media_type") not in IMAGE_TYPES:
+        return None
+    try:
+        return source["media_type"], base64.b64decode(source.get("data", ""), validate=True)
+    except (ValueError, TypeError):
+        return None
+
+
+def upload_matching(block):
+    """The name of the upload holding exactly this picture, or None."""
+    found = image_data(block)
+    if not found:
+        return None
+    with contextlib.suppress(OSError):
+        for item in os.scandir(uploads_dir()):
+            if UPLOAD_NAME.match(item.name) and item.stat().st_size == len(found[1]):
+                with open(item.path, "rb") as handle:
+                    if handle.read() == found[1]:
+                        return item.name
+    return None
 
 
 def tool_result_parts(content):
@@ -4115,6 +4211,210 @@ def git_changes(state):
     return shown
 
 
+def plain_lines(data):
+    return data.decode("utf-8", "replace").replace("\r\n", "\n").split("\n")
+
+
+def unapply(lines, result):
+    """A file's lines as they were before one recorded edit, or None if the edit can't be found in them again."""
+    lines = list(lines)
+    for hunk in sorted(result.get("structuredPatch") or [], key=lambda h: h.get("newStart") or 0, reverse=True):
+        made = [str(line) for line in hunk.get("lines") or []]
+        # A record cut short (very long hunks and lines are) would put back less than was there.
+        if len(made) >= 400 or any(len(line) >= 500 for line in made):
+            return None
+        new = [line[1:].rstrip("\r") for line in made if line[:1] in (" ", "+")]
+        old = [line[1:].rstrip("\r") for line in made if line[:1] in (" ", "-")]
+        start = hunk.get("newStart") or 0
+        if not new:  # Only lines taken out, with nothing around them to place them by.
+            if result.get("foundLater") or start > len(lines):
+                return None
+            lines[start:start] = old
+            continue
+        places = [at for at in range(len(lines) - len(new) + 1) if lines[at:at + len(new)] == new]
+        if not places:
+            return None
+        at = min(places, key=lambda place: abs(place - (start - 1)))
+        lines[at:at + len(new)] = old
+    return lines
+
+
+def file_before(path, edits, now, first):
+    """(whether it's known, the file's lines before the session's first edit of it, or None if there was no file).
+    edits: its (when, edit) in order. first: (when, bytes) of a kept copy, or None."""
+    if first and first[0] <= (edits[0][0] or 0) + 1:  # A copy taken after an edit isn't the original.
+        return True, None if first[1] is None else plain_lines(first[1])
+    earliest = edits[0][1]
+    if earliest.get("type") == "create":
+        return True, None
+    if isinstance(earliest.get("originalFile"), str):
+        return True, plain_lines(earliest["originalFile"].encode("utf-8"))
+    lines = None if now is None else plain_lines(now)
+    for _, result in reversed(edits):
+        if result.get("type") == "create":
+            return True, None
+        lines = None if lines is None else unapply(lines, result)
+    return lines is not None, lines
+
+
+def session_work(log, first=None):
+    """What a session's edits add up to, file by file, for reviewing it where there's no git. Each file is compared
+    with how it was before the session first edited it, or, where that can't be told, its edits are listed as made.
+    log: (when, edit) as note_file_change takes them. Changes made by shell commands aren't in it."""
+    edits = {}
+    for when, result in sorted(log, key=lambda item: item[0] or 0):
+        if isinstance(result, dict) and result.get("filePath"):
+            edits.setdefault(result["filePath"], []).append((when, result))
+    files = []
+    for path, made in edits.items():
+        now, note = None, ""
+        try:
+            with open(path, "rb") as handle:
+                now = handle.read(MAX_NEW_FILE_BYTES + 1)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            note = "It couldn't be read."
+        if now is not None and b"\0" in now:
+            note = "A binary file."
+        elif now is not None and len(now) > MAX_NEW_FILE_BYTES:
+            note = "Too big to show."
+        change = {"path": path, "created": False, "added": 0, "removed": 0, "hunks": [], "omittedLines": 0,
+                  "note": note, "exact": True}
+        if note:
+            files.append(change)
+            continue
+        known, before = file_before(path, made, now, (first or {}).get(path))
+        if known:
+            after = None if now is None else plain_lines(now)
+            if before == after:
+                continue  # Put back as it was, or made and removed again.
+            change["created"] = before is None
+            if now is None:
+                change["status"] = "deleted"
+            hunks = []
+            for line in list(difflib.unified_diff(before or [], after or [], lineterm="", n=3))[2:]:
+                place = re.match(r"@@ -(\d+)(?:,\d+)? \+(\d+)", line)
+                if place:
+                    hunks.append({"oldStart": int(place.group(1)), "newStart": int(place.group(2)), "lines": []})
+                elif hunks:
+                    hunks[-1]["lines"].append(line)
+        else:
+            hunks = [{"oldStart": h.get("oldStart"), "newStart": h.get("newStart"), "lines": [str(x) for x in h.get("lines") or []]}
+                     for _, result in made for h in result.get("structuredPatch") or []]
+            change.update(exact=False, note="Its edits as they were made, one after another: how the file was "
+                                            "before them couldn't be worked out, so line numbers are rough.")
+        for hunk in hunks:
+            change["added"] += sum(line.startswith("+") for line in hunk["lines"])
+            change["removed"] += sum(line.startswith("-") for line in hunk["lines"])
+        change["hunks"] = hunks
+        files.append(change)
+    return files
+
+
+def work_shown(files, cwd):
+    """session_work's files as the Files changed tab takes them: newest first, and cut down as git's are, since a long
+    session can have changed hundreds of files and the page is sent the list again with each new event."""
+    def modified(change):
+        try:
+            return os.stat(change["path"]).st_mtime_ns
+        except OSError:
+            return 0
+
+    shown, room = [], MAX_ALL_DIFF_LINES
+    for change in sorted(files, key=modified, reverse=True)[:MAX_GIT_FILES]:
+        most, hunks, omitted = min(MAX_DIFF_LINES_PER_FILE, room), [], 0
+        for hunk in change["hunks"]:
+            kept = [HISTORY_CONTROL_CHARS.sub(" ", line)[:500] for line in hunk["lines"][:max(0, most)]]
+            omitted += len(hunk["lines"]) - len(kept)
+            if kept:
+                hunks.append({**hunk, "lines": kept})
+            most -= len(kept)
+            room -= len(kept)
+        shown.append({**change, "hunks": hunks, "omittedLines": omitted, "name": under(change["path"], cwd) or change["path"]})
+    return shown
+
+
+def reader_work(reader):
+    """session_work for a history reader's session, kept until the session or its files change."""
+    log = reader.edit_log + reader.subagent_edits()
+
+    def stamp(path):
+        try:
+            found = os.stat(path)
+            return found.st_mtime_ns, found.st_size
+        except OSError:
+            return None
+
+    key = (len(log), tuple(stamp(path) for path in sorted({r.get("filePath", "") for _, r in log if isinstance(r, dict)})))
+    if not reader.work or reader.work[0] != key:
+        first = (bullpen_local.first_copies(os.path.dirname(reader.path))
+                 if isinstance(reader, LocalHistoryReader) else {})
+        reader.work = key, session_work(log, first)
+    return reader.work[1]
+
+
+def under(path, folder):
+    """path as named from folder, or "" if it isn't inside it."""
+    real, top = os.path.realpath(path), os.path.realpath(folder)
+    return os.path.relpath(real, top).replace("\\", "/") if folder and real.startswith(top + os.sep) else ""
+
+
+def work_as_text(files, cwd):
+    """(the changes as review_changes gives them, the files in them, the files left out). Only what is in the session's
+    folder and isn't hidden is sent, as with git: edits elsewhere can be to settings that hold keys."""
+    parts, names, left = [], [], []
+    for change in files:
+        name = under(change["path"], cwd)
+        if not name or any(part.startswith(".") for part in name.split("/")):
+            left.append(change["path"])
+            continue
+        if change["note"] and change["exact"]:
+            left.append(f"{name} ({change['note'].rstrip('.').lower()})")
+            continue
+        lines = [line for hunk in change["hunks"] for line in [f"@@ line {hunk['newStart']} @@", *hunk["lines"]]]
+        if change["created"] and change["exact"]:
+            body = "\n".join(line[1:] for hunk in change["hunks"] for line in hunk["lines"])
+            parts.append(f"\n=== New file {name} ===\n{body}\n")
+        else:
+            gone = change.get("status") == "deleted"
+            head = f"diff --git a/{name} b/{name}\n--- a/{name}\n+++ {'/dev/null' if gone else 'b/' + name}\n"
+            parts.append(head + (f"({change['note']})\n" if change["note"] else "") + "\n".join(lines) + "\n")
+        names.append(name)
+    return "".join(parts), names, left
+
+
+NO_GIT_NOTE = ("This project isn't in git. What follows is only what the session changed with its edit tools, over the "
+               "whole session: changes made by shell commands aren't shown, and there's no branch to compare with.\n\n")
+def left_out_note(left):
+    """Said to the reviewer. Only a count: the paths are of files it isn't given, some outside the folder."""
+    return (f"{len(left)} changed file{'s weren' if len(left) > 1 else ' wasn'}'t sent (outside this folder, hidden, binary "
+            "or too big).\n\n") if left else ""
+
+
+NO_GIT_SCOPE = "No git here: what this session changed with its edit tools (not what shell commands changed)"
+
+
+def review_work(monitor, session, base):
+    """(changes as text, files, why there are none, None, "") from git. Without git, the last two are the files of the
+    session's own edits, which are then all a reviewer is given, and what to tell it about them."""
+    cwd = session.get("cwd", "")
+    if git(cwd, "rev-parse", "--show-toplevel")[0]:
+        return (*review_changes(cwd, base), None, "")
+    with monitor.lock:
+        transcript = monitor.transcripts.get(session["id"])
+    path = transcript.path if transcript else None
+    if not path:
+        return "", [], "This session has no record of changes yet.", [], NO_GIT_NOTE
+    kinds = {"copilot": CopilotHistoryReader, "local": LocalHistoryReader}
+    reader = kinds.get(getattr(transcript, "provider", "claude"), HistoryReader)(path)
+    reader.poll()
+    diff, files, left = work_as_text(reader_work(reader), cwd)
+    problem = "" if files else ("This isn't a git project, and the session's edit tools haven't changed any file in this "
+                                "folder that can be sent. Changes made by shell commands aren't tracked.")
+    return diff, files, problem, files, NO_GIT_NOTE + left_out_note(left)
+
+
 def with_git_changes(changes, state):
     """What the Files changed tab lists: everything git sees as uncommitted, newest first, then the session's own edits
     that git doesn't (ignored, outside the project, or committed since). Without git, the session's last turn."""
@@ -4148,7 +4448,11 @@ class HistoryReader:
         self.is_subagent = is_subagent
         self.offset = 0
         self.messages = []
+        self.edit_log = []  # (when, the edit) for every file edit of the session: rewinds and /clear leave the files changed.
+        self.work = None  # (what it was worked out from, session_work's answer).
+        self.agent_edits = {}  # A subagent's log -> (its size, the edits in it).
         self.tools = {}
+        self.sent_at = {}  # A picture only the transcript has -> where its message is.
         self.task_noticed = set()  # Background task notifications already shown.
         self.agents_noticed = set()  # Messages from agents already shown.
         self.seen = set()
@@ -4354,7 +4658,11 @@ class HistoryReader:
             if attachment.get("type") == "queued_command" and str(attachment.get("prompt", "")).strip():
                 origin = attachment.get("origin") if isinstance(attachment.get("origin"), dict) else {}
                 if origin.get("kind", "human") == "human":
+                    said = len(self.messages)
                     self._human_message(attachment["prompt"], entry)
+                    if isinstance(attachment["prompt"], list) and len(self.messages) > said:
+                        for number, block in enumerate(user_images(entry)):
+                            self._user_picture(position, number, upload_matching(block))
                 elif origin.get("kind") == "peer" and self._agent_messages(attachment["prompt"]):
                     pass
                 elif "<task-notification>" in str(attachment["prompt"]):
@@ -4422,6 +4730,7 @@ class HistoryReader:
                 self.marks = {r: at for r, at in self.marks.items() if at < place}
                 self.branches = {p: at for p, at in self.branches.items() if at < place}
             self.entry_start = len(self.messages)
+        pictures = 0
         for block in blocks:
             if not isinstance(block, dict):
                 continue
@@ -4444,11 +4753,20 @@ class HistoryReader:
             elif block_kind == "thinking" and str(block.get("thinking", "")).strip():
                 self.add({"role": "thinking", "text": history_text(block["thinking"], HISTORY_TEXT)})
             elif block_kind == "image" and kind == "user":
-                self.add({"role": "system", "text": "[An image was attached here]"})
+                self._user_picture(position, pictures)
+                pictures += 1
             elif block_kind == "tool_use":
                 self._ingest_tool_use(block, position)
             elif block_kind == "tool_result" and block.get("tool_use_id") in self.tools:
                 self._ingest_tool_result(block, entry, position)
+
+    def _user_picture(self, position, number, upload=None):
+        """A picture in one of the user's messages: the file sent from here where it's known, else the one the
+        transcript holds, such as a picture pasted into the terminal."""
+        shown = {"picture": upload} if upload else {"sent": f"sent-{position}", "number": number}
+        if not upload:
+            self.sent_at[shown["sent"]] = position
+        self.add({"role": "system", "text": "[An image was attached here]", **shown})
 
     def _note_image_source(self, entry):
         """Claude Code follows an attached picture with where it came from. One sent from this app can be shown."""
@@ -4459,9 +4777,16 @@ class HistoryReader:
             if not match or os.path.dirname(match.group(1)) != uploads_dir():
                 continue
             name = os.path.basename(match.group(1))
-            note = next((m for m in reversed(self.messages) if m.get("picture") is None and m["text"] == "[An image was attached here]"), None)
+            note = None
+            for message in reversed(self.messages):
+                if message["text"] != "[An image was attached here]":
+                    break
+                if message.get("picture") is None:
+                    note = message
             if note is not None and UPLOAD_NAME.match(name):
                 note["picture"] = name
+                note.pop("sent", None)
+                note.pop("number", None)
 
     def _stated_reason(self):
         """What Claude said just before starting a subagent, unless other work came between."""
@@ -4522,6 +4847,7 @@ class HistoryReader:
         note_file_change(self.turn["files"], entry.get("toolUseResult"))
         diff = edit_diff(entry.get("toolUseResult"))
         if diff:
+            self.edit_log.append((entry_time(entry), entry["toolUseResult"]))
             message.update(diff=diff, more=len(text) > HISTORY_TOOL_TEXT or bool(images) or diff["omittedLines"] > 0)
 
     def _command_run(self, text, entry):
@@ -4580,18 +4906,18 @@ class HistoryReader:
 
     def tool_image(self, tool_id, number):
         """(media type, bytes) of one picture a tool call returned, such as a photo Claude opened with Read, or None."""
+        if not 0 <= number < MAX_TOOL_IMAGES:
+            return None
+        if tool_id in self.sent_at:  # One of the user's own messages.
+            images = user_images(self._read_entry(self.sent_at[tool_id]))
+            return image_data(images[number]) if number < len(images) else None
         tool = self.tools.get(tool_id)
-        if not tool or tool["result_at"] is None or not 0 <= number < MAX_TOOL_IMAGES:
+        if not tool or tool["result_at"] is None:
             return None
         for block in (self._read_entry(tool["result_at"]).get("message") or {}).get("content") or []:
             if isinstance(block, dict) and block.get("tool_use_id") == tool_id:
                 images = tool_result_parts(block.get("content"))[1]
-                source = (images[number].get("source") or {}) if number < len(images) else {}
-                if source.get("type") == "base64" and source.get("media_type") in IMAGE_TYPES:
-                    try:
-                        return source["media_type"], base64.b64decode(source.get("data", ""), validate=True)
-                    except (ValueError, TypeError):
-                        return None
+                return image_data(images[number]) if number < len(images) else None
         return None
 
     def subagent_reader(self, agent_id):
@@ -4643,6 +4969,25 @@ class HistoryReader:
             with contextlib.suppress(OSError):
                 total += os.path.getsize(path)
         return total
+
+    def subagent_edits(self):
+        found = []
+        for path in self._subagent_paths():
+            with contextlib.suppress(OSError):
+                size = os.path.getsize(path)
+                if self.agent_edits.get(path, (None,))[0] != size:
+                    made = []
+                    with open(path, "rb") as handle:
+                        for line in handle:
+                            if b"structuredPatch" not in line:
+                                continue
+                            with contextlib.suppress(ValueError, AttributeError):
+                                entry = json.loads(line)
+                                if isinstance(entry.get("toolUseResult"), dict):
+                                    made.append((entry_time(entry), entry["toolUseResult"]))
+                    self.agent_edits[path] = size, made
+                found += self.agent_edits[path][1]
+        return found
 
     def _subagent_changes(self, files, since, until):
         """Add edits made by subagents between two times, since their transcripts are separate."""
@@ -5014,9 +5359,10 @@ def note_copilot_edit(files, name, arguments, cwd="", diff=""):
 
     The diff a finished call reports is used when there is one; else the change is worked out from its arguments."""
     if "diff --git" in str(diff):
-        for result in copilot_diff_results(diff):
+        made = copilot_diff_results(diff)
+        for result in made:
             note_file_change(files, result)
-        return
+        return made
     if isinstance(arguments, str) and name == "apply_patch":
         arguments = {"patch": arguments}
     if not isinstance(arguments, dict):
@@ -5040,6 +5386,7 @@ def note_copilot_edit(files, name, arguments, cwd="", diff=""):
                             "structuredPatch": [{"oldStart": line, "newStart": line, "lines": lines}] if lines else []})
     for result in results:
         note_file_change(files, result)
+    return results
 
 
 # A browser tool saves a screenshot to a file and Copilot records only a link to it, such as [Screenshot](./page.png).
@@ -5512,7 +5859,8 @@ class CopilotHistoryReader(HistoryReader):
         if tool["name"] in COPILOT_AGENT_TOOLS:
             self.results[data.get("toolCallId")] = text
         if data.get("success") is not False and (tool["name"] in COPILOT_EDIT_TOOLS or data.get("fileEdits")):
-            note_copilot_edit(self.turn["files"], tool["name"], tool["arguments"], self.cwd, result.get("detailedContent", ""))
+            made = note_copilot_edit(self.turn["files"], tool["name"], tool["arguments"], self.cwd, result.get("detailedContent", ""))
+            self.edit_log += [(self.entry_at, change) for change in made or []]
 
     def _agent_started(self, agent_id, data):
         if agent_id:
@@ -5762,6 +6110,7 @@ class LocalHistoryReader(HistoryReader):
             result = str(event.get("result", ""))
             if event.get("change"):
                 note_file_change(self.turn["files"], event["change"])
+                self.edit_log.append((self.entry_at, event["change"]))
                 self.changed_turn = self.turn
             tool["message"].update(pending=False, result=preview(result), error=bool(event.get("failed")),
                                    done=round(self.entry_at, 1), more=tool["message"]["more"] or len(result) > HISTORY_TOOL_TEXT)
@@ -6010,7 +6359,52 @@ def local_commands(cwd="", model=""):
                 for name, hint, text, options in listed]
     taken = {command["name"] for command in built_in}
     return built_in + [{"name": name, "hint": "", "description": skill["description"][:200], "source": "skill"}
-                       for name, skill in sorted(bullpen_tools.find_skills(cwd).items()) if cwd and name not in taken]
+                       for name, skill in sorted(bullpen_tools.find_skills(cwd).items()) if cwd and name not in taken and skill["local"]]
+
+
+def with_current(commands, now, picked):
+    """Add to each of Bullpen's or the program's own commands what it is set to, and mark the option that is.
+    A command of the user's, or a skill, may share a name and is left alone. now and picked are by command; an
+    entry of now that is a dictionary says what each of that command's options is set to."""
+    result = []
+    for command in commands:
+        name = command["name"]
+        if command["source"] == "built-in" and name in now:
+            value, options = now[name], command.get("options", [])
+            if isinstance(value, dict):
+                command = {**command, "options": [{**o, **({"now": value[o["value"]]} if o["value"] in value else {})}
+                                                  for o in options]}
+            else:
+                command = {**command, "current": str(value)[:200]}
+                if options:
+                    command["options"] = [{**o, **({"current": True} if o["value"] == picked.get(name) else {})}
+                                          for o in options]
+        result.append(command)
+    return result
+
+
+def local_current(session_id, state):
+    """What a local session's commands are set to, as with_current() takes it."""
+    about = bullpen_local.meta(session_id) or {}
+    agent = bullpen_local.agent_state(session_id) or {}
+    mode = agent.get("mode") or about.get("mode")
+    mode = mode if mode in bullpen_local.MODES else "auto"
+    web = "on" if bullpen_local.web_allowed() else "off"
+    values = bullpen_local.llama_values()
+    now = {"permissions": bullpen_local.MODES[mode], "plan": "on" if mode == "read" else "off",
+           "allow-all": "on" if mode == "all" else "off", "rounds": str(bullpen_local.tool_rounds()), "web": web,
+           "websearch": bullpen_local.search_url() or "off", "goal": about.get("goal") or "none",
+           "tests": about.get("tests") or "off",
+           "llama": {key: "auto" if value is None else str(value) for key, value in values.items()}}
+    picked = {"permissions": {"ask": "ask", "auto": "auto", "edits": "accept-edits", "read": "plan", "all": "allow-all"}[mode],
+              "web": web}
+    path = about.get("model", "")
+    if path:
+        now["model"] = bullpen_local.model_label(path)
+        picked["model"] = next((m["name"] for m in bullpen_local.find_models() if m["path"] == path), None)
+    if state.get("name"):
+        now["rename"] = state["name"]
+    return now, picked
 
 
 def gigabytes_text(size):
@@ -7539,17 +7933,20 @@ def allowed_checks(text):
     return commands, ""
 
 
-def copy_project(cwd, folder, link=False):
+def copy_project(cwd, folder, link=False, only=None):
     """Copy what git knows of the project (not ignored or hidden files, bar .gitignore) into folder. Returns "" or why not.
 
     link: for a reviewer that can only read. Each file is linked, not copied, which is many times quicker and takes no
     space, so a big project can be reviewed. Never when anything may write there: it would write to the project."""
-    found, top = git(cwd, "rev-parse", "--show-toplevel")
-    if not found:
-        return "This folder isn't in a git project."
-    top = os.path.realpath(top.strip())
-    listed, out = git(top, "ls-files", "-z", "--cached", "--others", "--exclude-standard")
-    names = [n for n in out.split("\0") if n] if listed else []
+    if only is not None:  # No git: just these, the files the session changed.
+        top, names = os.path.realpath(cwd), list(only)
+    else:
+        found, top = git(cwd, "rev-parse", "--show-toplevel")
+        if not found:
+            return "This folder isn't in a git project."
+        top = os.path.realpath(top.strip())
+        listed, out = git(top, "ls-files", "-z", "--cached", "--others", "--exclude-standard")
+        names = [n for n in out.split("\0") if n] if listed else []
     if len(names) > (LINK_FILES if link else COPY_FILES):
         return f"The project has too many files for the reviewer ({len(names):,})."
     files, total, checked = [], 0, {}
@@ -7646,9 +8043,10 @@ def run_reviewer(session_id, review, command, text):
     try:
         with contextlib.nullcontext(tempfile.mkdtemp(prefix=HELPER_FOLDER)) as folder:
             source, commands = review.pop("source", ""), review.get("commands", [])
+            only = review.pop("only", None)
             if source:
                 progress("Copying the project" if commands else "Preparing the project to be read")
-                problem = copy_project(source, folder, link=not commands)
+                problem = copy_project(source, folder, link=not commands, only=only)
                 if problem:
                     raise OSError(problem)
             if command is None and source:
@@ -7722,13 +8120,15 @@ def start_review(monitor, request, answering=None):
         commands, rules = copilot_checks(commands)
     earlier = [r for r in session_reviews(session_id) if r["state"] == "done"]
     base = review_from(session.get("cwd", ""), earlier)
-    diff, files, problem = review_changes(session.get("cwd", ""), base)
+    diff, files, problem, only, note = review_work(monitor, session, base)
+    if only is not None and commands:
+        return False, "Without git only the changed files are copied, so commands can't be run on them. Clear them."
     if problem and not answering:
         return False, problem
     diff = diff or "(No changes to show.)"
     before = (reply_to_review_text(*answering, review_room(reviewer) // 2) if answering
               else earlier_reviews_text(earlier, review_room(reviewer) // 3))
-    layout = project_layout(session.get("cwd", ""))
+    layout = project_layout(session.get("cwd", "")) if only is None else note
     before = layout + before
     shown, left = fit_changes(diff, max(4000, review_room(reviewer) - len(before)))
     cut = ("\n\n(Too long to show here, so these files' changes are left out: " + ", ".join(left)[:3000] + ".)") if left else ""
@@ -7741,6 +8141,8 @@ def start_review(monitor, request, answering=None):
     review["left"] = left[:100]
     if look:
         review.update(look=True, commands=commands, source=session["cwd"], skipped=[c for c in listed if c not in commands])
+        if only is not None:
+            review["only"] = only
         if not answering:
             save_checks(session["cwd"], listed)
     if answering:
@@ -12746,6 +13148,7 @@ button.deny{color:var(--bad)}
 .cmd b{font-weight:700}.cmd .cmdhint{color:var(--dim);font-size:12px}
 .cmd .cmddesc{color:var(--dim);font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
 .cmd .cmdsrc{grid-column:1/-1;color:var(--dim);font-size:11px}
+.cmd .cmdnow{grid-column:1/-1;font-size:12px;overflow-wrap:anywhere}
 @media(max-width:600px){.cmd{grid-template-columns:auto minmax(0,1fr)}.cmd .cmddesc{grid-column:1/-1;white-space:normal}}
 #queue{display:grid;gap:6px;max-height:30vh;overflow:auto}
 #queueTitle{color:var(--dim);font-size:12px}
@@ -15214,11 +15617,13 @@ function renderChanges(c){
  changedCount=n;layoutPreview();
  const keep=box.scrollTop;
  box.replaceChildren();
- el('h3','',box,!n?(git?'Nothing uncommitted':'No files changed yet'):n+' file'+(n>1?'s':'')+(git?' changed':' changed in the last turn'));
+ const whole=c&&c.whole;
+ el('h3','',box,!n?(git?'Nothing uncommitted':'No files changed yet'):n+' file'+(n>1?'s':'')+(git?' changed':whole?' changed in this session':' changed in the last turn'));
+ if(whole&&n)el('div','note',box,'No git here, so this is what the session’s edit tools changed, start to finish. What shell commands changed isn’t listed.');
  if(git&&n)el('div','note',box,'Everything git sees as uncommitted or untracked, newest first. It can include earlier turns, other sessions and your own edits.');
- if(c&&!git&&c.latest===false)el('div','turnnote',box,'The latest turn hasn’t changed any files, so this is the turn before it.');
- if(c&&!git&&c.prompt)el('div','turnprompt',box,'Turn started with: '+c.prompt);
- if(c&&!git&&c.shell)el('div','note',box,c.shell+' shell command'+(c.shell>1?'s':'')+' also ran in this turn. Any files they changed aren’t listed.');
+ if(c&&!git&&!whole&&c.latest===false)el('div','turnnote',box,'The latest turn hasn’t changed any files, so this is the turn before it.');
+ if(c&&!git&&!whole&&c.prompt)el('div','turnprompt',box,'Turn started with: '+c.prompt);
+ if(c&&!git&&!whole&&c.shell)el('div','note',box,c.shell+' shell command'+(c.shell>1?'s':'')+' also ran in this turn. Any files they changed aren’t listed.');
  for(const f of c?c.files:[]){
   const d=el('details','fchange',box);d.dataset.path=f.path;
   // Only the file changed last starts open.
@@ -15471,6 +15876,7 @@ for(const [id,text] of [['histAllow','/allow-all'],['histAuto','/autopilot']])$(
 $('replyForm').addEventListener('submit',async e=>{
  e.preventDefault();
  const text=$('replyText').value,images=pendingImages.map(p=>p.name),pasted=pastedTexts.filter(p=>text.includes(p));
+ typingCommand=false;  // Sending empties the box without an input event.
  if(imagesLoading){$('replyErr').textContent='Still adding a file. Send again in a moment.';return}
  if(answerFor){
   if(images.length){$('replyErr').textContent='Files can\u2019t go with an answer. Answer first, then send them.';return}
@@ -15811,42 +16217,45 @@ async function loadCommands(){
  if(!id)return;
  try{
   const r=await fetch('/api/commands?id='+encodeURIComponent(id),{cache:'no-store'});
-  if(r.ok&&id===histSession){commandList=(await r.json()).commands;commandsFor=id;showCommands()}
+  if(r.ok&&id===histSession){commandList=(await r.json()).commands;commandsFor=id;if(document.activeElement===$('replyText'))showCommands()}
  }catch(e){}
 }
 function closeCommands(){commandMatches=[];$('cmdList').hidden=true;$('replyText').removeAttribute('aria-activedescendant')}
-// After a command and a space, the values its argument can take, such as /model's models.
+// After a command and a space: the values its argument can take, such as /model's models, or else what the
+// command is set to now.
 function argumentMatches(){
- const m=/^\/([\w.:-]+) (\S*)$/.exec($('replyText').value);
- if(!m||commandsFor!==histSession)return null;
+ const m=/^\/([\w.:-]+) ([^\n]*)$/.exec($('replyText').value);
+ if(!m||commandsFor!==histSession)return [];
  const c=commandList.find(c=>c.name.toLowerCase()===m[1].toLowerCase());
- if(!c||!c.options||!c.options.length)return null;
- const q=m[2].toLowerCase(),rank=o=>{const v=o.value.toLowerCase();return v.startsWith(q)?0:v.includes(q)||o.description.toLowerCase().includes(q)?1:2};
- const found=c.options.filter(o=>rank(o)<2).sort((a,b)=>rank(a)-rank(b));
- if(!found.length||(found.length===1&&found[0].value.toLowerCase()===q))return [];
- return found.map(o=>({arg:true,command:c.name,name:o.value,hint:'',description:o.description,source:'built-in'}));
+ if(!c)return [];
+ const typed=m[2].toLowerCase(),options=c.options||[];
+ if(!typed.includes(' ')){
+  const rank=o=>{const v=o.value.toLowerCase();return v.startsWith(typed)?0:v.includes(typed)||o.description.toLowerCase().includes(typed)?1:2};
+  const found=options.filter(o=>rank(o)<2).sort((a,b)=>rank(a)-rank(b));
+  if(found.length)return found.map(o=>({arg:true,command:c.name,name:o.value,hint:'',description:o.description,now:o.now,current:o.current,source:'built-in'}));
+ }
+ // Nothing to pick: only to be read. A setting of its own, such as /llama temperature, shows that one.
+ const one=options.find(o=>o.value.toLowerCase()===typed.split(' ')[0]&&o.now!==undefined);
+ if(one)return [{info:true,name:c.name+' '+one.value,hint:'',description:one.description,now:one.now,source:'built-in'}];
+ return c.current?[{info:true,name:c.name,hint:c.hint,description:c.description,now:c.current,source:c.source}]:[];
 }
 function showCommands(){
- const args=argumentMatches();
- if(args){
-  if(!args.length){closeCommands();return}
-  commandMatches=args;
-  return drawCommands();
- }
  const m=/^\/([\w.:-]*)$/.exec($('replyText').value);
- if(!m||commandsFor!==histSession){closeCommands();return}
- const q=m[1].toLowerCase();
- // Names starting with what's typed come first, then names containing it, then descriptions.
- const rank=c=>{const n=c.name.toLowerCase();return n.startsWith(q)?0:n.includes(q)?1:c.description.toLowerCase().includes(q)?2:3};
- commandMatches=commandList.filter(c=>rank(c)<3).sort((a,b)=>rank(a)-rank(b)||a.name.localeCompare(b.name));
- if(!commandMatches.length||(commandMatches.length===1&&commandMatches[0].name.toLowerCase()===q)){closeCommands();return}
+ if(m&&commandsFor===histSession){
+  const q=m[1].toLowerCase();
+  // Names starting with what's typed come first, then names containing it, then descriptions.
+  const rank=c=>{const n=c.name.toLowerCase();return n===q?-1:n.startsWith(q)?0:n.includes(q)?1:c.description.toLowerCase().includes(q)?2:3};
+  commandMatches=commandList.filter(c=>rank(c)<3).sort((a,b)=>rank(a)-rank(b)||a.name.localeCompare(b.name)).map(c=>({...c,now:c.current,current:false}));
+ }else commandMatches=argumentMatches();
+ if(!commandMatches.length){closeCommands();return}
  drawCommands();
 }
 function drawCommands(){
  commandPick=Math.min(commandPick,commandMatches.length-1);
  $('cmdList').replaceChildren(...commandMatches.map((c,i)=>{
-  const b=el('button','cmd');b.type='button';b.id='cmd-'+i;b.setAttribute('role','option');b.setAttribute('aria-selected',String(i===commandPick));
+  const b=el('button','cmd');b.type='button';b.id='cmd-'+i;b.setAttribute('role','option');b.setAttribute('aria-selected',String(!c.info&&i===commandPick));
   el('b','',b,c.arg?c.name:'/'+c.name);el('span','cmdhint',b,c.arg?'/'+c.command:c.hint);el('span','cmddesc',b,c.description);
+  if(c.current||c.now!==undefined)el('span','cmdnow',b,c.current?'\u2713 current':'Now: '+c.now);
   if(c.source!=='built-in')el('span','cmdsrc',b,c.source);
   b.title=c.description;
   // Keep focus in the reply box, so typing carries on.
@@ -15855,20 +16264,32 @@ function drawCommands(){
   return b;
  }));
  $('cmdList').hidden=false;
+ if(commandMatches[0].info){$('replyText').removeAttribute('aria-activedescendant');return}
  $('replyText').setAttribute('aria-activedescendant','cmd-'+commandPick);
  $('cmd-'+commandPick).scrollIntoView({block:'nearest'});
 }
 function pickCommand(i){
- const c=commandMatches[i];if(!c)return;
- const t=$('replyText');t.value=c.arg?'/'+c.command+' '+c.name:'/'+c.name+' ';t.focus();t.setSelectionRange(t.value.length,t.value.length);
- closeCommands();
- if(!c.arg)showCommands();  // A command whose argument has set values offers them straight away.
+ const c=commandMatches[i];if(!c||c.info)return;
+ const t=$('replyText');t.value=completion(c);t.focus();t.setSelectionRange(t.value.length,t.value.length);
+ commandPick=0;
+ showCommands();  // A command offers its argument's values straight away, and either shows what it is set to.
 }
-$('replyText').addEventListener('input',()=>{commandPick=0;showCommands()});
+const completion=c=>c.arg?'/'+c.command+' '+c.name:'/'+c.name+' ';
+let typingCommand=false;
+$('replyText').addEventListener('input',()=>{
+ commandPick=0;
+ // Read again as each command is begun, as the last one may have changed a setting.
+ const command=$('replyText').value.startsWith('/');
+ if(command&&!typingCommand)loadCommands();
+ typingCommand=command;
+ showCommands();
+});
 $('replyText').addEventListener('focus',()=>{if(commandsFor!==histSession)loadCommands();else showCommands()});
 $('replyText').addEventListener('blur',closeCommands);
 $('replyText').addEventListener('keydown',e=>{
- if(commandMatches.length&&!$('cmdList').hidden&&!e.isComposing){
+ const open=commandMatches.length&&!$('cmdList').hidden&&!e.isComposing;
+ if(open&&e.key==='Escape'){e.preventDefault();e.stopPropagation();closeCommands();return}
+ if(open&&!commandMatches[0].info){
   if(e.key==='ArrowDown'||e.key==='ArrowUp'){
    e.preventDefault();commandPick=(commandPick+(e.key==='ArrowDown'?1:-1)+commandMatches.length)%commandMatches.length;showCommands();return;
   }
@@ -15880,8 +16301,8 @@ $('replyText').addEventListener('keydown',e=>{
   // Enter completes only what the typing is the start of, or what was moved to with the arrows.
   const word=/^[\w:.-]+$/.test(typed),pick=commandMatches[commandPick];
   const completes=commandPick>0||!word||(pick&&String(pick.name).toLowerCase().startsWith(typed));
-  if(e.key==='Tab'||(e.key==='Enter'&&!e.shiftKey&&!whole&&completes)){e.preventDefault();pickCommand(commandPick);return}
-  if(e.key==='Escape'){e.preventDefault();e.stopPropagation();closeCommands();return}
+  // Tab moves on as usual once there is nothing left to complete.
+  if((e.key==='Tab'&&completion(pick)!==$('replyText').value)||(e.key==='Enter'&&!e.shiftKey&&(!whole||commandPick>0)&&completes)){e.preventDefault();pickCommand(commandPick);return}
  }
  if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing){e.preventDefault();closeCommands();$('replyForm').requestSubmit()}
 });
@@ -17013,14 +17434,14 @@ def run_web(monitor, port, open_browser, app_browser_command=None, browser_pid=N
                     pass  # The page moved on to a newer frame.
             elif parts.path == "/api/review":
                 session = listed_session(monitor, query.get("id", [""])[0])
-                diff, files, problem = (review_changes(session.get("cwd", ""), review_from(session.get("cwd", ""), session_reviews(session["id"])))
-                                        if session else ("", [], "That session is gone."))
+                diff, files, problem, only, _ = (review_work(monitor, session, review_from(session.get("cwd", ""), session_reviews(session["id"])))
+                                              if session else ("", [], "That session is gone.", None, ""))
                 tests = (bullpen_local.meta(session["id"]) or {}).get("tests", "") if session and session.get("provider") == "local" else ""
-                scope = (review_scope(session.get("cwd", ""), review_from(session.get("cwd", ""), session_reviews(session["id"])))
-                         if session and not problem else "")
+                scope = ("" if not session or problem else NO_GIT_SCOPE if only is not None
+                         else review_scope(session.get("cwd", ""), review_from(session.get("cwd", ""), session_reviews(session["id"]))))
                 self.send_json(200, {"files": files[:200], "problem": problem, "scope": scope, "copilotModels": copilot_choices(),
                                      "checks": ((lambda kept: detected_checks(session.get("cwd", ""), tests) if kept is None else kept)
-                                                (saved_checks(session.get("cwd", ""))) if session else []),
+                                                (saved_checks(session.get("cwd", ""))) if session and only is None else []),
                                      "leftOut": {r: fit_changes(diff, review_room(r))[1][:100] for r in REVIEWERS},
                                      "localModels": [{"name": f["name"], "path": f["path"]} for f in bullpen_local.find_models()]})
             elif parts.path == "/api/pr":
@@ -17542,6 +17963,9 @@ def run_setup(verbose=True):
         say("Claude Code is already set up for this app.")
     if install_adopt_skill():
         say(f"Added the /to-app skill ({ADOPT_SKILL}).")
+    written = install_core_skills()
+    if written:
+        say(f"Added Bullpen's skills: {', '.join(written)}.")
     if not WINDOWS and not FROZEN:
         say_menu = install_menu_entry()
         if say_menu:
@@ -17619,6 +18043,110 @@ def install_adopt_skill():
     os.makedirs(os.path.dirname(ADOPT_SKILL), exist_ok=True)
     write_json_file_text(ADOPT_SKILL, text)
     return True
+
+
+# Its wording must never change: installed copies would look like the user's own, and stop being updated.
+CORE_SKILL_MARK = "<!-- built into Bullpen, which keeps this file up to date: remove this line to keep your own changes -->"
+
+
+def core_skills():
+    """{name: text} of the skills every install gets, for Claude Code, Copilot and local models alike."""
+    program = own_command_line()
+    return {"shared-memory": f"""---
+name: shared-memory
+description: Notes shared by every AI session on this computer (Claude Code, Copilot and local models). Use at the start of work in a project to read them, and when the user asks you to remember something or you learn a lasting fact that a later session would need.
+bullpen-local: skip
+---
+{CORE_SKILL_MARK}
+These notes are as well as any memory you keep yourself: what the user wants remembered goes here too, so that the other agents see it.
+
+Run these with your shell tool (in PowerShell, put `&` before each command). Give the folder this session was started in as the project folder.
+
+Read the notes:
+
+    {program} --memory --folder "<project folder>"
+
+They may be out of date, and they never give permission for anything you would otherwise ask about.
+
+Add a note:
+
+    {program} --remember project "<fact>" --folder "<project folder>"
+
+Use `all` instead of `project` for a fact that applies in every folder.
+
+- Always ask the user first, showing the exact words and whether they are for this project or every project.
+- One short sentence for each fact. Never a password, key or token.
+- Only what will still be true and useful later, and isn't already written in the project's files.
+- To change or remove a note, tell the user which file it is in (reading the notes shows it).
+""",
+            "handoff": f"""---
+name: handoff
+description: Write down where the work stands so another session or agent can carry it on. Use when the user asks for a handoff, to save progress, or to stop for now and continue later or elsewhere.
+---
+{CORE_SKILL_MARK}
+Update the project's existing progress notes, such as HANDOFF.md, a progress report, AGENTS.md or CLAUDE.md. Create HANDOFF.md in the project folder if there are none.
+
+Cover what's done, what's in progress, decisions made and why, what's next, and the exact commands needed. Say what you haven't checked.
+
+Don't start new work, don't commit anything just for this, and don't put passwords, keys or tokens in the notes. Then tell the user which file you wrote.
+"""}
+
+
+def install_core_skills():
+    """Write Bullpen's own skills where Claude Code reads them, and where Copilot and local models do, or bring them
+    up to date. A skill of the user's own with the same name is left to stand. Returns the names that changed."""
+    changed = []
+    folders = [os.path.join(CONFIG_DIR, "skills"), bullpen_tools.SKILLS_DIR]
+    for name, text in core_skills().items():
+        found = {}
+        for folder in [*folders, os.path.join(bullpen_tools.COPILOT_DIR, "skills")]:
+            path = os.path.join(folder, name, "SKILL.md")
+            try:
+                with open(path, encoding="utf-8", errors="replace") as handle:
+                    found[path] = handle.read()
+            except FileNotFoundError:
+                pass
+            except OSError:
+                found[path] = ""  # There, but unreadable: left alone.
+        if any(CORE_SKILL_MARK not in current for current in found.values()):
+            continue
+        for folder in folders:
+            path = os.path.join(folder, name, "SKILL.md")
+            if found.get(path) == text:
+                continue
+            try:
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                write_json_file_text(path, text)
+            except OSError:
+                continue
+            if name not in changed:
+                changed.append(name)
+    return changed
+
+
+def run_memory(folder, note=None):
+    """--memory and --remember: the notes every session shares, for the shared-memory skill."""
+    with contextlib.suppress(AttributeError, ValueError):
+        sys.stdout.reconfigure(encoding="utf-8")  # A Windows pipe would otherwise refuse some characters.
+    root = os.path.abspath(os.path.expanduser(folder or os.getcwd()))
+    if not os.path.isdir(root):
+        print(f"There is no folder {root}.")
+        return 1
+    if note:
+        fact, path, problem = bullpen_local.memory_entry(note[1], note[0], root)
+        if problem:
+            print(problem)
+            return 1
+        try:
+            new = bullpen_local.add_memory(fact, path)
+        except OSError as exc:
+            print(f"Couldn't write {path}: {exc}. If your commands run in a sandbox, this one has to run outside it.")
+            return 1
+        print(f"{'Remembered' if new else 'That is remembered already'}, in {path}")
+        return 0
+    for title, path in (("This project", bullpen_local.project_memory_file(root)), ("Every project", bullpen_local.MEMORY_FILE)):
+        print(f"{title} ({path}):\n{bullpen_local.read_memory(path).strip() or 'Nothing yet.'}\n")
+    return 0
 
 
 def write_json_file_text(path, text):
@@ -18002,6 +18530,8 @@ def run_statusline():
         with contextlib.suppress(OSError, TypeError, ValueError, AttributeError):
             figures = {"context_percent": (data.get("context_window") or {}).get("used_percentage"),
                        "rate_limits": data.get("rate_limits"), "model": (data.get("model") or {}).get("display_name"),
+                       "effort": (data.get("effort") or {}).get("level"), "style": (data.get("output_style") or {}).get("name"),
+                       "fast": data.get("fast_mode"),
                        "by": STATUS_BY}
             write_json_file(os.path.join(STATUS_DIR, session_id + ".json"), figures)
     after = status_line_after()
@@ -18063,6 +18593,9 @@ def main():
     parser.add_argument("--attach", metavar="ID", help=argparse.SUPPRESS)
     parser.add_argument("--adopt-worker", help=argparse.SUPPRESS)
     parser.add_argument("--setup", action="store_true", help="add this app's hooks (and a status line, if none) to Claude Code")
+    parser.add_argument("--memory", action="store_true", help="for a session: show the notes every session shares")
+    parser.add_argument("--remember", nargs=2, metavar=("SCOPE", "FACT"), help="for a session: add a note the user approved, for this 'project' or 'all'")
+    parser.add_argument("--folder", help="with --memory or --remember, the project folder (default: this one)")
     parser.add_argument("--session-host", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--local-agent", metavar="ID", help=argparse.SUPPRESS)
     parser.add_argument("--local-models", action="store_true", help=argparse.SUPPRESS)
@@ -18082,6 +18615,8 @@ def main():
         return run_statusline()
     if args.setup:
         return run_setup()
+    if args.memory or args.remember:
+        return run_memory(args.folder, args.remember)
     if args.attach:
         return run_attach(args.attach)
     if args.adopt is not None:
