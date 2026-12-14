@@ -2055,6 +2055,15 @@ class HookPingTests(unittest.TestCase):
         pings, _ = self.run_hook({"hook_event_name": "Stop", "last_assistant_message": "Done"}, started=True)
         self.assertEqual(pings, [])
 
+    def test_waiting_on_subagents_is_not_announced_and_finishing_is(self):
+        stop = {"hook_event_name": "Stop", "last_assistant_message": "started"}
+        task = {"id": "a1", "type": "subagent", "status": "running"}
+        pings, record = self.run_hook({**stop, "background_tasks": [task]}, started=False)
+        self.assertEqual((pings, record["kind"], record["quiet"]), ([], "done", True))
+        self.assertEqual(self.run_hook({**stop, "background_tasks": []}, started=False)[0], ["Test finished"])
+        shell = {"id": "b1", "type": "shell", "status": "running"}
+        self.assertEqual(self.run_hook({**stop, "background_tasks": [shell]}, started=False)[0], ["Test is waiting on background tasks"])
+
     def test_other_sessions_still_ping(self):
         request = {"hook_event_name": "PermissionRequest", "tool_name": "Bash", "tool_input": {"command": "touch x"}}
         self.assertEqual(self.run_hook(request, started=False)[0], ["Test needs permission"])
@@ -2698,6 +2707,36 @@ class LocalSessionTests(unittest.TestCase):
             return state.get("ready") and state.get("port") != first
 
         self.assertTrue(wait_for(loaded_again, 30), local.read_json(local.SERVER_FILE))
+
+    def test_rewinding_takes_a_message_and_all_after_it_out_of_the_chat_and_the_model(self):
+        session_id = self.start("hello")
+        self.ended_with(session_id, "assistant")
+        for turns, text in ((2, "second thought"), (3, "third thought")):
+            local.post(session_id, "message", text=text)
+            self.ended_with(session_id, "assistant", turns)
+
+        def chat():
+            self.monitor.invalidate()
+            self.monitor.snapshot()
+            return self.monitor.history(session_id)["messages"]
+
+        def idle():
+            self.monitor.invalidate()
+            return next(s for s in self.monitor.snapshot()["sessions"] if s["id"] == session_id)["status"] == "idle"
+
+        ref = next(m["ref"] for m in chat() if m["text"] == "second thought")
+        self.assertTrue(wait_for(idle, 20))
+        ok, message = app.read_message(self.monitor, {"id": session_id, "ref": ref})
+        self.assertEqual((ok, message["text"]), (True, "second thought"), message)
+        ok, message = app.rewind_session(self.monitor, {"id": session_id, "ref": ref})
+        self.assertTrue(ok, message)
+        local.post(session_id, "message", text="instead")
+        self.assertTrue(wait_for(lambda: any(e.get("text") == "You said: instead" for e in local.read_events(local.events_path(session_id))), 30))
+        said = [m["text"] for m in chat() if m["role"] == "you"]
+        self.assertEqual(said, ["hello", "instead"])
+        sent = [m["content"] for m in local.conversation(local.read_events(local.events_path(session_id))) if m["role"] == "user"]
+        self.assertEqual(sent, ["hello", "instead"])
+        self.assertIn("second thought", [e.get("text") for e in local.read_record(local.events_path(session_id))])  # Only marked.
 
     def test_send_now_stops_the_turn_and_takes_that_message_next(self):
         session_id = self.start("slow")
@@ -7610,6 +7649,133 @@ class TitleTests(unittest.TestCase):
         self.assertTrue(app.automatic_name("", transcript))
         self.assertFalse(app.automatic_name("Meal Planner", transcript))  # Typed with /rename in a terminal.
         self.assertFalse(app.automatic_name("anything", None))
+
+
+class RewindTests(unittest.TestCase):
+    def test_a_marker_takes_out_a_message_by_number_and_what_followed(self):
+        record = [{"type": "user", "text": "a"}, {"type": "assistant", "text": "1"}, {"type": "user", "text": "b"},
+                  {"type": "summary", "text": "notes"}, {"type": "rewind", "to": 1}, {"type": "user", "text": "c"}]
+        events, users = app.bullpen_local.rewound(record)
+        self.assertEqual([e.get("text") for e in events], ["a", "1", "c"])
+        self.assertEqual({n: e["text"] for n, e in users.items()}, {0: "a", 2: "c"})  # "b" keeps its number.
+        events, _ = app.bullpen_local.rewound([*record, {"type": "rewind", "to": 0}, {"type": "rewind", "to": 9}])
+        self.assertEqual(events, [])
+
+    def test_claudes_chat_drops_what_was_rewound_once_something_else_is_said_from_there(self):
+        path = os.path.join(tempfile.mkdtemp(dir=CONFIG), "s.jsonl")
+
+        def add(kind, uuid, parent, text):
+            with open(path, "a", encoding="utf-8") as handle:
+                content = text if kind == "user" else [{"type": "text", "text": text}]
+                handle.write(json.dumps({"type": kind, "uuid": uuid, "parentUuid": parent, "message": {"content": content}}) + "\n")
+
+        reader = app.HistoryReader(path)
+        add("user", "u1", None, "apple")
+        add("assistant", "a1", "u1", "1")
+        add("user", "u2", "a1", "banana")
+        add("assistant", "a2", "u2", "2")
+        reader.poll()
+        self.assertEqual([m["ref"] for m in reader.messages if m["role"] == "you"], ["u1", "u2"])
+        add("user", "u3", "a1", "date")  # The same parent as "banana": it was rewound.
+        reader.poll()
+        self.assertEqual([m["text"] for m in reader.messages], ["apple", "1", "date"])
+        self.assertEqual(reader.full["u3"], "date")
+
+    def test_a_line_of_a_rewind_list_is_matched_to_its_message(self):
+        needle = app.rewind_needle("[Image #1] Make the backpack follow the rig\nand keep the straps")
+        self.assertEqual(needle, "Make the backpack follow the rig")
+        self.assertTrue(app.rewind_matches("Make the backpack follow the rig", needle))
+        self.assertTrue(app.rewind_matches("Make the backpack fol\u2026", needle))
+        self.assertFalse(app.rewind_matches("Make the backpack", needle))  # A shorter message of its own.
+        self.assertFalse(app.rewind_matches("yes please", "yes"))
+        self.assertEqual(app.rewind_line("2. Reply with just the word fig (just now)", True), "Reply with just the word fig")
+        self.assertEqual(app.rewind_selected("\u276f old message\n  Rewind\n  \u276f yes\n  (current)"), "yes")
+
+    def test_the_copies_of_removed_pictures_are_deleted_and_the_others_kept(self):
+        folder = tempfile.mkdtemp(dir=CONFIG)
+        kept, gone = (os.path.join(folder, name) for name in ("a.png", "b.png"))
+        for path in (kept, gone):
+            with open(path, "wb") as handle:
+                handle.write(b"x")
+        record = [{"type": "user", "files": [{"picture": kept}]}, {"type": "user", "files": [{"picture": gone}]}]
+        app.bullpen_local.forget_pictures(folder, record, 1)
+        self.assertEqual((os.path.exists(kept), os.path.exists(gone)), (True, False))
+
+    @unittest.skipUnless(sys.platform == "linux", "reads /proc")
+    def test_a_copilot_that_renamed_its_thread_is_still_known_by_its_program(self):
+        child = subprocess.Popen([sys.executable, "-c", "open('/proc/self/comm','w').write('MainThread'); print(1, flush=True); input()"],
+                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        self.addCleanup(child.communicate, "\n", 10)
+        child.stdout.readline()
+        with mock.patch.object(app.os, "readlink", lambda path: "/somewhere/copilot"):
+            self.assertEqual(app.copilot_process(child.pid)[0], "copilot")
+
+    def test_claudes_file_is_cut_after_what_the_removed_message_answered(self):
+        path = os.path.join(tempfile.mkdtemp(dir=CONFIG), "s.jsonl")
+        lines = [{"uuid": "u1", "parentUuid": None}, {"uuid": "a1", "parentUuid": "u1"},
+                 {"type": "queue-operation", "content": "secret"}, {"uuid": "u2", "parentUuid": "a1"}, {"uuid": "a2", "parentUuid": "u2"}]
+
+        def write():
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.writelines(json.dumps(line) + "\n" for line in lines)
+
+        def left():
+            with open(path, encoding="utf-8") as handle:
+                return [json.loads(line).get("uuid") for line in handle]
+
+        write()
+        self.assertTrue(app.cut_transcript(path, "u2"))
+        self.assertEqual(left(), ["u1", "a1"])  # The note quoting it has gone too.
+        write()
+        self.assertTrue(app.cut_transcript(path, "u1"))
+        self.assertEqual(left(), [])
+        write()
+        self.assertFalse(app.cut_transcript(path, "nothing"))
+        self.assertEqual(len(left()), 5)
+
+    def test_the_page_offers_edit_and_delete(self):
+        for part in ("editMessage", "deleteMessage", 'id="editDlg"'):
+            self.assertIn(part, app.PAGE)
+
+
+class ChatVideoTests(unittest.TestCase):
+    def put(self, name, data):
+        os.makedirs(app.uploads_dir(), exist_ok=True)
+        with open(os.path.join(app.uploads_dir(), name), "wb") as handle:
+            handle.write(data)
+        return name
+
+    def test_a_videos_note_leads_the_chat_to_the_video(self):
+        video = self.put("a" * 32 + "-clip.webm", b"0123456789")
+        note = f"A video was attached: clip.webm\nIt is saved on this computer at: {app.upload_path(video)}\n"
+        name = self.put("b" * 32 + "-video-clip.webm.txt", note.encode())
+        self.assertEqual(app.noted_videos(f"Look\n\nAttached file: {app.upload_path(name)}"), [video])
+        self.assertEqual(app.noted_video(note), video)
+        self.assertIsNone(app.noted_video("saved on this computer at: /etc/passwd"))
+
+    def test_the_video_is_served_in_the_parts_asked_for(self):
+        video = self.put("c" * 32 + "-clip.webm", b"0123456789")
+        port = 21000 + secrets.randbelow(4000)
+        threading.Thread(target=app.run_web, args=(None, port, False), kwargs={"fixed_port": True}, daemon=True).start()
+        self.assertTrue(wait_for(lambda: app.app_answers(port), 10))
+
+        def get(name, part=None):
+            connection = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+            headers = {"Cookie": "monitor_token=" + app.access_token(), **({"Range": part} if part else {})}
+            connection.request("GET", "/api/upload-video?name=" + name, headers=headers)
+            response = connection.getresponse()
+            return response.status, response.getheader("Content-Type"), response.read()
+
+        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        connection.request("GET", "/", headers={"Cookie": "monitor_token=" + app.access_token()})
+        page = connection.getresponse()
+        page.read()
+        self.assertIn("media-src 'self'", page.getheader("Content-Security-Policy"))  # Or nothing plays.
+        self.assertEqual(get(video), (200, "video/webm", b"0123456789"))
+        self.assertEqual(get(video, "bytes=2-4")[::2], (206, b"234"))
+        self.assertEqual(get(video, "bytes=-3")[::2], (206, b"789"))
+        self.assertEqual(get(video, "bytes=20-")[0], 416)
+        self.assertEqual(get("d" * 32 + "-notes.txt")[0], 404)
 
 
 class AutoRetryTests(unittest.TestCase):

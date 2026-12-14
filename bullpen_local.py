@@ -2650,7 +2650,41 @@ def append_event(session_id, kind, **fields):
         handle.write(line)
 
 
+def rewound(record):
+    """(the events that still stand, {number: event} of the user's messages among them). A "rewind" drops the
+    message with that number, counting every one there has been, and all after it. Nothing is cut from the file,
+    which others may be reading."""
+    events, places, number = [], {}, 0
+    for event in record:
+        if event.get("type") == "rewind":
+            place = places.get(event.get("to"))
+            if place is not None:
+                del events[place:]
+                places = {n: at for n, at in places.items() if at < place}
+            continue
+        if event.get("type") == "user":
+            places[number] = len(events)
+            number += 1
+        events.append(event)
+    return events, {n: events[at] for n, at in places.items()}
+
+
 def read_events(path):
+    return rewound(read_record(path))[0]
+
+
+def forget_pictures(folder, record, number):
+    """Delete the session's copies of the pictures sent with the messages a rewind to "number" takes out."""
+    def pictures(events):
+        return {f["picture"] for e in events if e.get("type") == "user" for f in e.get("files") or [] if "picture" in f}
+
+    gone = pictures(rewound(record)[0]) - pictures(rewound([*record, {"type": "rewind", "to": number}])[0])
+    for path in gone:
+        if inside(os.path.realpath(path), os.path.realpath(folder)):
+            remove(path)
+
+
+def read_record(path):
     events = []
     with contextlib.suppress(OSError):
         with open(path, "rb") as handle:
@@ -4714,6 +4748,13 @@ class Agent:
                         last = time.time()
                     elif item.get("type") == "set":
                         self.apply(item)
+                    elif item.get("type") == "rewind":
+                        forget_pictures(self.folder, read_record(events_path(self.id)), item.get("to"))
+                        self.saved, self.context, self.sent_marks = "", 0, None
+                        remove(os.path.join(self.folder, CONTEXT_FILE))
+                        append_event(self.id, "rewind", to=item.get("to"))
+                        self.beat()
+                        last = time.time()
                     elif item.get("type") in ("clear", "compact"):
                         self.saved = ""
                         self.tidy(item["type"])

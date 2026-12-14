@@ -189,11 +189,20 @@ or autopilot, with a model of your choice), a Copilot session can be driven like
   once it closes. Nothing is typed into the session while a panel is open; messages wait instead.
 - **Videos** can be attached like pictures, from a phone too (up to 1 GB, and it needs ffmpeg). The session gets a
   note about the video (length, size, where it is saved) and three pictures holding twelve frames spread through it.
-  What is said in it isn't transcribed.
+  What is said in it isn't transcribed. The video itself plays under your message in the chat, and a GIF or
+  animated WebP stays animated there (the model is shown a GIF's first frame only, unless it is over 10 MB).
 - **Session titles** follow what a session is working on. A cheap model (Claude Haiku, or Copilot's cheapest) reads
   its recent messages after every couple of your own and writes a short title, and again after a Fresh start. A
   name you give with Rename, or type in a terminal, is never changed. Settings > General says who writes them; by
   default each session's own AI does, so a local session is titled only if you choose Claude or Copilot there.
+- **Edit** and **Delete** under each of your messages take the conversation back to before it: that message and
+  everything after it leave the chat and what the model is given, and Edit then sends your new version from there.
+  Files the model changed stay as they are. Claude and Copilot do it with their own `/rewind`. Their session
+  files lose the old messages too (Bullpen shortens Claude's, which Claude leaves as it was), though Claude's
+  list of what you've typed, for the up arrow, keeps them. A local session's record is marked rather than cut,
+  and its copies of the removed pictures are deleted.
+- A Claude turn that only waits for its subagents, or takes in one's report while others still work, sends no
+  desktop notification. You're told when it finishes, and whenever it needs you.
 - A request cut off by a dropped connection or a busy server is tried again by itself, up to three times in ten
   minutes (after 3, 20 and 60 seconds). After that, or for a limit or a payment problem, the **Retry now** button
   is left for you.
