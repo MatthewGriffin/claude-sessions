@@ -1722,6 +1722,60 @@ class TickBoxAnswerTests(unittest.TestCase):
         self.assertEqual((state["typed"], state["ticked"], state["entered_on"]), ("all of them", True, 3))
 
 
+@unittest.skipUnless(app.WINDOWS, "Only on Windows does Claude Code, in a terminal that isn't Windows Terminal, draw > for the pointer.")
+class PlainPointerTests(unittest.TestCase):
+    """A session started without WT_SESSION draws ">" where Claude Code otherwise has "❯": the input box, menus and rewind list."""
+
+    BOX = "\n".join(["● Working on it", "", "✶ Marinating… (9m 14s)", "", RULE, "> {}", RULE, "  Sonnet 5.5 | src", "  ⏵⏵ auto mode on"])
+
+    def test_input_box_is_found(self):
+        self.assertEqual(app.input_box(self.BOX.format("")), "")
+        self.assertEqual(app.input_box(self.BOX.format("half a thought")), "half a thought")
+        self.assertEqual(app.input_box(self.BOX.format("") + "\n" + "x\n" * 6), None)  # Too far from the bottom to be the box.
+
+    def test_menu_is_read(self):
+        screen = "\n".join(["Do you want to proceed?", "> 1. Yes", "  2. No", "", "Esc to cancel"])
+        self.assertEqual([(o["key"], o["label"], o["highlighted"]) for o in app.menu_options(screen)], [("1", "Yes", True), ("2", "No", False)])
+        self.assertIsNone(app.input_box(screen))
+
+    def test_a_quote_above_the_box_is_no_menu(self):
+        self.assertEqual(app.menu_options("> a quoted line\n" + self.BOX.format("")), [])
+
+    def test_rewind_list_selection(self):
+        screen = "\n".join(["Restore the code and/or conversation", "", "  earlier message", "> use the agile pas versions", "  (current)"])
+        self.assertEqual(app.rewind_selected(screen), "use the agile pas versions")
+
+
+class ManualRewindTests(unittest.TestCase):
+    """Claude Code records nothing for a /rewind typed in the terminal, but puts the message back in its input box."""
+
+    def setUp(self):
+        folder = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, folder, True)
+        patch = mock.patch.object(app, "REWOUND_FILE", os.path.join(folder, "rewound.json"))
+        patch.start()
+        self.addCleanup(patch.stop)
+        messages = [{"role": "you", "ref": "a", "text": "first question about the careflow urls"}, {"role": "claude", "text": "answer"},
+                    {"role": "you", "ref": "b", "text": "use the agile pas versions you can find the urls in careflow"}, {"role": "claude", "text": "ok"},
+                    {"role": "you", "ref": "c", "text": "ok"}]
+        reader = types.SimpleNamespace(messages=messages, full={})
+        self.invalidated = []
+        self.monitor = types.SimpleNamespace(history_lock=threading.Lock(), _history_reader=lambda sid: reader,
+                                             invalidate=lambda: self.invalidated.append(1))
+
+    def test_a_message_put_back_in_the_box_hides_it_and_what_followed(self):
+        self.assertTrue(app.note_manual_rewind(self.monitor, "s1", "use the agile pas versions\nyou can find the urls in careflow"))
+        self.assertEqual(app.rewound_from("s1"), "b")
+        self.assertEqual(len(self.invalidated), 1)
+        self.assertFalse(app.note_manual_rewind(self.monitor, "s1", "use the agile pas versions you can find the urls in careflow"))  # Already.
+        self.assertEqual(len(self.invalidated), 1)
+
+    def test_other_text_and_short_messages_are_left_alone(self):
+        self.assertFalse(app.note_manual_rewind(self.monitor, "s1", "use the agile pas versions you can find the urls in confluence"))
+        self.assertFalse(app.note_manual_rewind(self.monitor, "s1", "ok"))
+        self.assertEqual(app.rewound_from("s1"), "")
+
+
 class SideQuestionTests(unittest.TestCase):
     """/btw answers are read off Claude Code's screen, since it saves them nowhere."""
 

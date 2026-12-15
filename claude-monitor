@@ -69,6 +69,9 @@ import bullpen_tools  # With bullpen_local, the other files of the app. .github/
 import bullpen_local  # for the Linux release.
 
 WINDOWS = sys.platform == "win32"
+# What marks the input box and the highlighted answer on Claude Code's screen. In a terminal that doesn't look
+# like Windows Terminal it draws ">" for "❯", as it does in sessions started before they were given WT_SESSION.
+POINTER = "❯>" if WINDOWS else "❯"
 FROZEN = bool(getattr(sys, "frozen", False))  # Built into a single program by PyInstaller.
 if WINDOWS:
     import ctypes
@@ -232,8 +235,9 @@ COMMAND_SCAN_SPAN = 1500
 installed_commands_cache = {"key": None, "commands": None, "lock": threading.Lock()}
 SKILL_LINE = re.compile(r"^- ([\w.:-]+): (.*)$")
 # A numbered answer: "❯ 1. Red", "  2. [✔] Fruit". Groups: number, tick box, label.
-MENU_NUMBERED = re.compile(r"^\s*(?:❯\s*)?(\d{1,2})\.\s+(?:\[(.)\]\s+)?(\S.*?)\s*$")
-MENU_HIGHLIGHT = re.compile(r"^(\s*)❯\s+(\S.*?)\s*$")
+MENU_NUMBERED = re.compile(r"^\s*(?:[" + POINTER + r"]\s*)?(\d{1,2})\.\s+(?:\[(.)\]\s+)?(\S.*?)\s*$")
+MENU_HIGHLIGHT = re.compile(r"^(\s*)[" + POINTER + r"]\s+(\S.*?)\s*$")
+POINTER_LEAD = re.compile(r"^\s*[" + POINTER + r"]\s*")  # A line's pointer, to take off its label.
 MENU_DIVIDER = re.compile(r"^[\s─╌━-]*$")
 # Claude Code's wording, then Copilot's two: the last is on its plan review, where Enter does nothing until something is typed.
 TYPE_SOMETHING = re.compile(r"^(?:Type something\b|Other \(type your answer|Suggest changes$)")
@@ -6902,7 +6906,9 @@ class HostedTerminal:
         self.subscribers = set()  # Queues of terminal windows attached to this session, each given its output.
         program = shutil.which(command[0]) or command[0]
         self.answers_queries = "copilot" in os.path.basename(program).lower()  # Claude Code doesn't wait on these.
-        self.process = PtyProcess.spawn([program, *command[1:]], cwd=cwd, dimensions=(TERM_ROWS, TERM_COLUMNS))
+        # WT_SESSION is how a program on Windows knows its terminal draws "❯" and the like; without it Claude Code falls back to ">".
+        environment = {**os.environ, "WT_SESSION": os.environ.get("WT_SESSION") or str(uuid.uuid4())}
+        self.process = PtyProcess.spawn([program, *command[1:]], cwd=cwd, env=environment, dimensions=(TERM_ROWS, TERM_COLUMNS))
         threading.Thread(target=self.read_output, daemon=True).start()
 
     def read_output(self):
@@ -7220,7 +7226,7 @@ def claude_menu_options(screen):
     # further up, such as a numbered list in an earlier message, has the input box below it.
     at_bottom = lambda end: sum(1 for line in lines[end + 1:] if line.strip()) <= MENU_BELOW
     numbered = MENU_NUMBERED.match(lines[here])
-    step = lambda line: line.strip().lstrip("❯").strip() in ("Submit", "Next")
+    step = lambda line: POINTER_LEAD.sub("", line).strip() in ("Submit", "Next")
     anchor = here
     if not numbered and step(lines[here]):
         # The highlight is on a tick-box question's Next or Submit line, below its numbered answers.
@@ -7233,13 +7239,13 @@ def claude_menu_options(screen):
         if not lines[here].startswith(" ") and here > 0 and LIVE_RULE.match(lines[here - 1]):
             return []
         column = MENU_HIGHLIGHT.match(lines[here]).start(2)
-        same = lambda line: len(line) - len(line.lstrip()) == column and not line.lstrip().startswith("❯")
+        same = lambda line: len(line) - len(line.lstrip()) == column and not line.lstrip().startswith(tuple(POINTER))
         start, end = here, here
         while start > 0 and same(lines[start - 1]):
             start -= 1
         while end + 1 < len(lines) and same(lines[end + 1]):
             end += 1
-        return [{"key": "", "label": lines[n].strip().lstrip("❯").strip(), "description": "", "checked": None, "highlighted": n == here}
+        return [{"key": "", "label": POINTER_LEAD.sub("", lines[n]).strip(), "description": "", "checked": None, "highlighted": n == here}
                 for n in range(start, end + 1)] if end > start and at_bottom(end) else []
     # Numbered: answers, their descriptions (indented under the label) and dividers, up and down from the highlight.
     column = numbered.end(1) + 2
@@ -7258,7 +7264,7 @@ def claude_menu_options(screen):
             options.append({"key": match.group(1), "label": match.group(3), "description": "",
                             "checked": None if tick is None else tick.strip() != "", "highlighted": n == here})
         elif step(line):  # Tick-box questions end in Next, the last one in Submit.
-            options.append({"key": "", "label": line.strip().lstrip("❯").strip(), "description": "", "checked": None, "highlighted": n == here})
+            options.append({"key": "", "label": POINTER_LEAD.sub("", line).strip(), "description": "", "checked": None, "highlighted": n == here})
         elif line.strip() and not MENU_DIVIDER.match(line) and options:
             options[-1]["description"] = (options[-1]["description"] + " " + line.strip()).strip()
     keys = [o["key"] for o in options if o["key"]]
@@ -7401,7 +7407,7 @@ def claude_live_activity(screen):
     is the only source. If its layout changes this shows too much or has no heading, and loses nothing.
     """
     lines = [line.rstrip() for line in screen.split("\n")]
-    prompt = next((i for i in range(len(lines) - 1, -1, -1) if lines[i].lstrip().startswith("❯")), None)
+    prompt = next((i for i in range(len(lines) - 1, -1, -1) if lines[i].lstrip().startswith(tuple(POINTER))), None)
     if prompt is not None:
         rule = next((i for i in range(prompt - 1, -1, -1) if LIVE_RULE.match(lines[i])), prompt)
         lines = lines[:rule]
@@ -7411,7 +7417,7 @@ def claude_live_activity(screen):
     in_user_message = False
     for line in lines:
         # The user's messages are in the chat already. On screen, each ends at a blank line.
-        in_user_message = line.lstrip().startswith("❯") or (in_user_message and bool(line.strip()))
+        in_user_message = line.lstrip().startswith(tuple(POINTER)) or (in_user_message and bool(line.strip()))
         # Keyboard hints mean nothing in the app, which can't receive those keys.
         if line.strip() and not in_user_message and "(ctrl+" not in line and not SCREEN_CHROME.search(line):
             shown.append(line)
@@ -9766,7 +9772,7 @@ def rewind_matches(shown, needle):
 def rewind_selected(screen):
     """The text of the line a list has selected, or "". The last one, as the chat above has "\u276f" lines too."""
     for line in reversed(screen.split("\n")):
-        found = re.match(r"^[\s\u2502]*\u276f\s+(.*?)[\s\u2502\u2503]*$", line)
+        found = re.match(r"^[\s\u2502]*[" + POINTER + r"]\s+(.*?)[\s\u2502\u2503]*$", line)
         if found:
             return found.group(1)
     return ""
@@ -10104,11 +10110,11 @@ def claude_input_box(screen):
     while lines and not lines[-1].strip():
         lines.pop()
     for i in range(len(lines) - 1, max(0, len(lines) - INPUT_BOX_SEARCH_LINES), -1):
-        if lines[i].lstrip().startswith("❯") and LIVE_RULE.match(lines[i - 1]):
+        if lines[i].lstrip().startswith(tuple(POINTER)) and LIVE_RULE.match(lines[i - 1]):
             end = next((j for j in range(i + 1, len(lines)) if LIVE_RULE.match(lines[j])), None)
             if end is None or sum(1 for line in lines[end + 1:] if line.strip()) > INPUT_BOX_BELOW:
                 return None
-            return "\n".join(line.strip() for line in lines[i:end]).lstrip("❯").strip()
+            return POINTER_LEAD.sub("", "\n".join(line.strip() for line in lines[i:end])).strip()
     return None
 
 
@@ -10666,6 +10672,27 @@ def panel_open(session):
     return command_panel(screen, session.get("provider") == "copilot") is not None or copilot_ask_panel(screen) is not None
 
 
+MANUAL_REWIND_MIN = 12  # Characters: a short message could as well be typed again by hand, all between two looks.
+
+
+def note_manual_rewind(monitor, session_id, draft):
+    """A /rewind (or an interrupt) done in the terminal records nothing, but Claude Code puts the message back in
+    its input box. So a box that fills at once with the whole text of one of the user's messages means the
+    conversation went back to before it: hide it and what followed, as this app's own rewind does."""
+    wanted = " ".join(draft.split())
+    if len(wanted) < MANUAL_REWIND_MIN:
+        return False
+    with monitor.history_lock:
+        reader = monitor._history_reader(session_id)
+        found = next((m["ref"] for m in reversed(reader.messages if reader else [])
+                      if m["role"] == "you" and m.get("ref") and " ".join(reader.full.get(m["ref"], m["text"]).split()) == wanted), None)
+    if not found or rewound_from(session_id) == found:
+        return False
+    set_rewound(session_id, found)
+    monitor.invalidate()
+    return True
+
+
 def watch_panels(monitor):
     """Note which hosted sessions have a panel open, and keep what each showed once it closes."""
     snapshot = monitor.snapshot()
@@ -10685,7 +10712,10 @@ def watch_panels(monitor):
             drafts[session["id"]] = input_draft(session, screen)
     with monitor.lock:
         before, monitor.panels = monitor.panels, seen
-        monitor.drafts = drafts
+        earlier, monitor.drafts = monitor.drafts, drafts
+    for session in snapshot["sessions"]:
+        if drafts.get(session["id"]) and not earlier.get(session["id"]) and session.get("provider") not in ("copilot", "local"):
+            note_manual_rewind(monitor, session["id"], drafts[session["id"]])
     for session_id, panel in before.items():
         if session_id in seen or panel.get("side"):
             continue  # Still open, though perhaps on another step, such as /model asking to confirm.
