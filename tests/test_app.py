@@ -1746,6 +1746,15 @@ class PlainPointerTests(unittest.TestCase):
         self.assertEqual(app.rewind_selected(screen), "use the agile pas versions")
 
 
+class EditDialogTests(unittest.TestCase):
+    def test_a_message_edited_can_have_its_files_changed(self):
+        page = app.PAGE
+        for wanted in ('id="editFiles"', 'id="editAttach"', 'id="editFile"', 'id="editErr"', "renderChips($('editFiles'),editing.files",
+                       "fileTarget=null", "&&!$('editDlg').open&&"):
+            self.assertIn(wanted, page)
+        self.assertNotIn("Attached again", page)  # The files are chips to take off now, not a sentence.
+
+
 class ManualRewindTests(unittest.TestCase):
     """Claude Code records nothing for a /rewind typed in the terminal, but puts the message back in its input box."""
 

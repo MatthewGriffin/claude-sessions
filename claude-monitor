@@ -13267,7 +13267,7 @@ button.deny{color:var(--bad)}
 .prevtext{flex:1 1 240px;min-width:0;display:grid;overflow-wrap:anywhere}
 .prevtext b{font-weight:700}.prevtext small{color:var(--dim);font-size:12px}
 .queued span b{font-weight:700}
-#replyImages{display:flex;flex-wrap:wrap;gap:6px}
+#replyImages,#editFiles{display:flex;flex-wrap:wrap;gap:6px}#editFiles[hidden]{display:none}#editErr{margin:0;color:var(--bad,#c33);font-size:13px}#editErr:empty{display:none}
 .pimg{position:relative;width:64px;height:64px}
 .pimg img{width:64px;height:64px;object-fit:cover;border-radius:4px;display:block;border:1px solid var(--line)}
 .pimg button{position:absolute;top:-6px;right:-6px;width:22px;height:22px;padding:0;border-radius:50%;font-size:14px;line-height:1}
@@ -13321,7 +13321,7 @@ label.setCheck{display:flex;gap:8px;align-items:center;color:var(--text);font-si
 <header><h1>Bullpen</h1><span id="summary">connecting…</span><span id="error"></span><button id="updateApp" class="primary update" hidden><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M8 1.5v8.5M4.5 6.5 8 10l3.5-3.5M2.5 12.5v2h11v-2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg><span></span></button><button id="restartApp" class="primary" title="Loads the new version of this app. Your sessions keep running." hidden>Restart to update</button><button id="devices">Devices</button><button id="settingsBtn">Settings</button><button id="new" class="primary">New session</button></header>
 <div id="pairBox" role="alert" hidden></div><main id="grid"></main><div id="empty" hidden>No sessions running.</div>
 <section id="previous" aria-labelledby="prevTitle"><div id="prevHead"><h2 id="prevTitle">Previous sessions</h2><button id="prevAll" type="button" hidden>Resume all</button><select id="prevClear" aria-label="Clear old previous sessions" title="Removes older sessions from this list. Their conversations are not deleted." hidden></select><form id="pastForm" role="search"><input id="pastText" type="search" minlength="3" maxlength="200" aria-label="Search past conversations" placeholder="Search past conversations"></form><label title="Keeps a list of sessions that have ended, for example after a restart, so you can bring them back. Turning this off clears the list."><input id="prevRemember" type="checkbox">Remember sessions</label></div><div id="prevErr" role="alert"></div><div id="pastResults"></div><div id="prevList"></div><div id="prevPager" hidden></div></section>
-<dialog id="reviewDlg" aria-labelledby="reviewTitle"><div class="reviewform"><h2 id="reviewTitle">Second opinion</h2><div class="reviewpicks"><label>Reviewer<select id="reviewBy"><option value="claude">Claude</option><option value="copilot">GitHub Copilot</option><option value="local">Local model</option></select></label><label>Model<select id="reviewModel"></select></label><label id="reviewEffortRow">Effort<select id="reviewEffort"><option value="">Default</option><option value="low">Low</option><option value="medium">Medium</option><option value="high">High</option><option value="xhigh">Extra high</option><option value="max">Max</option></select></label></div><p id="reviewAbout"></p><div id="reviewChecks"><p class="note">The reviewer reads a copy of your project to check the work.</p><label>Commands it may run, one a line (empty for none)<textarea id="reviewCommands" rows="3" spellcheck="false"></textarea></label><p class="note">These run the code being reviewed, which an AI wrote, as you: it could read your files or use the network. The copy only protects the project's own files. Allow commands only for code you'd run yourself.</p></div><p id="reviewLeft" class="note" hidden></p><div id="reviewFilesBox" hidden><b id="reviewCount"></b><ul id="reviewFiles"></ul></div><p id="reviewText" role="alert"></p><div class="askbtns"><button type="button" id="reviewClose">Close</button><button type="button" id="reviewGo" class="primary">Review</button></div></div></dialog><dialog id="editDlg" aria-labelledby="editHead"><form id="editForm"><h2 id="editHead">Edit message</h2><textarea id="editText" rows="10" aria-label="Your message"></textarea><p class="note" id="editAbout"></p><div class="askbtns"><button type="button" id="editCancel">Cancel</button><button type="submit" class="primary">Send</button></div></form></dialog><dialog id="askDlg" aria-labelledby="askText"><form method="dialog" id="askForm"><p id="askText"></p><div class="askbtns"><button value="no" id="askNo">Cancel</button><button value="yes" id="askYes" class="primary">OK</button></div></form></dialog><dialog id="hist" aria-labelledby="histName"><div class="dhead"><button id="histClose" aria-label="Back to sessions">←<span class="wide"> Sessions</span></button><span id="histProv" class="prov"></span><h2 id="histName"></h2><span id="histModel" title="The model this session is using"></span><span id="histCtx"></span><button id="histMore" type="button" aria-expanded="false" aria-label="More actions" title="More actions">⋯</button><button id="histUpdateApp" class="primary update" hidden><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M8 1.5v8.5M4.5 6.5 8 10l3.5-3.5M2.5 12.5v2h11v-2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg><span></span></button><button id="histRestartApp" class="primary" title="Loads the new version of this app. Your sessions keep running." hidden>Restart to update</button><form id="renameForm" hidden><input id="renameText" aria-label="Session name" maxlength="80" autocomplete="off" placeholder="Leave empty for its original name"><button type="submit" class="primary">Save</button><button type="button" id="renameCancel">Cancel</button></form><button id="histRename">Rename</button><span id="histUsage" class="usage"></span><button id="histRefresh" title="Save progress to the project's notes, clear the chat, then read the notes and carry on">Fresh start</button><button id="histReview" title="Have another model review this branch's changes, as a pull request would show them">Review</button><button id="histFiles" aria-expanded="false">Files changed</button><button id="histTools" hidden title="Switch tools, MCP servers, skills and extensions on or off for this session">Tools</button><button id="histTerm">Open in terminal</button><button id="histAdopt" hidden title="Ends the copy in its own terminal and carries on with the same session here">Move into app</button><button id="histEnd">End session</button><button id="histAllow" hidden title="Same as typing /allow-all: stop asking for permission in this session">Allow all</button><button id="histAuto" hidden title="Same as typing /autopilot: let it keep going without you">Autopilot</button></div><div id="previewHandle" class="resizer" role="separator" aria-orientation="vertical" aria-label="Resize the preview. Double-click to reset." tabindex="0" title="Drag to resize. Double-click to reset." hidden></div><div id="histPage"><div id="histDevices" aria-label="Live preview" hidden><section id="printCtl" aria-label="Printer controls" hidden></section></div><div id="histChat"><div id="histHint"></div><div id="movedBox" role="status" hidden><span id="movedText"></span><button id="movedGo" type="button" class="primary" hidden>Start a session there\u2026</button></div><div id="histBody"></div>
+<dialog id="reviewDlg" aria-labelledby="reviewTitle"><div class="reviewform"><h2 id="reviewTitle">Second opinion</h2><div class="reviewpicks"><label>Reviewer<select id="reviewBy"><option value="claude">Claude</option><option value="copilot">GitHub Copilot</option><option value="local">Local model</option></select></label><label>Model<select id="reviewModel"></select></label><label id="reviewEffortRow">Effort<select id="reviewEffort"><option value="">Default</option><option value="low">Low</option><option value="medium">Medium</option><option value="high">High</option><option value="xhigh">Extra high</option><option value="max">Max</option></select></label></div><p id="reviewAbout"></p><div id="reviewChecks"><p class="note">The reviewer reads a copy of your project to check the work.</p><label>Commands it may run, one a line (empty for none)<textarea id="reviewCommands" rows="3" spellcheck="false"></textarea></label><p class="note">These run the code being reviewed, which an AI wrote, as you: it could read your files or use the network. The copy only protects the project's own files. Allow commands only for code you'd run yourself.</p></div><p id="reviewLeft" class="note" hidden></p><div id="reviewFilesBox" hidden><b id="reviewCount"></b><ul id="reviewFiles"></ul></div><p id="reviewText" role="alert"></p><div class="askbtns"><button type="button" id="reviewClose">Close</button><button type="button" id="reviewGo" class="primary">Review</button></div></div></dialog><dialog id="editDlg" aria-labelledby="editHead"><form id="editForm"><h2 id="editHead">Edit message</h2><textarea id="editText" rows="10" aria-label="Your message"></textarea><p class="note" id="editAbout"></p><div id="editFiles" aria-label="Files to send again" hidden></div><p id="editErr" role="alert"></p><input id="editFile" type="file" multiple hidden><div class="askbtns"><button type="button" id="editAttach" title="Add a picture or file to this message">Attach…</button><button type="button" id="editCancel">Cancel</button><button type="submit" class="primary">Send</button></div></form></dialog><dialog id="askDlg" aria-labelledby="askText"><form method="dialog" id="askForm"><p id="askText"></p><div class="askbtns"><button value="no" id="askNo">Cancel</button><button value="yes" id="askYes" class="primary">OK</button></div></form></dialog><dialog id="hist" aria-labelledby="histName"><div class="dhead"><button id="histClose" aria-label="Back to sessions">←<span class="wide"> Sessions</span></button><span id="histProv" class="prov"></span><h2 id="histName"></h2><span id="histModel" title="The model this session is using"></span><span id="histCtx"></span><button id="histMore" type="button" aria-expanded="false" aria-label="More actions" title="More actions">⋯</button><button id="histUpdateApp" class="primary update" hidden><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M8 1.5v8.5M4.5 6.5 8 10l3.5-3.5M2.5 12.5v2h11v-2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg><span></span></button><button id="histRestartApp" class="primary" title="Loads the new version of this app. Your sessions keep running." hidden>Restart to update</button><form id="renameForm" hidden><input id="renameText" aria-label="Session name" maxlength="80" autocomplete="off" placeholder="Leave empty for its original name"><button type="submit" class="primary">Save</button><button type="button" id="renameCancel">Cancel</button></form><button id="histRename">Rename</button><span id="histUsage" class="usage"></span><button id="histRefresh" title="Save progress to the project's notes, clear the chat, then read the notes and carry on">Fresh start</button><button id="histReview" title="Have another model review this branch's changes, as a pull request would show them">Review</button><button id="histFiles" aria-expanded="false">Files changed</button><button id="histTools" hidden title="Switch tools, MCP servers, skills and extensions on or off for this session">Tools</button><button id="histTerm">Open in terminal</button><button id="histAdopt" hidden title="Ends the copy in its own terminal and carries on with the same session here">Move into app</button><button id="histEnd">End session</button><button id="histAllow" hidden title="Same as typing /allow-all: stop asking for permission in this session">Allow all</button><button id="histAuto" hidden title="Same as typing /autopilot: let it keep going without you">Autopilot</button></div><div id="previewHandle" class="resizer" role="separator" aria-orientation="vertical" aria-label="Resize the preview. Double-click to reset." tabindex="0" title="Drag to resize. Double-click to reset." hidden></div><div id="histPage"><div id="histDevices" aria-label="Live preview" hidden><section id="printCtl" aria-label="Printer controls" hidden></section></div><div id="histChat"><div id="histHint"></div><div id="movedBox" role="status" hidden><span id="movedText"></span><button id="movedGo" type="button" class="primary" hidden>Start a session there\u2026</button></div><div id="histBody"></div>
 <div id="histFoot"><div id="failBox" role="alert" hidden><span id="failText"></span><button id="failNow" type="button">Retry now</button><button id="failReset" type="button" class="primary"></button><button id="failCancel" type="button">Cancel retry</button><button id="failDismiss" type="button">Dismiss</button></div><pre id="screen" hidden></pre><div id="explainBox" hidden><div id="explainHead"><b>What it would do</b><select id="explainBy" aria-label="Who explains permission prompts"><option value="same">Same provider, cheapest</option><option value="auto">Any available</option><option value="claude">Claude Haiku</option><option value="copilot">GitHub Copilot</option><option value="local">Local model only</option><option value="off">Off</option></select></div><div id="explainText" role="status"></div></div><div id="keys"></div><div id="replyErr" role="alert"></div><div id="replySlow" role="status"></div><div id="replyNote"></div><div id="replyDraft" hidden><span id="replyDraftText"></span> <button id="replyDraftClear" type="button">Empty its input box</button></div><div id="queue" hidden></div>
 <div id="replyImages" aria-label="Files to send" hidden></div><form id="replyForm"><div id="cmdList" role="listbox" aria-label="Commands" hidden></div><button id="replyCamera" type="button" title="Take a photo" aria-label="Take a photo" hidden><svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="M2 4.5h3l1.2-2h3.6l1.2 2h3v9H2z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><circle cx="8" cy="8.7" r="2.5" fill="none" stroke="currentColor" stroke-width="1.5"/></svg></button><input id="replyCameraFile" type="file" accept="image/jpeg" capture="environment" hidden><button id="replyAttach" type="button" title="Add pictures or documents. You can also drop them onto the session, or paste pictures into the reply box." aria-label="Add files"><svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><rect x="2" y="3" width="12" height="10" rx="1" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M3 12l3.5-4 2.5 3 1.5-1.5L13 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><circle cx="10.5" cy="6" r="1" fill="currentColor"/></svg></button><input id="replyFile" type="file" multiple hidden><textarea id="replyText" aria-label="Reply" aria-controls="cmdList" aria-autocomplete="list" placeholder="Reply…"></textarea><button id="replySend" type="submit" class="primary">Send</button></form></div></div><div id="sideHandle" class="resizer" role="separator" aria-orientation="vertical" aria-label="Resize the side panel. Double-click to reset." tabindex="0" title="Drag to resize. Double-click to reset." hidden></div><aside id="histSide" hidden><div id="sideTabs" role="tablist" aria-label="What to show" hidden><button id="tabChat" type="button" role="tab" hidden>Chat</button><button id="tabPreview" type="button" role="tab">Preview</button><button id="tabNotes" type="button" role="tab" title="What it thought and said while working, short of its responses" hidden>Thinking</button><button id="tabRequests" type="button" role="tab" hidden>Requests</button><button id="tabBtw" type="button" role="tab" title="Slash commands: what they showed, side questions (/btw), and any panel open now" hidden>Commands</button><button id="tabFiles" type="button" role="tab">Files changed</button><button id="tabContext" type="button" role="tab" title="What fills this session's context window">Context</button><button id="tabReviews" type="button" role="tab" hidden>Reviews</button><button id="tabPr" type="button" role="tab" hidden>Pull request</button><button id="tabAgents" type="button" role="tab" hidden>Subagents</button></div><div id="histChanges" aria-label="Files changed"></div><div id="notesBox" aria-label="Thinking" hidden></div><div id="reqBox" aria-label="Requests" hidden></div><div id="reviewsBox" hidden></div><div id="prBox" hidden></div><div id="btwBox" aria-label="Commands" hidden><section id="panelLive" aria-label="Panel open on its screen" hidden><h3 id="panelTitle"></h3><div class="reqnote">A command has this panel open on the session’s screen. Use the buttons as you would the keys. Messages wait in the queue until it closes.</div><pre id="panelText"></pre><div id="panelOpts" class="panelbtns"></div><div id="panelKeys" class="panelbtns"></div><form id="panelType"><input id="panelTypeText" aria-label="Type into the panel" placeholder="Type into it, such as to search or filter" maxlength="200" autocomplete="off"><button type="submit">Type</button></form><div id="panelErr" class="err"></div></section><div id="cmdHist"></div></div><div id="ctxBox" aria-label="Context" hidden></div><div id="startedBox" aria-label="Sessions it started" hidden></div><div id="agentList" aria-label="Subagents" hidden></div></aside></div></dialog>
 <dialog id="devDlg" aria-labelledby="devTitle"><div class="dhead"><h2 id="devTitle">Devices</h2><button id="devClose" style="margin-left:auto">Close</button></div><div id="devEmpty">No emulators or devices found. Emulators appear here once they start, and -no-window keeps them from opening their own window.</div><div id="devGrid"></div>
@@ -15347,9 +15347,11 @@ async function editMessage(ref){
  if(!s)return;
  const d=await post('message',{id,ref}).catch(()=>({error:'Lost connection to claude-monitor.'}));
  if(d.error){$('replyErr').textContent=d.error;return}
- editing={id,ref,files:d.message.files};
+ editing={id,ref,files:d.message.files.map(f=>PICTURE_FILE.test(f.name)?{...f,url:uploadUrl(f.name)}:f)};
  $('editText').value=d.message.text;
- $('editAbout').textContent='Sending this goes back to before the message: the replies after it are removed. '+rewindWarning(s)+(editing.files.length?' Attached again: '+editing.files.map(f=>f.label).join(', ')+'.':'');
+ $('editAbout').textContent='Sending this goes back to before the message: the replies after it are removed. '+rewindWarning(s)+' Take off, or add, the files it goes with.';
+ $('editErr').textContent='';
+ fileTarget={files:editing.files,show:()=>renderChips($('editFiles'),editing.files,fileTarget.show)};fileTarget.show();
  $('editDlg').showModal();
 }
 let editing=null,rewinding=false;
@@ -15974,15 +15976,16 @@ var pendingImages=[],imagesLoading=0;
 var pastedTexts=[];
 const uploadUrl=name=>'/api/upload?name='+encodeURIComponent(name);
 const isPictureName=name=>/^[0-9a-f]{32}\.(jpg|png|gif|webp)$/.test(name);
-function renderPending(){
- const box=$('replyImages');
- box.hidden=!pendingImages.length;
- box.replaceChildren(...pendingImages.map((p,i)=>{
+function renderPending(){renderChips($('replyImages'),pendingImages,renderPending)}
+// The files of a message, as chips with a button to take each off: in the reply box, and in the box a message is edited in.
+function renderChips(box,list,again){
+ box.hidden=!list.length;
+ box.replaceChildren(...list.map((p,i)=>{
   const d=el('div',p.url?'pimg':'pimg pfile');
   if(p.url){const img=el('img','',d);img.src=p.url;img.alt='Picture '+(i+1)+' to send'}
   else{el('span','filechip',d,p.label);d.title=p.label}
   const b=el('button','',d,'×');b.type='button';b.title='Remove';b.setAttribute('aria-label','Remove attachment '+(i+1));
-  b.addEventListener('click',()=>{pendingImages.splice(i,1);renderPending()});
+  b.addEventListener('click',()=>{list.splice(i,1);again()});
   return d;
  }));
 }
@@ -16031,20 +16034,24 @@ function sendVideo(file){
   x.send(file);
  });
 }
+// Files added go to the reply box, or to the message being edited while its box is open.
+let fileTarget=null;
+const fileList=()=>fileTarget?fileTarget.files:pendingImages,fileShow=()=>fileTarget?fileTarget.show():renderPending();
+const fileError=text=>{$(fileTarget?'editErr':'replyErr').textContent=text};
 async function addVideo(file){
- if(pendingImages.length+imagesLoading>1)throw new Error('A video takes up to 4 of the 5 file slots. Remove some files first.');
+ if(fileList().length+imagesLoading>1)throw new Error('A video takes up to 4 of the 5 file slots. Remove some files first.');
  try{
   for(const f of await sendVideo(file)){
-   pendingImages.push(PICTURE_FILE.test(f.name)?{name:f.name,url:uploadUrl(f.name),label:f.label}:{name:f.name,label:f.label});
+   fileList().push(PICTURE_FILE.test(f.name)?{name:f.name,url:uploadUrl(f.name),label:f.label}:{name:f.name,label:f.label});
   }
-  renderPending();
+  fileShow();
  }finally{$('replySlow').textContent=''}
 }
 const PICTURE_FILE=/^[0-9a-f]{32}\.(jpg|png|gif|webp)$/;
 async function addFiles(files){
- $('replyErr').textContent='';
+ fileError('');
  for(const file of [...files]){
-  if(pendingImages.length+imagesLoading>=5){$('replyErr').textContent='Up to 5 files can go in one message.';break}
+  if(fileList().length+imagesLoading>=5){fileError('Up to 5 files can go in one message.');break}
   imagesLoading++;
   try{
    if(isVideoFile(file)){await addVideo(file);continue}
@@ -16053,7 +16060,7 @@ async function addFiles(files){
     if(file.size<=10*1024*1024){
      const d=await post('upload',{data:await fileData(file)});
      if(d.error)throw new Error(d.error);
-     pendingImages.push({name:d.message.name,url:uploadUrl(d.message.name)});renderPending();
+     fileList().push({name:d.message.name,url:uploadUrl(d.message.name)});fileShow();
      continue;
     }
     if(file.type==='image/gif'){await addVideo(file);continue}
@@ -16062,7 +16069,7 @@ async function addFiles(files){
     if(file.size>10*1024*1024)throw new Error(file.name+' is too large. The limit is 10 MB.');
     const d=await post('upload',{name:file.name,data:await fileData(file)});
     if(d.error)throw new Error(file.name+': '+d.error);
-    pendingImages.push({name:d.message.name,label:file.name});renderPending();
+    fileList().push({name:d.message.name,label:file.name});fileShow();
     continue;
    }
    const url=await shrinkImage(file);
@@ -16070,8 +16077,8 @@ async function addFiles(files){
    if(!url&&file.size>10*1024*1024)throw new Error('That picture is too large to send as it is.');
    const d=await post('upload',{data:url?url.slice(url.indexOf(',')+1):await fileData(file)});
    if(d.error)throw new Error(d.error);
-   pendingImages.push({name:d.message.name,url:url||uploadUrl(d.message.name)});renderPending();
-  }catch(e){$('replyErr').textContent=e.message||'Could not add that file.'}
+   fileList().push({name:d.message.name,url:url||uploadUrl(d.message.name)});fileShow();
+  }catch(e){fileError(e.message||'Could not add that file.')}
   finally{imagesLoading--}
  }
 }
@@ -16210,6 +16217,9 @@ async function phoneAction(action){
 $('phoneOn').addEventListener('change',()=>phoneAction($('phoneOn').checked?'on':'off'));
 $('phoneRenew').addEventListener('click',async()=>{if(await ask('Make a new link? Phones using the current one will need to scan the new code.',{yes:'Make a new link'}))phoneAction('renew')});
 $('editCancel').addEventListener('click',()=>$('editDlg').close());
+$('editDlg').addEventListener('close',()=>{fileTarget=null});
+$('editAttach').addEventListener('click',()=>$('editFile').click());
+$('editFile').addEventListener('change',()=>{addFiles($('editFile').files);$('editFile').value=''});
 $('editForm').addEventListener('submit',async e=>{
  e.preventDefault();
  const text=$('editText').value,{id,ref,files}=editing;
@@ -16236,7 +16246,7 @@ $('replyText').addEventListener('paste',e=>{
 });
 // A file can be dropped anywhere on an open session that can be sent files. Dropped anywhere else it does nothing,
 // rather than the browser opening it in place of the app.
-const takesFiles=()=>$('hist').open&&!$('replyForm').hidden&&!$('replyAttach').hidden;
+const takesFiles=()=>$('hist').open&&!$('editDlg').open&&!$('replyForm').hidden&&!$('replyAttach').hidden;
 const hasFiles=e=>[...(e.dataTransfer&&e.dataTransfer.types||[])].includes('Files');
 document.addEventListener('dragover',e=>{if(!hasFiles(e))return;e.preventDefault();e.dataTransfer.dropEffect=takesFiles()?'copy':'none'});
 document.addEventListener('drop',e=>{if(!hasFiles(e))return;e.preventDefault();if(takesFiles())addFiles(e.dataTransfer.files)});
