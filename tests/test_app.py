@@ -6429,6 +6429,39 @@ $('prevClear').onchange().then(()=>console.log(JSON.stringify({choices,asked})))
 class AnswerButtonPageTests(unittest.TestCase):
     """The buttons under a waiting prompt, drawn in node by the end of the page's updateFoot."""
 
+    def test_the_terminal_is_only_shown_when_the_page_cannot_stand_in_for_it(self):
+        page = app.PAGE
+        start = page.index("let planTerminal=null;")
+        helper = page[start:page.index("\n}\n", start) + 3]
+        start = page.index(" const options=waiting&&menuOptions.at===", page.index("function updateFoot("))
+        body = page[start:page.index("\n", page.index(" $('screen').hidden=", start))]
+        script = """
+const histSession='s';let menuOptions;const screen={};const $=()=>screen;
+%s
+function shown(o){const a={at:1,...o.a},waiting=true,permission=!!o.permission,plan='',s={hosted:true};
+ menuOptions={at:o.unread?null:'1',list:(o.menu||[]).map(label=>({label}))};askedNow={id:'s',list:o.questions||[]};
+%s
+ return !screen.hidden}
+const colour={question:'Which colour?',options:['Red','Green (Recommended)']},size={question:'Which size?',options:['Big','Small']};
+const menu=['Red','Green (Recommended)','Type something.','Chat about this'];
+console.log(JSON.stringify([
+ shown({menu,questions:[colour]}), shown({menu,questions:[colour,size]}), shown({unread:true,questions:[colour]}),
+ shown({menu:['Submit answers','Cancel'],questions:[colour,size]}), shown({menu,questions:[]}), shown({menu:[],questions:[colour]}),
+ shown({menu,questions:[colour,{question:'And again?',options:colour.options}]}),
+ shown({permission:true,menu:['Yes','No'],a:{detail:'rm x'}}), shown({permission:true,menu:['Yes','No']}),
+ shown({permission:true,menu:[],a:{detail:'rm x'}}), shown({permission:true,menu:['Yes','No'],a:{detail:'rm x',several:true}})]));
+""" % (helper, body)
+        result = subprocess.run(["node", "-e", script], capture_output=True, text=True, encoding="utf-8", timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        #   question, one of two, not read yet, review step, not in chat, unread menu, ambiguous, with detail, without, unread menu, several waiting
+        self.assertEqual(json.loads(result.stdout), [False, False, False, True, True, True, True, False, True, True, True])
+
+    def test_a_permission_prompt_keeps_all_of_what_it_would_run(self):
+        self.assertEqual(app.asked_detail({"command": "rm a\nrm b", "description": "Tidy"}), "rm a\nrm b")
+        self.assertIn("dangerouslyDisableSandbox", app.asked_detail({"command": "ls", "dangerouslyDisableSandbox": True}))
+        self.assertEqual(app.asked_detail({"url": "https://example.org"}), "url: https://example.org")
+        self.assertEqual(app.asked_detail({"command": "x" * (app.MAX_ASKED + 1)}), "")  # Never only part of it.
+
     def test_a_copilot_question_has_a_button_for_each_answer(self):
         page = app.PAGE
         start = page.index(" const want=!s.hosted?", page.index("function updateFoot("))
@@ -6439,7 +6472,7 @@ let keysFor=null;const made=[];const $=()=>({replaceChildren(){},focus(){}});
 const keyButton=(label,cls,send)=>{made.push([label,send.action]);return {}};
 const el=(tag,cls,parent,label)=>{made.push([label,'type in the box']);return {addEventListener(){}}};
 %s
-function draw(s,waiting,permission,options,a){const plan='';%s}
+function draw(s,waiting,permission,options,a){const plan='',asked=null,onPage=false;%s}
 draw({hosted:true,provider:'copilot',status:'waiting'},true,false,
  ['Apply as shown','Do not apply yet','Other (type your answer)','Suggest changes'].map(label=>({key:'',label,checked:null})),{at:1});
 console.log(JSON.stringify(made))""" % (constants, body)

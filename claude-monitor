@@ -3674,6 +3674,8 @@ def read_attention(session):
         "at": state.get("at"),
         "ago": int(time.time() - state.get("at", time.time())),
         **({"plan": history_text(state["plan"], MAX_PLAN)} if state.get("plan") else {}),
+        **({"detail": history_text(state["detail"], MAX_ASKED)} if state.get("detail") else {}),
+        **({"several": True} if len(state.get("pending") or []) > 1 else {}),
     }
 
 
@@ -11814,13 +11816,29 @@ def answered_since(path, pending):
     return answered
 
 
-def write_attention(session_id, kind, message, notification, plan="", quiet=False, pending=(), at=None):
+MAX_ASKED = 4000  # Characters of what a permission is for: longer than this and it is read on the terminal.
+
+
+def asked_detail(tool_input):
+    """All of what a permission prompt would allow, as text, or "" if it's too long to give whole."""
+    if not isinstance(tool_input, dict):
+        return ""
+    if isinstance(tool_input.get("command"), str):
+        rest = {k: v for k, v in tool_input.items() if k not in ("command", "description", "timeout") and v}
+        text = "\n\n".join(part for part in (tool_input["command"], readable_input(rest) if rest else "") if part)
+    else:
+        text = readable_input(tool_input)
+    return text if len(text) <= MAX_ASKED else ""
+
+
+def write_attention(session_id, kind, message, notification, plan="", quiet=False, pending=(), at=None, detail=""):
     os.makedirs(ATTENTION_DIR, exist_ok=True)
     target = os.path.join(ATTENTION_DIR, session_id + ".json")
     temporary = f"{target}.{os.getpid()}"
     with open(temporary, "w") as handle:
         json.dump({"kind": kind, "message": message, "at": at or time.time(), "notification": notification,
                    **({"plan": plan} if plan else {}), **({"quiet": True} if quiet else {}),
+                   **({"detail": detail} if detail else {}),
                    **({"pending": list(pending)} if pending else {})}, handle)
     replace_file(temporary, target)
 
@@ -12277,7 +12295,7 @@ def record_attention(payload, session_id, event):
             if left:  # Another is still waiting, perhaps untouched by this one.
                 if left != pending:
                     write_attention(session_id, left[0]["kind"], left[0]["message"], previous.get("notification"),
-                                    left[0].get("plan", ""), pending=left, at=left[0]["at"])
+                                    left[0].get("plan", ""), pending=left, at=left[0]["at"], detail=left[0].get("detail", ""))
                 return
         if previous:
             os.unlink(target)
@@ -12327,9 +12345,11 @@ def record_attention(payload, session_id, event):
     answered = answered_since(payload.get("transcript_path"), pending)
     pending = [item for item in pending if item["key"] not in answered]
     pending.append({"tool": payload.get("tool_name"), "key": request_key(payload.get("tool_name"), payload.get("tool_input")),
-                    "kind": kind, "message": message, "at": time.time(), **({"plan": plan} if plan else {})})
+                    "kind": kind, "message": message, "at": time.time(), **({"plan": plan} if plan else {}),
+                    **({"detail": asked_detail(payload.get("tool_input"))} if kind == "permission" and not plan else {})})
     first = pending[0]
-    write_attention(session_id, first["kind"], first["message"], notification, first.get("plan", ""), pending=pending, at=first["at"])
+    write_attention(session_id, first["kind"], first["message"], notification, first.get("plan", ""), pending=pending, at=first["at"],
+                    detail=first.get("detail", ""))
 
 
 # Phone access: a second listener on the local network, with its own token, so turning it off
@@ -14737,7 +14757,16 @@ async function act(path,body){
 // "Type something": a box to write the answer in, sent in place of picking one of the others.
 let answerFor=null;  // The question the reply box answers right now, if any.
 const PLAN_CHANGES='Suggest changes',TYPE_OWN=/^(?:Type something\b|Other \(type your answer|Suggest changes$)/;
-let planTerminal=null;  // The plan review whose terminal was asked for.
+let planTerminal=null;  // The prompt whose terminal was asked for, where the page shows what is asked without it.
+let askedNow={id:null,list:[]};  // The questions of the chat's unanswered question, if it has one.
+// The one of them the menu on the screen is for: all its options are among the menu's. None if two would do.
+function questionOnScreen(options){
+ if(askedNow.id!==histSession)return null;
+ const norm=t=>t.replace(/\s+/g,' ').trim();
+ const same=(asked,label)=>{const a=norm(asked),l=norm(label);return l===a||l.startsWith(a+' \u00b7 ')||(l.length>=20&&a.startsWith(l))};
+ const found=askedNow.list.filter(q=>q.options.length&&q.options.every(o=>options.some(m=>same(o,m.label))));
+ return found.length===1?found[0]:null;
+}
 // Text in the session's own input box in the terminal (such as a message Claude Code put back after an
 // interrupt) shows in the reply box, as it would in Claude Code, and what's sent replaces it there.
 let draftSeen=null,replyDraft=null;
@@ -14930,9 +14959,16 @@ function updateFoot(s){
  renderRefresh(s,s.hosted);
  $('replyForm').hidden=!s.hosted;
  const plan=s.status==='waiting'&&a.plan||'';
- // The plan is what's being decided, so the terminal's copy of it is only shown when asked for.
- $('screen').hidden=!(s.hosted&&waiting)||(!!plan&&planTerminal!==a.at);
  const options=waiting&&menuOptions.at===String(a.at)?menuOptions.list:[];
+ // The terminal is the backup: left out when the buttons were read and what they answer is on the page already,
+ // as the chat's question or the prompt's own diff or input. A plan is on the page whatever was read.
+ const asked=waiting?questionOnScreen(options):null;
+ // With several permissions waiting, the one described may not be the one on screen. Copilot's description may be cut short.
+ const described=permission?s.provider!=='copilot'&&!a.several&&!!(a.diff||a.detail):askedNow.id===histSession&&askedNow.list.length>0;
+ // Before the menu has been read it isn't shown either, so that it doesn't flash up.
+ const read=menuOptions.at===String(a.at);
+ const onPage=waiting&&(read?options.length>0&&(permission?described:!!asked):described);
+ $('screen').hidden=!(s.hosted&&waiting)||((!!plan||onPage)&&planTerminal!==a.at);
  // A question that takes its own answer is answered from the reply box, not a box of its own.
  const own=s.hosted&&options.find(o=>TYPE_OWN.test(o.label));
  answerFor=own?{prompt:a.at,key:own.key,label:own.label}:null;
@@ -14947,7 +14983,8 @@ function updateFoot(s){
  syncDraft(s);
  $('replyNote').textContent=s.hosted?'':s.job?'Started outside this app. To reply, use Open in terminal.':s.inBackground?'This session is running in the background of another one in the same terminal. Switch to it there to reply.':s.provider==='copilot'?'A GitHub Copilot session started in its own terminal, so it is read-only here. Reply there, or use Move into app.':'Started in its own terminal. Reply there.';
  const want=!s.hosted?'':waiting&&options.length?'menu:'+a.at+':'+JSON.stringify(options):permission?'perm:'+a.at:waiting?'wait':s.status==='busy'?'busy':'';
- const shown=(permission?want+'|'+a.at+'|'+(a.message||'')+'|'+(a.diff?1:0):want)+(plan?'|plan:'+plan.length+':'+(planTerminal===a.at):'');
+ const shown=(permission?want+'|'+a.at+'|'+(a.message||'')+'|'+(a.diff?1:0)+'|'+(a.detail||'').length:want)+(plan?'|plan:'+plan.length:'')+
+  (plan||onPage?'|terminal:'+(planTerminal===a.at):'')+(asked?'|'+asked.question:'');
  if(shown===keysFor)return;
  keysFor=shown;$('keys').replaceChildren();
  if(permission){
@@ -14955,19 +14992,21 @@ function updateFoot(s){
   if(a.diff)diffLines(el('div','diff askdetail',$('keys')),a.diff);
   else if(a.detail&&a.detail!==a.message)showCommand($('keys'),a.detail);
  }
+ const terminalButton=()=>{
+  const t=el('button','',$('keys'),planTerminal===a.at?'Hide terminal':'Show terminal');t.type='button';
+  t.addEventListener('click',()=>{planTerminal=planTerminal===a.at?null:a.at;updateFoot(s);$('screen').scrollTop=$('screen').scrollHeight});
+ };
  if(plan){
   const box=el('div','md planview',$('keys'));box.setAttribute('role','region');box.setAttribute('aria-label','Plan');
   markdown(plan,box);
-  if(s.hosted){
-   const t=el('button','',$('keys'),planTerminal===a.at?'Hide terminal':'Show terminal');t.type='button';
-   t.addEventListener('click',()=>{planTerminal=planTerminal===a.at?null:a.at;updateFoot(s)});
-   el('span','break',$('keys'));
-  }
+  if(s.hosted){terminalButton();el('span','break',$('keys'))}
  }
  if(!s.hosted)return;  // Nothing typed here would reach it.
  // A button for each answer on the session's menu, for permissions and questions alike.
  // Until the menu has been read, or if it can't be, permissions get Yes and No and other prompts the keys.
  if(options.length){
+  // With several questions the chat lists them all, so say which of them these answer.
+  if(asked&&askedNow.list.length>1)el('div','askline',$('keys'),asked.question);
   for(const o of options){
    const [label,...more]=o.label.split(' · '),no=/^No\b/.test(label);
    const body={prompt:a.at,key:o.key,label:o.label};
@@ -14986,6 +15025,7 @@ function updateFoot(s){
   }
   if(permission&&!options.some(o=>/^No\b/.test(o.label)))keyButton('Deny','deny',{action:'deny',prompt:a.at});
   else if(!permission)keyButton('Cancel (Esc)','',{action:'escape'});
+  if(onPage&&!plan)terminalButton();
  }
  else if(permission){keyButton('Approve once','primary',{action:'approve',prompt:a.at});keyButton('Deny','deny',{action:'deny',prompt:a.at})}
  else if(want==='wait'){keyButton('↑','',{action:'up'});keyButton('↓','',{action:'down'});keyButton('Enter','primary',{action:'enter'});keyButton('Esc','',{action:'escape'})}
@@ -15462,6 +15502,8 @@ function renderHistory(h){
  body.replaceChildren(...rows);
  for(const v of playing)if(v.isConnected)v.play().catch(()=>{});
  shownMessages=h.messages;
+ const unanswered=[...h.messages].reverse().find(m=>m.question&&m.question.length&&m.pending);
+ askedNow={id:histSession,list:unanswered?unanswered.question:[]};
  renderNotes(h.messages);
  showEcho();
  if(liveRow.isConnected||liveSummary.textContent)body.append(liveRow);  // The live row stays last.
@@ -15867,7 +15909,8 @@ async function loadHistory(){
    const live=cards.get(id)&&cards.get(id).session;
    if(live)$('histHint').textContent=live.cwd+' · pid '+live.pid+(live.hosted?' · keeps running after you close this app':'');
   }
-  if(!h.unchanged){histRev=h.rev;renderHistory(h);renderChanges(h.changes);renderRequests(h.requests||[]);renderBtw(h.btw||[],h.commands||[]);renderContext(h.context)}
+  if(!h.unchanged){const before=JSON.stringify(askedNow);histRev=h.rev;renderHistory(h);const card=cards.get(id);
+   if(card&&JSON.stringify(askedNow)!==before)updateFoot(card.session);renderChanges(h.changes);renderRequests(h.requests||[]);renderBtw(h.btw||[],h.commands||[]);renderContext(h.context)}
   const s=cards.get(id)&&cards.get(id).session;
   let live=null;
   if(s&&(s.hosted||s.provider==='local')&&(s.status==='waiting'||s.status==='busy'||s.panel)){

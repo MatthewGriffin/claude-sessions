@@ -73,6 +73,9 @@ same session inside the app.
 in full, and says what the command is set to where that's known: the model, effort, permissions and the like. Press
 Enter to send what you typed.
 
+**Questions and permission prompts:** the answers are buttons under the chat. The session's terminal is shown only
+when they can't be read, or what they answer isn't on the page; **Show terminal** brings it up anyway.
+
 ## GitHub Copilot CLI sessions
 
 Running `copilot` sessions are listed beside Claude's, each marked with a **Claude** or **Copilot** badge
