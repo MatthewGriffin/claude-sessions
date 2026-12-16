@@ -2142,11 +2142,12 @@ class HookPingTests(unittest.TestCase):
 
     SID = "c6813322-ec0b-465a-b695-0e83efdbde7b"
 
-    def run_hook(self, payload, started, hosted=()):
+    def run_hook(self, payload, started, hosted=(), folder=None):
         pings = []
-        folder = tempfile.mkdtemp()
+        kept, folder = folder, folder or tempfile.mkdtemp()
         env = {"CLAUDE_PID": str(os.getpid())}  # Any process that has a /proc entry.
         with mock.patch.object(app, "ATTENTION_DIR", folder), mock.patch.object(app, "WINDOWS", False), \
+                mock.patch.object(app, "lock_file", lambda handle: None), \
                 mock.patch.object(app.sys, "stdin", io.StringIO(json.dumps({"session_id": self.SID, "cwd": "/x", **payload}))), \
                 mock.patch.object(app, "started_by", lambda pid: (1, "parent") if started else None), \
                 mock.patch.object(app, "hosted_panes", lambda: {os.getpid(): "x", os.getppid(): "x"} if hosted else {}), \
@@ -2154,9 +2155,11 @@ class HookPingTests(unittest.TestCase):
                 mock.patch.dict(os.environ, env), \
                 mock.patch.object(app, "desktop_notify", lambda title, body, urgent, replaces=None: pings.append(title) or 7):
             app.run_hook()
-        with open(os.path.join(folder, self.SID + ".json")) as handle:
+        record = None
+        with contextlib.suppress(OSError), open(os.path.join(folder, self.SID + ".json")) as handle:
             record = json.load(handle)
-        shutil.rmtree(folder)
+        if not kept:
+            shutil.rmtree(folder)
         return pings, record
 
     def test_started_sessions_are_silent_but_still_recorded(self):
@@ -2185,6 +2188,55 @@ class HookPingTests(unittest.TestCase):
         request = {"hook_event_name": "PermissionRequest", "tool_name": "Bash", "tool_input": {"command": "touch x"},
                    "agent_id": "a23870a219a70e3ee", "agent_type": "general-purpose"}
         self.assertEqual(self.run_hook(request, started=False)[0], ["Test subagent (general-purpose) needs permission"])
+
+    def in_turn(self):
+        """run_hook for one session, whose record stays from one event to the next."""
+        folder = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, folder, True)
+        return lambda payload: self.run_hook(payload, started=False, folder=folder)
+
+    def asked(self, name):
+        return {"hook_event_name": "PermissionRequest", "tool_name": "Read", "tool_input": {"file_path": f"/x/{name}.txt"}}
+
+    def ran(self, name, **more):
+        return {**self.asked(name), "hook_event_name": "PostToolUse", **more}
+
+    def test_prompts_asked_side_by_side_are_each_described_in_turn(self):
+        hook = self.in_turn()
+        _, first = hook(self.asked("a"))
+        _, record = hook(self.asked("b"))
+        self.assertEqual((record["message"], record["at"]), (first["message"], first["at"]))  # The screen shows the first.
+        _, record = hook(self.ran("other"))  # A tool that needed no prompt changes nothing.
+        self.assertEqual((record["message"], len(record["pending"])), (first["message"], 2))
+        _, record = hook(self.ran("a"))
+        self.assertEqual((record["kind"], "b.txt" in record["message"], len(record["pending"])), ("permission", True, 1))
+        self.assertIsNone(hook(self.ran("b"))[1])
+
+    def test_a_refused_prompt_is_dropped_once_the_transcript_shows_it(self):
+        hook = self.in_turn()
+        with tempfile.TemporaryDirectory() as folder:
+            transcript = os.path.join(folder, "t.jsonl")
+
+            def entry(block, after):
+                when = datetime.datetime.fromtimestamp(time.time() + after, datetime.timezone.utc).isoformat()
+                return json.dumps({"timestamp": when, "message": {"content": [block]}}) + "\n"
+
+            call = {"type": "tool_use", "id": "t1", "name": "Read", "input": {"file_path": "/x/a.txt"}}
+            hook(self.asked("a"))
+            with open(transcript, "w") as handle:  # An identical call finished long before doesn't answer this one.
+                handle.write(entry(call, -100) + entry({"type": "tool_result", "tool_use_id": "t1"}, -100))
+            _, record = hook({**self.asked("b"), "transcript_path": transcript})
+            self.assertEqual(len(record["pending"]), 2)
+            with open(transcript, "a") as handle:
+                handle.write(entry({**call, "id": "t2"}, 0) + entry({"type": "tool_result", "tool_use_id": "t2", "is_error": True}, 0))
+            _, record = hook({**self.asked("c"), "transcript_path": transcript})
+            self.assertEqual([("b.txt" in p["message"], "c.txt" in p["message"]) for p in record["pending"]], [(True, False), (False, True)])
+
+    def test_the_lines_shown_are_those_of_the_edit_asked_about(self):
+        edits = {n: ("Write", {"file_path": f"/nowhere/{n}.txt", "content": n + "\n"}) for n in ("first", "second")}
+        attention = {"kind": "permission", "message": "Write first.txt"}
+        shown = app.with_edit_diff(attention, types.SimpleNamespace(edits=edits))
+        self.assertEqual(shown["diff"], app.pending_edit_diff(*edits["first"]))
 
 
 class EmulatorGuardTests(unittest.TestCase):

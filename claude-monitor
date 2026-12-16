@@ -5328,9 +5328,11 @@ def with_edit_diff(attention, transcript):
     """A Claude permission prompt for a file edit, with the lines it would change."""
     if not attention or attention.get("kind") != "permission" or not transcript or not transcript.edits:
         return attention
-    tool, given = list(transcript.edits.values())[-1]
-    name = os.path.basename(str(given.get("file_path") or ""))
-    if not name or name not in str(attention.get("message", "")):
+    for tool, given in transcript.edits.values():  # Oldest first, the order they are asked about.
+        name = os.path.basename(str(given.get("file_path") or ""))
+        if name and name in str(attention.get("message", "")):
+            break
+    else:
         return attention  # The prompt is for something else.
     diff = pending_edit_diff(tool, given)
     return {**attention, "diff": diff} if diff else attention
@@ -11768,13 +11770,58 @@ def close_notification(notification):
         pass
 
 
-def write_attention(session_id, kind, message, notification, plan="", quiet=False):
+# Claude Code asks for tools run side by side all at once, then shows their prompts one after another, so the
+# requests still to be answered are kept in the order asked and the record shows the first.
+def request_key(tool, given):
+    return hashlib.sha256(json.dumps([tool, given], sort_keys=True, default=str).encode()).hexdigest()[:16]
+
+
+@contextlib.contextmanager
+def attention_locked():
+    """Hooks for tools side by side run at the same moment, each in a process of its own."""
+    os.makedirs(ATTENTION_DIR, exist_ok=True)
+    with open(os.path.join(ATTENTION_DIR, ".lock"), "w") as lock:
+        lock_file(lock)
+        yield
+
+
+def answered_since(path, pending):
+    """The keys of the pending requests the transcript has a result for. A request that was refused runs no
+    hook, and this is where it shows."""
+    calls, answered = {}, set()
+    try:
+        with open(str(path), "rb") as handle:
+            handle.seek(max(0, os.fstat(handle.fileno()).st_size - 2_000_000))
+            lines = handle.read().split(b"\n")
+    except OSError:
+        return answered
+    asked = {item["key"]: item["at"] for item in pending}
+    for line in lines:
+        if b'"tool_use' not in line:
+            continue
+        try:
+            entry = json.loads(line)
+            when = datetime.datetime.fromisoformat(str(entry.get("timestamp")).replace("Z", "+00:00")).timestamp()
+            for block in entry["message"]["content"]:
+                if block.get("type") == "tool_use":
+                    calls[block.get("id")] = request_key(block.get("name"), block.get("input"))
+                elif block.get("type") == "tool_result":
+                    key = calls.get(block.get("tool_use_id"))
+                    if key in asked and when >= asked[key] - 1:  # Not the same call, made and finished earlier.
+                        answered.add(key)
+        except (ValueError, KeyError, TypeError, AttributeError):
+            continue
+    return answered
+
+
+def write_attention(session_id, kind, message, notification, plan="", quiet=False, pending=(), at=None):
     os.makedirs(ATTENTION_DIR, exist_ok=True)
     target = os.path.join(ATTENTION_DIR, session_id + ".json")
     temporary = f"{target}.{os.getpid()}"
     with open(temporary, "w") as handle:
-        json.dump({"kind": kind, "message": message, "at": time.time(), "notification": notification,
-                   **({"plan": plan} if plan else {}), **({"quiet": True} if quiet else {})}, handle)
+        json.dump({"kind": kind, "message": message, "at": at or time.time(), "notification": notification,
+                   **({"plan": plan} if plan else {}), **({"quiet": True} if quiet else {}),
+                   **({"pending": list(pending)} if pending else {})}, handle)
     replace_file(temporary, target)
 
 
@@ -12204,58 +12251,85 @@ def run_hook():
         event = payload.get("hook_event_name")
         if not SESSION_ID.match(session_id):
             return 0
-        target = os.path.join(ATTENTION_DIR, session_id + ".json")
-        try:
-            with open(target) as handle:
-                previous = json.load(handle)
-        except (OSError, ValueError):
-            previous = None
-        if event in ("UserPromptSubmit", "PostToolUse", "PostToolUseFailure", "SessionEnd"):
-            if previous:
-                os.unlink(target)
-                close_notification(previous.get("notification"))
-            return 0
-        name = session_name(session_id, payload.get("cwd", ""))
-        quiet = False
-        if event == "PermissionRequest":
-            tool = payload.get("tool_name", "a tool")
-            is_question = tool == "AskUserQuestion"
-            # A subagent's request has agent_id and agent_type. Its prompt shows on this session's own screen.
-            who = f"subagent ({clean(payload.get('agent_type') or 'agent')[:40]}) " if payload.get("agent_id") else ""
-            kind, title = ("question", who + "has a question") if is_question else ("permission", who + "needs permission")
-            message = ("Waiting for your answer" if is_question else "Plan ready for review" if tool == "ExitPlanMode"
-                       else describe_tool(tool, payload.get("tool_input")))
-            ping = not previous or time.time() - previous.get("at", 0) > REPEAT_PING_SECONDS
-            urgent = True
-        elif event == "Notification":
-            if previous:
-                return 0  # Already recorded and announced, e.g. by PermissionRequest or Stop.
-            kind, title = "input", "needs you"
-            message = clean(payload.get("message", "")) or "Waiting for you"
-            ping, urgent = True, True
-        elif event == "Stop":
-            # Newer Claude Code lists what is still running; otherwise, on Linux, its open output files show it.
-            running = payload.get("background_tasks") or (open_background_tasks() or {}).get(session_id)
-            kind, title = "done", "is waiting on background tasks" if running else "finished"
-            message = clean(payload.get("last_assistant_message", "")) or "Ready for your reply"
-            # A turn that ends only to wait for subagents, or to take in one's report while others work, isn't
-            # finished, so it isn't announced. The one after the last of them is.
-            quiet = any(isinstance(task, dict) and task.get("type") == "subagent" and task.get("status") == "running"
-                        for task in payload.get("background_tasks") or [])
-            ping = not quiet and (not previous or previous.get("kind") != "done" or bool(previous.get("quiet")))
-            urgent = False
-        else:
-            return 0
-        notification = previous.get("notification") if previous else None
-        # Still recorded below, so the app shows it needs you, just without a ping.
-        if ping and preferences()["notify"] and not hook_session_is_started():
-            notification = desktop_notify(f"{name} {title}", message, urgent, notification) or notification
-        # Claude Code asks to leave plan mode with the plan itself, which is kept to be read on the session's page.
-        asked = payload.get("tool_input") if event == "PermissionRequest" and payload.get("tool_name") == "ExitPlanMode" else None
-        write_attention(session_id, kind, message, notification, str((asked or {}).get("plan") or "")[:MAX_PLAN], quiet)
-    except (OSError, ValueError, TypeError, AttributeError):
+        with attention_locked():
+            record_attention(payload, session_id, event)
+    except (OSError, ValueError, TypeError, AttributeError, KeyError):
         pass
     return 0
+
+
+def record_attention(payload, session_id, event):
+    """Note in the session's record what a hook event says it is waiting on."""
+    target = os.path.join(ATTENTION_DIR, session_id + ".json")
+    try:
+        with open(target) as handle:
+            previous = json.load(handle)
+    except (OSError, ValueError):
+        previous = None
+    pending = list((previous or {}).get("pending") or [])
+    if event in ("UserPromptSubmit", "PostToolUse", "PostToolUseFailure", "SessionEnd"):
+        if pending and event.startswith("PostToolUse"):
+            tool, key = payload.get("tool_name"), request_key(payload.get("tool_name"), payload.get("tool_input"))
+            answered = answered_since(payload.get("transcript_path"), pending) | {key}
+            left = [item for item in pending if item["key"] not in answered
+                    # These two come back with the answers in their input, so only their name matches.
+                    and not (item["tool"] == tool and tool in ("AskUserQuestion", "ExitPlanMode"))]
+            if left:  # Another is still waiting, perhaps untouched by this one.
+                if left != pending:
+                    write_attention(session_id, left[0]["kind"], left[0]["message"], previous.get("notification"),
+                                    left[0].get("plan", ""), pending=left, at=left[0]["at"])
+                return
+        if previous:
+            os.unlink(target)
+            close_notification(previous.get("notification"))
+        return
+    name = session_name(session_id, payload.get("cwd", ""))
+    quiet = False
+    if event == "PermissionRequest":
+        tool = payload.get("tool_name", "a tool")
+        is_question = tool == "AskUserQuestion"
+        # A subagent's request has agent_id and agent_type. Its prompt shows on this session's own screen.
+        who = f"subagent ({clean(payload.get('agent_type') or 'agent')[:40]}) " if payload.get("agent_id") else ""
+        kind, title = ("question", who + "has a question") if is_question else ("permission", who + "needs permission")
+        message = ("Waiting for your answer" if is_question else "Plan ready for review" if tool == "ExitPlanMode"
+                   else describe_tool(tool, payload.get("tool_input")))
+        ping = not previous or time.time() - previous.get("at", 0) > REPEAT_PING_SECONDS
+        urgent = True
+    elif event == "Notification":
+        if previous:
+            return  # Already recorded and announced, e.g. by PermissionRequest or Stop.
+        kind, title = "input", "needs you"
+        message = clean(payload.get("message", "")) or "Waiting for you"
+        ping, urgent = True, True
+    elif event == "Stop":
+        # Newer Claude Code lists what is still running; otherwise, on Linux, its open output files show it.
+        running = payload.get("background_tasks") or (open_background_tasks() or {}).get(session_id)
+        kind, title = "done", "is waiting on background tasks" if running else "finished"
+        message = clean(payload.get("last_assistant_message", "")) or "Ready for your reply"
+        # A turn that ends only to wait for subagents, or to take in one's report while others work, isn't
+        # finished, so it isn't announced. The one after the last of them is.
+        quiet = any(isinstance(task, dict) and task.get("type") == "subagent" and task.get("status") == "running"
+                    for task in payload.get("background_tasks") or [])
+        ping = not quiet and (not previous or previous.get("kind") != "done" or bool(previous.get("quiet")))
+        urgent = False
+    else:
+        return
+    notification = previous.get("notification") if previous else None
+    # Still recorded below, so the app shows it needs you, just without a ping.
+    if ping and preferences()["notify"] and not hook_session_is_started():
+        notification = desktop_notify(f"{name} {title}", message, urgent, notification) or notification
+    # Claude Code asks to leave plan mode with the plan itself, which is kept to be read on the session's page.
+    asked = payload.get("tool_input") if event == "PermissionRequest" and payload.get("tool_name") == "ExitPlanMode" else None
+    plan = str((asked or {}).get("plan") or "")[:MAX_PLAN]
+    if event != "PermissionRequest":
+        write_attention(session_id, kind, message, notification, plan, quiet)
+        return
+    answered = answered_since(payload.get("transcript_path"), pending)
+    pending = [item for item in pending if item["key"] not in answered]
+    pending.append({"tool": payload.get("tool_name"), "key": request_key(payload.get("tool_name"), payload.get("tool_input")),
+                    "kind": kind, "message": message, "at": time.time(), **({"plan": plan} if plan else {})})
+    first = pending[0]
+    write_attention(session_id, first["kind"], first["message"], notification, first.get("plan", ""), pending=pending, at=first["at"])
 
 
 # Phone access: a second listener on the local network, with its own token, so turning it off
