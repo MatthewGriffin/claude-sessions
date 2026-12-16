@@ -1746,6 +1746,24 @@ class PlainPointerTests(unittest.TestCase):
         self.assertEqual(app.rewind_selected(screen), "use the agile pas versions")
 
 
+@unittest.skipUnless(app.WINDOWS, "Only Windows refuses to open a file while it is being replaced.")
+class ReadWhileReplacedTests(unittest.TestCase):
+    def test_a_file_being_replaced_is_read_again_not_taken_for_missing(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "agent.json")
+            local.write_json(path, {"pid": 1})
+            real, refusals = open, [PermissionError(), PermissionError()]
+
+            def busy(*args, **kwargs):
+                if refusals:
+                    raise refusals.pop()
+                return real(*args, **kwargs)
+
+            with mock.patch("builtins.open", busy):
+                self.assertEqual(local.read_json(path), {"pid": 1})
+            self.assertEqual(refusals, [])
+
+
 class EditDialogTests(unittest.TestCase):
     def test_a_message_edited_can_have_its_files_changed(self):
         page = app.PAGE

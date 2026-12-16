@@ -131,11 +131,17 @@ def write_json(path, value):
 
 
 def read_json(path, default=None):
-    try:
-        with open(path, encoding="utf-8") as handle:
-            value = json.load(handle)
-    except (OSError, ValueError):
-        return default
+    for attempt in range(20):
+        try:
+            with open(path, encoding="utf-8") as handle:
+                value = json.load(handle)
+            break
+        except PermissionError:  # Windows: it is being replaced this instant, which isn't the same as not there.
+            if not WINDOWS or attempt == 19:
+                return default
+            time.sleep(0.01)
+        except (OSError, ValueError):
+            return default
     return value if isinstance(value, dict) else default
 
 
