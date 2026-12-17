@@ -1369,6 +1369,55 @@ class PictureTests(unittest.TestCase):
         self.assertEqual([m.get("picture") for m in history.messages if m.get("picture")], [name])
 
 
+@unittest.skipIf(WINDOWS, "sudo is Linux's")
+class AskpassTests(unittest.TestCase):
+    """The box that asks for a sudo password for a session."""
+
+    def test_it_says_who_asks_and_what_would_run(self):
+        folder = tempfile.mkdtemp(prefix="claude-sessions-askpass-")
+        self.addCleanup(shutil.rmtree, folder, True)
+        sid = "11111111-2222-3333-4444-555555555555"
+        entry = lambda block: json.dumps({"message": {"content": [block]}})
+        write_text(os.path.join(folder, "projects", "p", sid + ".jsonl"), entry(
+            {"type": "tool_use", "id": "a", "input": {"command": "sudo dnf install x", "description": "Install x"}}) + "\n")
+        app.write_names({sid: "Game setup"})
+        self.addCleanup(app.write_names, {})
+        with mock.patch.object(app, "CONFIG_DIR", folder), mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": sid}):
+            title, text = app.askpass_words("[sudo] password:", "sudo", ["sudo", "dnf", "install", "x\u202e"])
+        self.assertEqual(title, "sudo password \u2013 Game setup")
+        for part in ("not SSH", "Session: Game setup", "sudo dnf install 'x '", "for: Install x"):
+            self.assertIn(part, text)
+        self.assertNotIn("\u202e", text)
+        self.assertNotIn("sudo is asking", app.askpass_words("Password:", "bash", ["bash"])[1])
+        self.assertIn("NOT SHOWN", app.shown_in_box("x" * 5000))
+
+    def test_only_the_password_reaches_sudo_and_a_session_is_named_as_its_own(self):
+        folder = tempfile.mkdtemp(prefix="claude-sessions-askpass-")
+        self.addCleanup(shutil.rmtree, folder, True)
+        write_text(os.path.join(folder, "kdialog"), "#!/bin/sh\necho pw\n")
+        os.chmod(os.path.join(folder, "kdialog"), 0o700)
+        with mock.patch.object(app.shutil, "which", lambda name: "/usr/bin/" + name):
+            helper = app.askpass_helper()
+        environment = {**os.environ, "PATH": folder + os.pathsep + os.environ["PATH"]}
+        out = subprocess.run([helper, "-a prompt that starts with a dash"], capture_output=True, env=environment, timeout=60)
+        self.assertEqual((out.returncode, out.stdout), (0, b"pw\n"))
+        started = []
+        with mock.patch.object(app, "tmux", lambda *a: started.append(a) or mock.Mock(returncode=0, stderr="")), \
+                mock.patch.object(app, "askpass_helper", lambda: helper):
+            app.new_terminal("s1", folder, ["copilot"])
+            app.new_terminal("s2", folder, ["claude"])
+        self.assertIn("CLAUDE_CODE_SESSION_ID=", started[0])
+        self.assertNotIn("CLAUDE_CODE_SESSION_ID=", started[1])
+
+    def test_the_helper_runs_this_app(self):
+        with mock.patch.object(app.shutil, "which", lambda name: "/usr/bin/" + name):
+            path = app.askpass_helper()
+        with open(path, encoding="utf-8") as handle:
+            self.assertIn('"--askpass=$1"', handle.read())
+        self.assertTrue(os.access(path, os.X_OK))
+        self.assertEqual(app.bullpen_local.command_environment("s", "why")["SUDO_ASKPASS"], path)
+
+
 class SentPictureTests(unittest.TestCase):
     """Pictures in the user's messages to Claude Code, shown in the chat however they were sent."""
 
@@ -7651,7 +7700,7 @@ class LocalPreviewTests(unittest.TestCase):
         agent = local.Agent.__new__(local.Agent)
         agent.__dict__.update(id="s", mode="all", folder=os.path.join(sessions, "s"), check_stop=lambda: None)
 
-        def run(command, root, check_stop, left=None):
+        def run(command, root, check_stop, left=None, environment=None):
             self.write(folder, "made.png")
             return "Saved: made.png", False
 

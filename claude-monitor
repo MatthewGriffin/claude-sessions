@@ -6733,6 +6733,104 @@ def paste_text(session_id, text):
     return tmux("paste-buffer", "-p", "-d", "-b", buffer, "-t", tmux_target(session_id)).returncode == 0
 
 
+ASKPASS_FILE = os.path.join(MONITOR_DIR, "askpass.sh")
+ASKPASS_SHOWN = 1500  # Characters of a command the password box shows before leaving out its middle.
+
+
+def askpass_helper():
+    """The program sudo is to run for a password in a session of Bullpen's, written here, or "" where there's no
+    box to show it in. sudo takes a program with no arguments, hence the script."""
+    if WINDOWS or not (shutil.which("kdialog") or shutil.which("zenity")):
+        return ""
+    text = f'#!/bin/sh\n# Written by Bullpen: asks for a sudo password, saying which session wants it.\nexec {shlex.quote(SCRIPT_PATH)} "--askpass=$1"\n'
+    try:
+        with open(ASKPASS_FILE, encoding="utf-8") as handle:
+            if handle.read() == text:
+                return ASKPASS_FILE
+    except OSError:
+        pass
+    try:
+        os.makedirs(MONITOR_DIR, exist_ok=True)
+        write_json_file_text(ASKPASS_FILE, text)
+        os.chmod(ASKPASS_FILE, 0o700)
+    except OSError:
+        return ""
+    return ASKPASS_FILE
+
+
+def shown_in_box(text):
+    """Text for the password box: nothing that could hide or reorder what's beside it, and not endless."""
+    text = "".join(c if c.isprintable() else " " for c in str(text))
+    if len(text) <= ASKPASS_SHOWN:
+        return text
+    head, tail = ASKPASS_SHOWN * 2 // 3, ASKPASS_SHOWN // 3
+    return f"{text[:head]} \u2026 [{len(text) - head - tail} characters NOT SHOWN] \u2026 {text[-tail:]}"
+
+
+def asking_session(session_id):
+    """The name the app shows for a session, or ""."""
+    if not SESSION_ID.match(session_id):
+        return ""
+    about = bullpen_local.meta(session_id) or {}
+    known = (bullpen_tools.read_json(KNOWN_FILE, {}).get("sessions") or {}).get(session_id) or {}
+    return (read_names().get(session_id) or about.get("name") or (read_titles().get(session_id) or {}).get("title")
+            or about.get("auto_title") or known.get("name") or known.get("title") or about.get("title", "")[:60] or session_id[:8])
+
+
+def claude_sudo_reason(session_id):
+    """What Claude Code said the sudo command it is running is for: the description of its unfinished call."""
+    if not SESSION_ID.match(session_id):
+        return ""
+    for path in glob.glob(os.path.join(glob.escape(CONFIG_DIR), "projects", "*", session_id + ".jsonl")):
+        calls = {}
+        with open(path, "rb") as handle:
+            handle.seek(max(0, os.path.getsize(path) - 500_000))
+            for line in handle:
+                with contextlib.suppress(ValueError, AttributeError, TypeError):
+                    content = (json.loads(line).get("message") or {}).get("content")
+                    for block in content if isinstance(content, list) else []:
+                        if block.get("type") == "tool_use" and "sudo" in str((block.get("input") or {}).get("command", "")):
+                            calls[block.get("id")] = str(block["input"].get("description") or "")
+                        elif block.get("type") == "tool_result":
+                            calls.pop(block.get("tool_use_id"), None)
+        if calls:
+            return list(calls.values())[-1]
+    return ""
+
+
+def askpass_words(prompt, program, arguments):
+    """(title, text) of the password box. program and arguments are those of the process asking."""
+    session_id = os.environ.get("CLAUDE_CODE_SESSION_ID") or os.environ.get("BULLPEN_SESSION", "")
+    name, reason = "", os.environ.get("BULLPEN_REASON", "")
+    with contextlib.suppress(Exception):  # The box has to appear whatever can't be found out.
+        name = asking_session(session_id)
+        reason = reason or claude_sudo_reason(session_id)
+    sudo = program == "sudo"
+    said = ["sudo is asking for your password. This is not SSH." if sudo else
+            f"A program is asking for a password: {shown_in_box(prompt)}",
+            f"Session: {shown_in_box(name or 'unknown')}\nFolder: {shown_in_box(os.getcwd())}",
+            ("Command, which will run with administrator rights:\n" if sudo else "Asked for by:\n")
+            + (shown_in_box(shlex.join(arguments)) if arguments else "(it couldn't be read)")]
+    if reason:
+        said.append(f"The session says it is for: {shown_in_box(reason)}")
+    return f"{'sudo password' if sudo else 'Password'} \u2013 {shown_in_box(name or 'a session')}"[:80], "\n\n".join(said)
+
+
+def run_askpass(prompt):
+    """--askpass: show the box. It takes this process's place, so the password goes straight to whoever asked and
+    is never seen by Bullpen. Closing the box leaves them with none."""
+    program, arguments = "", []
+    with contextlib.suppress(OSError):
+        with open(f"/proc/{os.getppid()}/comm", encoding="utf-8", errors="replace") as handle:
+            program = handle.read().strip()
+        with open(f"/proc/{os.getppid()}/cmdline", "rb") as handle:
+            arguments = [a.decode("utf-8", "replace") for a in handle.read().split(b"\0")[:-1]]
+    title, text = askpass_words(prompt, program, arguments)
+    if shutil.which("kdialog"):  # It reads markup, so the text is given as markup with nothing left to be read as it.
+        os.execvp("kdialog", ["kdialog", "--title", title, "--password", "<qt>" + html.escape(text).replace("\n", "<br>") + "</qt>"])
+    os.execvp("zenity", ["zenity", "--entry", "--hide-text", "--no-markup", "--title", title, "--text", text])
+
+
 def new_terminal(session_id, cwd, command):
     """Start a command in a new hosted terminal. Returns (succeeded, error message)."""
     command = list(command)
@@ -6749,6 +6847,11 @@ def new_terminal(session_id, cwd, command):
                 handle.write(bullpen_local.REASONS + "\n")
             others = os.environ.get("COPILOT_CUSTOM_INSTRUCTIONS_DIRS")
             extra = ["-e", "COPILOT_CUSTOM_INSTRUCTIONS_DIRS=" + (others + "," if others else "") + folder]
+    helper = askpass_helper()
+    if helper:
+        extra += ["-e", "SUDO_ASKPASS=" + helper, "-e", "BULLPEN_SESSION=" + session_id]
+        if command[:1] != ["claude"]:  # One left over in tmux's environment would name another session in the box.
+            extra += ["-e", "CLAUDE_CODE_SESSION_ID="]
     if WINDOWS:
         reply = host_call("new", start=True, timeout=15, name=session_id, cwd=cwd, command=command)
         if reply is None:
@@ -18129,6 +18232,7 @@ def run_setup(verbose=True):
         say("Claude Code is already set up for this app.")
     if install_adopt_skill():
         say(f"Added the /to-app skill ({ADOPT_SKILL}).")
+    askpass_helper()  # For local models' commands, whose agents only look for it.
     written = install_core_skills()
     if written:
         say(f"Added Bullpen's skills: {', '.join(written)}.")
@@ -18776,6 +18880,7 @@ def main():
     parser.add_argument("--memory", action="store_true", help="for a session: show the notes every session shares")
     parser.add_argument("--remember", nargs=2, metavar=("SCOPE", "FACT"), help="for a session: add a note the user approved, for this 'project' or 'all'")
     parser.add_argument("--folder", help="with --memory or --remember, the project folder (default: this one)")
+    parser.add_argument("--askpass", nargs="?", const="", metavar="PROMPT", help=argparse.SUPPRESS)
     parser.add_argument("--session-host", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--local-agent", metavar="ID", help=argparse.SUPPRESS)
     parser.add_argument("--local-models", action="store_true", help=argparse.SUPPRESS)
@@ -18795,6 +18900,8 @@ def main():
         return run_statusline()
     if args.setup:
         return run_setup()
+    if args.askpass is not None:
+        return run_askpass(args.askpass)
     if args.memory or args.remember:
         return run_memory(args.folder, args.remember)
     if args.attach:

@@ -376,6 +376,13 @@ the model, `/compact` and `/clear` wait until it's idle.
   writes notes on it and carries on from those, which can lose detail.
 - Small models make mistakes. Check what one tells you.
 
+## sudo passwords
+
+On Linux, when `sudo` needs a password in a session Bullpen started or resumed (Claude, Copilot or a local model),
+a box names the session, its folder, the whole command, and what the session says it is for. It needs `kdialog` or
+`zenity`. The password goes from that box to `sudo`: Bullpen doesn't see or keep it. Claude and Copilot sessions already running keep
+asking as they did until resumed, and `sudo` in your own terminals is unchanged.
+
 ## Built-in skills
 
 Every install gets these. `--setup` and each start of the app write them to `~/.claude/skills` (Claude Code) and

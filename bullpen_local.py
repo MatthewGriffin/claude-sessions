@@ -2385,12 +2385,25 @@ def change_record(full, before, after):
     return {"filePath": full, "type": "create" if before is None else "update", "structuredPatch": hunks}
 
 
-def run_command(command, folder, check_stop, left=None):
+def command_environment(session_id, reason=""):
+    """What a session's commands run with: so that sudo asks for the password in Bullpen's own box, which says who
+    is asking and why. The desktop's helper calls every such request an SSH one."""
+    environment = dict(os.environ)
+    helper = os.path.join(os.path.dirname(BASE), "askpass.sh")  # Written by the app, where it has a box to show.
+    if not WINDOWS and os.path.isfile(helper):
+        environment.pop("CLAUDE_CODE_SESSION_ID", None)  # Whatever started the app, this isn't its session.
+        environment.update(SUDO_ASKPASS=helper, BULLPEN_SESSION=session_id, BULLPEN_REASON=reason[:300])
+    return environment
+
+
+def run_command(command, folder, check_stop, left=None, environment=None):
     """Run a command in the project folder. Returns (what to tell the model, failed).
 
     Output goes to a file, not a pipe, so something left running in the background can't hold this up.
     left: called with the process group's id when the command has finished but something it started is still running."""
     options = {"cwd": folder, "shell": True, "stdin": subprocess.DEVNULL, "stderr": subprocess.STDOUT}
+    if environment is not None:
+        options["env"] = environment
     if WINDOWS:
         options["creationflags"] = 0x08000000 | 0x00000200  # CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
     else:
@@ -4484,8 +4497,11 @@ class Agent:
                     elif not self.allowed("Run a command", command):
                         return refused
                 began = time.time()
+                reason = ""
+                with contextlib.suppress(ValueError, AttributeError):
+                    reason = str(json.loads(raw).get("reason") or "")
                 result, failed = run_command(command, files.root, self.check_stop, lambda group: append_event(
-                    self.id, "background", group=group, command=command[:300]))
+                    self.id, "background", group=group, command=command[:300]), command_environment(self.id, reason))
                 # "previews", not "pictures": for the user only. The model opens one with read_file if it needs to see it.
                 made = self.pictures_kept(pictures_made(f"{command}\n{result}", files.root, began))
                 return {"result": result + note, "failed": failed, "ran": True,
