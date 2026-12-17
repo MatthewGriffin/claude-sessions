@@ -2911,6 +2911,20 @@ class LocalSessionTests(unittest.TestCase):
         self.assertTrue(events, local.read_events(local.events_path(session_id)))
         return events
 
+    def test_going_round_in_circles_is_stopped_though_no_call_repeats(self):
+        events = self.ended_with(self.start("circle"), "assistant")
+        tools = [e for e in events if e["type"] == "tool"]
+        self.assertEqual(len(tools), local.CIRCLE_STOP)
+        self.assertIn("going round in circles", tools[local.CIRCLE_NOTE - 1]["result"])
+        self.assertEqual(events[-1]["text"], "Here is what I found.")
+
+    def test_reading_on_through_a_file_is_not_going_round(self):
+        with open(os.path.join(self.project, "settings.py"), "w") as handle:
+            handle.write("".join(f"SETTING_{n} = {n}\n" for n in range(20)))
+        events = self.ended_with(self.start("page"), "assistant")
+        self.assertEqual(events[-1]["text"], "I have read it all.")
+        self.assertFalse([e for e in events if e["type"] == "tool" and "going round" in e["result"]])
+
     def test_looking_around_after_a_fresh_start_is_stopped(self):
         session_id = self.start("hello")
         self.ended_with(session_id, "assistant")

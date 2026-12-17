@@ -290,6 +290,8 @@ the model, `/compact` and `/clear` wait until it's idle.
   and shown the exact words and where they'll apply: **this project only**, or **every project** (such as how to
   switch GitHub accounts). The notes are plain text you can edit or delete, in `~/.claude/monitor/local/memory.md`
   (every project) and `~/.claude/monitor/local/memory/` (one file a project); `/memory` shows both.
+- **Going in circles:** when it keeps saying the same thing before a call, or getting the same result, with no file
+  changed, it is told to stop, and then has its tools turned off so that it answers.
 - **Fresh start** (if it then only looks around without changing anything, it is told to report back, and after a while
   has its tools turned off so that it does) works as it does for Claude: the model saves its progress to the project's notes, the chat is
   cleared, and it carries on from the notes. It's only cleared if the model confirms the save and did write something.

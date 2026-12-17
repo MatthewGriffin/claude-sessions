@@ -15,6 +15,8 @@ same key and streams replies the same way. What it replies depends on the last m
   "offered"                    names the tools it was offered
   "mute"                       only ever reasons, and replies with nothing
   "mumble"                     does that once, then answers when told
+  "page"                         says the same before each of seven reads further on in settings.py
+  "circle"                       says the same before each new search, until its tools are off
   "wander"                       searches for something new again and again, until its tools are off
   being asked for a title       writes "Stand-in session title"
   a Fresh start's save prompt   writes HANDOFF.md, then ends with the code it was given
@@ -77,6 +79,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.send({"content": "Waiting for you."})
                 return self.finish("stop")
             return self.call("search", {"text": f"nothing-{time.time_ns()}"})
+        if any(m.get("content") == "circle" for m in request["messages"]):  # The same remark, never the same call.
+            if asked.startswith("(Note from Bullpen: you have been going round"):
+                self.send({"content": "Here is what I found."})
+                return self.finish("stop")
+            self.send({"content": "Let me check the two things that decide whether this will work."})
+            return self.call("search", {"text": f"nothing-{time.time_ns()}"})
+        if any(m.get("content") == "page" for m in request["messages"]):  # Reads on, saying the same each time.
+            read = sum(1 for m in request["messages"] if m["role"] == "tool")
+            if read == 7:
+                self.send({"content": "I have read it all."})
+                return self.finish("stop")
+            self.send({"content": "I'll continue reading the rest of the file to understand it."})
+            return self.call("read_file", {"path": "settings.py", "start_line": read + 1})
         if asked.startswith("crowd") and Handler.crowded < (2 if asked == "crowd twice" else 1):
             Handler.crowded += 1
             problem = {"code": 500, "message": "got exception: speculative batch index 4 is not inside the current "

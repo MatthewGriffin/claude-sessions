@@ -71,6 +71,10 @@ MAX_COMPACTIONS = 6  # For one message. Each forgets what was asked for twice, s
 # Rounds of only looking, in the turn that carries on after a Fresh start, before the model is told to report back,
 # and before its tools are turned off: a note with nothing for it to do has it check the same things over and over.
 CARRY_NOTE_ROUNDS, CARRY_STOP_ROUNDS = 8, 16
+# Going round in circles without the same request twice: how often the same remark before a call, or the same result,
+# comes back with no file changed, before the model is told, and before its tools are turned off.
+CIRCLE_NOTE, CIRCLE_STOP = 3, 5
+CIRCLE_REMARK, CIRCLE_RESULT = 40, 200  # Shorter ones, such as "Running it again." or "(no output)", say little.
 MAX_REPEATS = 3  # Refused repeats after which a model loses its tools, as one that ignores the refusal goes on asking.
 MAX_ROUNDS = 100  # Replies that can use tools in answer to one message, unless /rounds says otherwise.
 ROUNDS_RANGE = (10, 1000)
@@ -4670,6 +4674,8 @@ class Agent:
         asked = {}
         failures = {}  # Error line -> how many results have had it since a file last changed.
         repeats = 0
+        said, got = {}, {}  # A remark before a call, and a result -> how often it has come since a file last changed.
+        circled = False
         looked = 0  # Rounds of tools since a Fresh start, while self.carrying.
         emptied = False  # Whether the last reply held nothing, so it's being asked once more.
         untested, changed_tests, test_runs = False, set(), 0
@@ -4705,6 +4711,8 @@ class Agent:
                         summaries += 1
                         # What it asked for before the summary is gone from its view, so asking again is reasonable.
                         asked.clear()
+                        said.clear()
+                        got.clear()
                         repeats = 0
                         if summaries > MAX_COMPACTIONS:
                             raise ModelError("The conversation filled up and was summarised too many times for one message, so it "
@@ -4719,11 +4727,13 @@ class Agent:
                     if emptied:
                         messages.append({"role": "user", "content": "(Note from Bullpen: your last reply held no answer and no tool "
                                          "request. Either call a tool now, outside your thinking, or give your answer.)"})
-                    stuck = repeats >= MAX_REPEATS
+                    stuck = circled or repeats >= MAX_REPEATS
                     if stuck or self.carrying and looked >= CARRY_STOP_ROUNDS:
                         messages.append({"role": "user", "content": "(Note from Bullpen: you kept repeating a request that had been "
                                          "refused, or kept meeting the same error, so your tools are off for this reply and any request for one is ignored. "
-                                         "Say what you found, what didn't work, and what the user could do.)" if stuck else
+                                         "Say what you found, what didn't work, and what the user could do.)" if stuck and not circled else
+                                         "(Note from Bullpen: you have been going round in circles, so your tools are off for this reply. "
+                                         "Answer the user with what you have found, and say what is still unknown.)" if circled else
                                          "(Note from Bullpen: since the fresh start you have only been checking things, so your tools are off "
                                          "for this reply. Tell the user where things stand and what you need from them.)"})
                         self.note_context(messages, True, memory, skill_names)
@@ -4751,6 +4761,8 @@ class Agent:
                         if size >= self.context_limit // 2 or squeezed > 1:
                             self.compact()
                             asked.clear()
+                            said.clear()
+                            got.clear()
                             repeats = 0
                         else:
                             self.set_state("waiting for room in the model's memory")
@@ -4765,6 +4777,8 @@ class Agent:
                     compacted = True
                     self.compact(keep=False)
                     asked.clear()
+                    said.clear()
+                    got.clear()
                     repeats = 0
                     continue
                 self.partial = []
@@ -4793,6 +4807,10 @@ class Agent:
                     self.name_session([*messages, {"role": "assistant", "content": text}])
                     return
                 looked += 1
+                remark = " ".join(text.lower().split())[:300]
+                # Reading on through a file or a page is announced the same way each time, and is progress.
+                if len(remark) >= CIRCLE_REMARK and not all(c["name"] in ("read_file", "fetch_url") for c in calls):
+                    said[remark] = said.get(remark, 0) + 1
                 for call in calls:
                     self.check_stop()
                     key = (call["name"], without_reason(call["arguments"]))
@@ -4843,6 +4861,19 @@ class Agent:
                                               f"{most_seen} times from different tries. Stop varying the command. Run it once without "
                                               "| sed, | head or | tail, which hide lines and the real exit code, and read all of the "
                                               "error. Then change your approach, or tell the user what is wrong.)")
+                    if "change" in done or call["name"] == "ask_user":
+                        said.clear()
+                        got.clear()
+                    else:
+                        result, around = done.get("result", ""), said.get(remark, 0) if call is calls[-1] else 0
+                        if len(result) >= CIRCLE_RESULT:
+                            got[result] = got.get(result, 0) + 1
+                            around = max(around, got[result])
+                        circled = circled or around >= CIRCLE_STOP
+                        if around == CIRCLE_NOTE:
+                            done["result"] = (f"{result}\n\n(Note from Bullpen: you are going round in circles: {around} times now you "
+                                              "have said the same thing or got the same result. Don't check it again. Answer the user "
+                                              "with what you know, ask them, or try something quite different.)")
                     if "change" in done or call["name"] == "ask_user":  # It's doing the work, or has asked.
                         self.carrying = False
                     if self.carrying and looked == CARRY_NOTE_ROUNDS and call is calls[-1]:
@@ -4851,7 +4882,9 @@ class Agent:
                                           "stop: tell the user where things stand and what you need from them.)")
                     append_event(self.id, "tool", id=call["id"], name=call["name"], **done)
                 if self.steer():
-                    self.carrying = False
+                    said.clear()
+                    got.clear()
+                    circled = self.carrying = False
                     asked.clear()
                     repeats = 0
                     rounds = max(rounds, round_number + most // 2)
