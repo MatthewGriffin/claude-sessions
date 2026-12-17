@@ -2455,7 +2455,8 @@ def pictures_made(text, folder, since):
             continue
         # A second's grace: a file's time can be a little behind the clock's.
         if (path not in found and about.st_mtime >= since - 1 and 0 < about.st_size <= PREVIEW_BYTES
-                and os.path.isfile(path) and any(inside(path, root) for root in roots)):
+                and os.path.isfile(path) and any(inside(path, root) for root in roots)
+                and bullpen_tools.is_picture(path)):  # Such as a "not found" page downloaded under a picture's name.
             found.append(path)
             if len(found) == MAX_PICTURES:
                 break

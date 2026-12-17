@@ -15067,13 +15067,13 @@ function toolPictureBox(m,agent){
  const box=el('div','tpics');
  for(let n=0;n<Math.min(m.images,12);n++){
   const url='/api/tool-image?id='+encodeURIComponent(histSession)+'&tool='+encodeURIComponent(m.id)+'&n='+n+(agent?'&agent='+encodeURIComponent(agent.id):'');
-  if(!toolPictures.has(url)){
+  if(!toolPictures.has(url)){  // One that failed to load is kept as null, so that a redraw doesn't put it back.
    const a=el('a','picture');a.href=url;
    const i=el('img','',a);i.src=url;i.alt='Picture from: '+m.text;i.loading='lazy';
-   i.addEventListener('error',()=>a.remove());
+   i.addEventListener('error',()=>{a.remove();toolPictures.set(url,null)});
    toolPictures.set(url,a);
   }
-  box.append(toolPictures.get(url));
+  if(toolPictures.get(url))box.append(toolPictures.get(url));
  }
  return box;
 }

@@ -7641,7 +7641,8 @@ class LocalPreviewTests(unittest.TestCase):
         os.utime(old, (1, 1))
         new = self.write(folder, "my renders", "front.png")
         side = self.write(folder, "side.png")
-        said = f"cp texture.png x\nSaved: '{new}'\nwrote side.png and missing.png"
+        write_text(os.path.join(folder, "gone.jpg"), "<html>404 Not Found</html>")
+        said = f"cp texture.png x\nSaved: '{new}'\nwrote side.png and missing.png, fetched gone.jpg"
         self.assertEqual(local.pictures_made(said, folder, time.time()), [new, side])
 
     def test_a_command_s_picture_is_kept_and_shown_in_the_chat(self):
