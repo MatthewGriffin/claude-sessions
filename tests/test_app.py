@@ -3992,6 +3992,15 @@ class AdoptTests(unittest.TestCase):
         with mock.patch.object(module.bullpen_local, "SKILLS_DIR", shared):
             self.assertNotIn("shared-memory", module.bullpen_local.find_skills())  # Built in for local models.
 
+    def test_local_models_are_told_what_bullpens_skills_are_for_in_full(self):
+        for name, text in app.core_skills().items():
+            about = app.bullpen_tools.front_matter(text)[0]["description"]
+            if name == "handoff":  # shared-memory is Claude's and Copilot's only.
+                self.assertLessEqual(len(about), app.bullpen_local.MAX_SKILL_LINE)
+                self.assertIn("read one and carry on", about)
+                # In the note itself: whoever reads it may never load the skill.
+                self.assertIn('    # Start here\n    Read all of this before acting. Work in the folder under "In use now"', text)
+
     def test_a_note_added_by_a_session_is_read_back(self):
         folder = tempfile.mkdtemp(prefix="claude-sessions-note-")
         self.addCleanup(shutil.rmtree, folder, ignore_errors=True)

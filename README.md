@@ -383,7 +383,8 @@ Every install gets these. `--setup` and each start of the app write them to `~/.
   skill tells them to ask you first; where their permissions let commands run unasked, nothing else enforces that.
   Local models don't see this skill, as they have `remember` already.
 - **handoff:** writes down where the work stands (in `HANDOFF.md` or the project's existing notes) for another session
-  or agent to carry on.
+  or agent, or the same one after clearing, with what's in use and the next step at the top. It also says how to carry
+  on from such a note.
 
 A skill of your own with the same name is never overwritten. To change one of these, edit it and remove the line
 saying Bullpen keeps it up to date (in both folders). To not use one, switch it off under Tools; deleting it only lasts

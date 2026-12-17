@@ -18238,14 +18238,36 @@ Use `all` instead of `project` for a fact that applies in every folder.
 """,
             "handoff": f"""---
 name: handoff
-description: Write down where the work stands so another session or agent can carry it on. Use when the user asks for a handoff, to save progress, or to stop for now and continue later or elsewhere.
+description: Write a handoff or handover note before clearing or stopping, or read one and carry on. Use for saving progress or continuing from notes.
 ---
 {CORE_SKILL_MARK}
-Update the project's existing progress notes, such as HANDOFF.md, a progress report, AGENTS.md or CLAUDE.md. Create HANDOFF.md in the project folder if there are none.
+## Writing the note
 
-Cover what's done, what's in progress, decisions made and why, what's next, and the exact commands needed. Say what you haven't checked.
+Write it in HANDOFF.md in the project folder, unless the project already keeps progress notes in another file. Whoever reads it knows nothing of this chat, and may be a small model.
 
-Don't start new work, don't commit anything just for this, and don't put passwords, keys or tokens in the notes. Then tell the user which file you wrote.
+Put this first, filled in, in this order:
+
+    # Start here
+    Read all of this before acting. Work in the folder under "In use now", even if your session started somewhere else. What the user says next is news about "Last change" or "Next step". If something isn't here, ask them.
+
+    **Goal:** what the user wants, in their words.
+    **In use now:** the program, version or approach being worked on, and the full path of its folder. Say if that isn't the folder this session was started in.
+    **Not in use:** what was tried or set aside, so nobody goes back to it.
+    **Last change:** what was changed last, in which files, and how to undo it.
+    **Next step:** the one thing to do next. If you're waiting for the user to try something, say what, and what to do if it worked or didn't.
+    **The user said:** their corrections, limits and preferences.
+
+Below that, only what the next step may need: what's done, decisions and why, exact commands and paths, and what hasn't been checked. Leave out the story of the session, and anything that's easy to look up again.
+
+Rewrite what's out of date instead of adding under it: there is one "Start here", at the top, and it is true. Don't start new work, don't commit anything just for this, and don't put passwords, keys or tokens in the note. Then tell the user which file you wrote.
+
+## Carrying on from a note
+
+1. Read the whole note before doing anything else.
+2. Work on what it says is in use, in the folder it gives, even if this session was started somewhere else.
+3. Take what the user says now as news about the "Last change" or "Next step": "it worked, but..." means the last change worked.
+4. Say in two or three lines what's in use and what you'll do next, then do it.
+5. If the note and what you find disagree, or it doesn't say, ask the user instead of searching around.
 """}
 
 
