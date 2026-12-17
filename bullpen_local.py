@@ -68,6 +68,9 @@ ERROR_LINE = re.compile(r"(?i)\b(?:errors?|failed|failure|fatal|exception|not fo
 NO_ERROR = re.compile(r"(?i)\b0\s+(?:errors?|failed|failures?|warnings?)\b|\b(?:errors?|failed|failures?):\s*0\b|\bno errors?\b|"
                       r"\b0 Error\(s\)")
 MAX_COMPACTIONS = 6  # For one message. Each forgets what was asked for twice, so they need a limit of their own.
+# Rounds of only looking, in the turn that carries on after a Fresh start, before the model is told to report back,
+# and before its tools are turned off: a note with nothing for it to do has it check the same things over and over.
+CARRY_NOTE_ROUNDS, CARRY_STOP_ROUNDS = 8, 16
 MAX_REPEATS = 3  # Refused repeats after which a model loses its tools, as one that ignores the refusal goes on asking.
 MAX_ROUNDS = 100  # Replies that can use tools in answer to one message, unless /rounds says otherwise.
 ROUNDS_RANGE = (10, 1000)
@@ -2899,7 +2902,7 @@ def previous_sessions():
                 seen = os.path.getmtime(events_path(session_id))
             except OSError:
                 seen = about.get("created", 0)
-            found.append({"id": session_id, "name": about.get("name") or about.get("title", "")[:60], "cwd": about["cwd"],
+            found.append({"id": session_id, "name": about.get("name") or about.get("auto_title") or about.get("title", "")[:60], "cwd": about["cwd"],
                           "title": about.get("title", ""), "seen": seen, "provider": "local"})
     return found
 
@@ -3371,6 +3374,15 @@ def with_files(text, files):
         fence = "`" * max([3, *(len(run) + 1 for run in re.findall("`{3,}", item["content"]))])
         text += f"\n\nAttached file {item['name']}:\n{fence}\n{item['content']}\n{fence}"
     return text.strip()
+
+
+# A session named by its own model: when it's looked at again, as the app does for Claude's and Copilot's.
+NAME_MIN_MESSAGES, NAME_GAP_SECONDS, NAME_TOKENS = 2, 300, 2000
+NAME_PROMPT = ("(Note from Bullpen, not from the user: write a title of at most six words saying what this session is "
+               "working on now. If the current title still fits, repeat it exactly. Reply with only the title, and use "
+               "no tools. Current title: {current})")
+# Bullpen's own prompts say nothing of the work, and a title made from them reads "HANDOFF progress notes".
+OWN_PROMPTS = ("Before this chat is cleared", "This chat was just cleared", "Your last request failed")
 
 
 SUMMARY_PROMPT = """You are keeping the log of a coding session, whose conversation has grown too long to go on with. \
@@ -4524,6 +4536,7 @@ class Agent:
         return {"result": "Remembered.", "failed": False}
 
     noting = False  # Writing the notes of a Fresh start.
+    carrying = False  # Carrying on after one, with nothing changed yet and nothing heard from the user.
     saved = ""  # The code of the one whose notes are saved, until anything else happens.
     why_unsaved = ""
 
@@ -4542,15 +4555,42 @@ class Agent:
         self.set_state("working")
         self.stop_turn.clear()
         self.noting = kind == "notes"
+        self.carrying = kind == "carry-on"
         try:
             self.answer(str(item.get("text", "")), (), kind == "carry-on")  # Carrying on approves nothing by itself.
         finally:
-            self.noting = False
+            self.noting = self.carrying = False
             self.stop_turn.clear()
         if kind == "notes":
             self.why_unsaved = unsaved(read_events(events_path(self.id)), code)
             self.saved = "" if self.why_unsaved else code
         self.set_state("idle")
+
+    def name_session(self, messages):
+        """Have the model title its own session, after a reply. The question goes on the end of the request just made,
+        so the model reads only that again: a request of its own would cost the session its cache."""
+        named = self.about.get("named") or {}
+        said = sum(1 for e in read_events(events_path(self.id)) if e.get("type") == "user")
+        if (self.noting or not titled_by_itself() or self.about.get("name") or waiting_inbox(self.id)
+                or self.asked_now.startswith(OWN_PROMPTS)
+                or self.id in (read_json(os.path.join(os.path.dirname(BASE), "names.json"), {}) or {})):  # Renamed by the user.
+            return
+        if named and (said - named.get("at", 0) < NAME_MIN_MESSAGES or time.time() - named.get("time", 0) < NAME_GAP_SECONDS):
+            return
+        marks = self.sent_marks
+        try:
+            current = self.about.get("auto_title") or "none"
+            text, _, _ = self.reply([*messages, {"role": "user", "content": NAME_PROMPT.format(current=current)}],
+                                    shown_live=False, limits={"max_tokens": NAME_TOKENS})
+            title = "" if self.cut else clean_title(text)
+            if title:
+                self.about["auto_title"] = title
+        except Exception:  # Stopped, or the model couldn't: the name stays as it was.
+            pass
+        finally:
+            self.sent_marks, self.partial, self.cut = marks, [], False  # As if it hadn't been asked.
+        self.about["named"] = {"at": said, "time": time.time()}  # Failed or not, so it isn't asked after every reply.
+        write_json(os.path.join(self.folder, "meta.json"), self.about)
 
     def steer(self):
         """Hand over messages sent while it was working, between one round of tools and the next. Returns whether any were."""
@@ -4630,6 +4670,7 @@ class Agent:
         asked = {}
         failures = {}  # Error line -> how many results have had it since a file last changed.
         repeats = 0
+        looked = 0  # Rounds of tools since a Fresh start, while self.carrying.
         emptied = False  # Whether the last reply held nothing, so it's being asked once more.
         untested, changed_tests, test_runs = False, set(), 0
         most = rounds = tool_rounds()
@@ -4678,10 +4719,13 @@ class Agent:
                     if emptied:
                         messages.append({"role": "user", "content": "(Note from Bullpen: your last reply held no answer and no tool "
                                          "request. Either call a tool now, outside your thinking, or give your answer.)"})
-                    if repeats >= MAX_REPEATS:
+                    stuck = repeats >= MAX_REPEATS
+                    if stuck or self.carrying and looked >= CARRY_STOP_ROUNDS:
                         messages.append({"role": "user", "content": "(Note from Bullpen: you kept repeating a request that had been "
                                          "refused, or kept meeting the same error, so your tools are off for this reply and any request for one is ignored. "
-                                         "Say what you found, what didn't work, and what the user could do.)"})
+                                         "Say what you found, what didn't work, and what the user could do.)" if stuck else
+                                         "(Note from Bullpen: since the fresh start you have only been checking things, so your tools are off "
+                                         "for this reply. Tell the user where things stand and what you need from them.)"})
                         self.note_context(messages, True, memory, skill_names)
                         # The tools are still listed, though none is run: without the list the request would differ from its
                         # first line on, and the model would read the whole conversation again.
@@ -4689,7 +4733,8 @@ class Agent:
                         if calls and not text:  # It took no notice, so without them after all: that gets an answer.
                             text, _, usage = self.ask(messages, tools=False)
                         calls = []
-                        text = text or "I got stuck repeating the same request, and couldn't finish."
+                        text = text or ("I got stuck repeating the same request, and couldn't finish." if stuck else
+                                        "I've been checking things since the fresh start without getting further. What should I do next?")
                     else:
                         self.note_context(messages, True, memory, skill_names)
                         text, calls, usage = self.ask(messages)
@@ -4745,7 +4790,9 @@ class Agent:
                             asked.clear()
                             rounds += most // 2  # Room to fix what failed.
                             continue
+                    self.name_session([*messages, {"role": "assistant", "content": text}])
                     return
+                looked += 1
                 for call in calls:
                     self.check_stop()
                     key = (call["name"], without_reason(call["arguments"]))
@@ -4796,8 +4843,15 @@ class Agent:
                                               f"{most_seen} times from different tries. Stop varying the command. Run it once without "
                                               "| sed, | head or | tail, which hide lines and the real exit code, and read all of the "
                                               "error. Then change your approach, or tell the user what is wrong.)")
+                    if "change" in done or call["name"] == "ask_user":  # It's doing the work, or has asked.
+                        self.carrying = False
+                    if self.carrying and looked == CARRY_NOTE_ROUNDS and call is calls[-1]:
+                        done["result"] = (f"{done.get('result', '')}\n\n(Note from Bullpen: you have looked into things {looked} times "
+                                          "since the fresh start without changing anything. Unless you know exactly what to do next, "
+                                          "stop: tell the user where things stand and what you need from them.)")
                     append_event(self.id, "tool", id=call["id"], name=call["name"], **done)
                 if self.steer():
+                    self.carrying = False
                     asked.clear()
                     repeats = 0
                     rounds = max(rounds, round_number + most // 2)
@@ -4871,6 +4925,25 @@ class Agent:
             watcher.join(5)
             remove(os.path.join(LEASES, self.id + ".json"))
             remove(os.path.join(self.folder, "agent.json"))
+
+
+def clean_title(text):
+    """A title from what a model wrote: one short line, or "" if it isn't one."""
+    line = next((l.strip() for l in str(text).splitlines() if l.strip()), "")
+    line = line.strip(" \"'`*#_.")
+    line = re.sub(r"^(?:title|session title)\s*:\s*", "", line, flags=re.I).strip(" \"'`*#_.")
+    line = " ".join(line.split())
+    refused = re.match(r"(?:i\b|sorry|as an ai|unable|there is no|no title)", line, re.I)
+    return "" if not line or len(line) < 3 or len(line.split()) > 10 or refused else line[:60]
+
+
+def titled_by_itself():
+    """Whether sessions are named by their own AI, which for a local model is its agent's job: it is the app's
+    "title_by" setting, left at "same"."""
+    if os.environ.get("CLAUDE_SESSIONS_NO_TITLES"):
+        return False
+    saved = read_json(os.path.join(os.path.dirname(BASE), "title_by.json"), {}) or {}
+    return saved.get("by") not in ("claude", "copilot", "off")
 
 
 def run_agent(session_id):

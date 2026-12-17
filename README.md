@@ -205,7 +205,8 @@ or autopilot, with a model of your choice), a Copilot session can be driven like
 - **Session titles** follow what a session is working on. A cheap model (Claude Haiku, or Copilot's cheapest) reads
   its recent messages after every couple of your own and writes a short title, and again after a Fresh start. A
   name you give with Rename, or type in a terminal, is never changed. Settings > General says who writes them; by
-  default each session's own AI does, so a local session is titled only if you choose Claude or Copilot there.
+  default each session's own AI does. A local model names its own session after a reply, by one more question at
+  the end of that conversation, so what it has already read stays cached.
 - **Edit** and **Delete** under each of your messages take the conversation back to before it: that message and
   everything after it leave the chat and what the model is given, and Edit then sends your new version from there.
   Files the model changed stay as they are. Claude and Copilot do it with their own `/rewind`. Their session
@@ -289,7 +290,8 @@ the model, `/compact` and `/clear` wait until it's idle.
   and shown the exact words and where they'll apply: **this project only**, or **every project** (such as how to
   switch GitHub accounts). The notes are plain text you can edit or delete, in `~/.claude/monitor/local/memory.md`
   (every project) and `~/.claude/monitor/local/memory/` (one file a project); `/memory` shows both.
-- **Fresh start** works as it does for Claude: the model saves its progress to the project's notes, the chat is
+- **Fresh start** (if it then only looks around without changing anything, it is told to report back, and after a while
+  has its tools turned off so that it does) works as it does for Claude: the model saves its progress to the project's notes, the chat is
   cleared, and it carries on from the notes. It's only cleared if the model confirms the save and did write something.
 - **Skills:** instructions you write for particular tasks, each in `~/.agents/skills/<name>/SKILL.md`
   (a `description:` line at the top says what it's for). The model is told their names and descriptions, and reads

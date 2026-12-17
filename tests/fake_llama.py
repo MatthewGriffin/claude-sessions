@@ -15,6 +15,8 @@ same key and streams replies the same way. What it replies depends on the last m
   "offered"                    names the tools it was offered
   "mute"                       only ever reasons, and replies with nothing
   "mumble"                     does that once, then answers when told
+  "wander"                       searches for something new again and again, until its tools are off
+  being asked for a title       writes "Stand-in session title"
   a Fresh start's save prompt   writes HANDOFF.md, then ends with the code it was given
   anything else                "You said: ..."
 """
@@ -67,6 +69,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
+        if asked.startswith("(Note from Bullpen, not from the user: write a title"):
+            self.send({"content": '"Stand-in session title."'})
+            return self.finish("stop")
+        if any(m.get("content") == "wander" for m in request["messages"]):  # Never the same thing twice.
+            if asked.startswith("(Note from Bullpen: since the fresh start"):
+                self.send({"content": "Waiting for you."})
+                return self.finish("stop")
+            return self.call("search", {"text": f"nothing-{time.time_ns()}"})
         if asked.startswith("crowd") and Handler.crowded < (2 if asked == "crowd twice" else 1):
             Handler.crowded += 1
             problem = {"code": 500, "message": "got exception: speculative batch index 4 is not inside the current "

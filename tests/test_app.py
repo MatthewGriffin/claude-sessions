@@ -2911,6 +2911,42 @@ class LocalSessionTests(unittest.TestCase):
         self.assertTrue(events, local.read_events(local.events_path(session_id)))
         return events
 
+    def test_looking_around_after_a_fresh_start_is_stopped(self):
+        session_id = self.start("hello")
+        self.ended_with(session_id, "assistant")
+        local.post(session_id, "carry-on", text="wander")
+        events = self.ended_with(session_id, "assistant", turns=2)
+        tools = [e for e in events if e["type"] == "tool"]
+        self.assertEqual(len(tools), local.CARRY_STOP_ROUNDS)
+        self.assertIn("without changing anything", tools[local.CARRY_NOTE_ROUNDS - 1]["result"])
+        self.assertEqual(events[-1]["text"], "Waiting for you.")
+
+    def test_fresh_start_asks_for_the_same_note_as_the_handoff_skill(self):
+        for prompt in (app.SAVE_PROMPT, app.COPILOT_SAVE_PROMPT):
+            self.assertIn(app.START_HERE, prompt.format(code="x"))
+        self.assertIn('    # Start here\n    Read all of this', app.core_skills()["handoff"])
+
+    def test_the_model_names_its_own_session(self):
+        with mock.patch.dict(os.environ, {"CLAUDE_SESSIONS_NO_TITLES": ""}):
+            session_id = self.start("please look over the retry settings")
+            events = self.ended_with(session_id, "assistant")
+        self.assertTrue(wait_for(lambda: local.meta(session_id).get("auto_title") == "Stand-in session title", 20))
+        self.assertEqual([e["type"] for e in events], ["session", "user", "assistant"])  # Not part of the chat.
+        self.monitor.invalidate()
+        self.assertEqual(self.monitor.current(session_id)["name"], "Stand-in session title")
+        app.rename_session(self.monitor, {"id": session_id, "name": "My own"})
+        self.assertEqual(self.monitor.current(session_id)["name"], "My own")
+
+    def test_a_renamed_session_is_not_asked_for_a_title(self):
+        agent = local.Agent.__new__(local.Agent)
+        agent.id, agent.about, agent.noting, agent.asked_now = "renamed-session", {}, False, "hello"
+        agent.reply = mock.Mock(side_effect=AssertionError("asked"))
+        with mock.patch.dict(os.environ, {"CLAUDE_SESSIONS_NO_TITLES": ""}), mock.patch.object(local, "read_events", lambda path: []):
+            app.write_names({agent.id: "My own"})
+            self.addCleanup(app.write_names, {})
+            agent.name_session([])
+        agent.reply.assert_not_called()
+
     def test_an_empty_reply_is_asked_for_again_and_its_thinking_kept(self):
         session_id = self.start("mumble")
         events = self.ended_with(session_id, "assistant")
