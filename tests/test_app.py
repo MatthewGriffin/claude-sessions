@@ -2907,7 +2907,99 @@ class LocalFileToolTests(unittest.TestCase):
         self.assertEqual(messages[2]["tool_call_id"], "a")
 
 
-class LocalSessionTests(unittest.TestCase):
+class ToolHostMixin:
+    """Another computer's tool host, served from this process on the loopback address, with a folder standing in for its project."""
+
+    def host_up(self):
+        saved = local.read_json(local.SETTINGS_FILE, {}) or {}
+        self.addCleanup(local.write_json, local.SETTINGS_FILE, saved)
+        self.laptop = os.path.realpath(tempfile.mkdtemp(prefix="laptop-project-"))
+        self.addCleanup(shutil.rmtree, self.laptop, True)
+        with open(os.path.join(self.laptop, "settings.py"), "w") as handle:
+            handle.write("MAX_RETRIES = 99\n")
+        local.save_tools("on")
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), local.ShareHandler)
+        self.server.daemon_threads = True
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        self.address = f"127.0.0.1:{self.server.server_port}"
+
+    def pair_for_tools(self):
+        ok, said = local.start_pairing(self.address, tools=True)
+        self.assertTrue(ok, said)
+        (waiting,) = local.pending_pairings()
+        self.assertTrue(waiting["tools"])
+        self.assertTrue(local.answer_pairing(waiting["id"], True))
+        ok, said = local.check_pairing()
+        self.assertTrue(ok, said)
+        (host,) = local.tool_hosts().values()
+        return host
+
+
+class ToolHostTests(ToolHostMixin, unittest.TestCase):
+    def test_only_a_paired_computer_with_a_fresh_signed_request_is_served(self):
+        self.host_up()
+        host = self.pair_for_tools()
+        self.assertEqual(host["address"], self.address)
+        self.assertEqual(local.tools_call(host, "hello", {"folder": self.laptop})["root"], self.laptop)
+        files = local.RemoteFiles(host, self.laptop)
+        self.assertIn("MAX_RETRIES = 99", files.read_file("settings.py"))
+        self.assertEqual(files.list_files(), "settings.py")
+        self.assertRaises(local.Refused, files.read_file, "../outside.txt")  # Only the project folder, as for any session.
+        full, before, after = files.plan_write("new/a.txt", "hi\n")
+        files.commit(full, before, after)
+        with open(os.path.join(self.laptop, "new", "a.txt")) as handle:
+            self.assertEqual(handle.read(), "hi\n")
+        self.assertRaises(local.Refused, files.commit, full, None, "again\n")  # It changed since it was planned.
+        self.assertEqual(files.run("echo ran", lambda: None), ("Exit code 0.\nran", False))
+        # Signed by the key, once, and recently. A copy, a forgery or a switched-off host is refused.
+        def raw(headers, body=b"{}", path="/tools/hello"):
+            connection = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=10)
+            connection.request("POST", path, body, headers)
+            return connection.getresponse().status
+        def signed(stamp=None, nonce=None, secret=None, body=b"{}", path="/tools/hello"):
+            stamp, nonce = stamp or str(int(time.time())), nonce or secrets.token_hex(12)
+            sig = local.tools_signature(secret or host["secret"], "POST", path, stamp, nonce, hashlib.sha256(body).hexdigest())
+            return {"X-Bullpen-Id": host["id"], "X-Bullpen-Time": stamp, "X-Bullpen-Nonce": nonce, "X-Bullpen-Sig": sig}
+        once = signed()
+        self.assertEqual((raw(once), raw(once)), (200, 401))
+        self.assertEqual(raw(signed(stamp=str(int(time.time()) - 600))), 401)
+        self.assertEqual(raw(signed(secret="x" * 40)), 401)
+        self.assertEqual(raw(signed(body=b"{}"), body=b'{"folder": "/"}'), 401)  # Signed for other words.
+        self.assertEqual(raw({"Authorization": "Bearer " + host["secret"]}), 401)  # The secret alone is nothing.
+        local.revoke_tool_peer(local.tools_settings()["peers"][0]["id"])
+        self.assertEqual(raw(signed()), 401)
+        local.save_tools("off")
+        self.assertRaises(local.ToolsError, local.tools_call, host, "hello", {})
+
+    def test_stopping_a_session_ends_the_command_running_on_the_other_computer(self):
+        self.host_up()
+        files = local.RemoteFiles(self.pair_for_tools(), self.laptop)
+        marker = os.path.join(self.laptop, "still-running")
+        began = time.time()
+
+        def stop():
+            if time.time() - began > 1.5:
+                raise local.Stopped
+        token = "stop" + secrets.token_hex(6)  # Nothing else running has this in its name.
+        command = f"touch {marker}; sleep 60 # {token}" if not local.WINDOWS else "ping -n 60 127.0.0.1"
+        with self.assertRaises(local.Stopped):
+            files.run(command, stop)
+        self.assertLess(time.time() - began, 10)
+        time.sleep(1)  # Given a moment to go.
+        self.assertTrue(os.path.exists(marker) or local.WINDOWS)
+        pids = subprocess.run(["pgrep", "-f", token], capture_output=True, text=True).stdout.split() if not local.WINDOWS else []
+        self.assertEqual(pids, [])
+
+    def test_a_computer_sharing_only_models_cannot_be_asked_to_run_anything(self):
+        self.host_up()
+        local.save_tools("off")
+        ok, said = local.start_pairing(self.address, tools=True)
+        self.assertFalse(ok, said)
+
+
+class LocalSessionTests(ToolHostMixin, unittest.TestCase):
     """A whole local session, with real agent and model manager processes and a stand-in for llama.cpp."""
 
     def setUp(self):
@@ -3237,6 +3329,31 @@ class LocalSessionTests(unittest.TestCase):
         session = self.asked(session_id)
         self.assertEqual([p["key"] for p in session["attention"]["parts"]], ["ls"])
         self.answer(session, "deny")
+
+    def test_a_session_can_run_its_files_and_commands_on_another_computer(self):
+        self.host_up()
+        host = self.pair_for_tools()
+        session_id = self.start("hello")
+        self.ended_with(session_id, "assistant")
+        local.post(session_id, "set", host={"id": host["id"], "folder": self.laptop})
+        app.send_reply(self.monitor, {"id": session_id, "text": "read settings.py"})
+        events = self.ended_with(session_id, "assistant", turns=2)
+        self.assertEqual(events[-1]["text"], "It says: 1: MAX_RETRIES = 99")  # The other folder's file, not this one's.
+        app.send_reply(self.monitor, {"id": session_id, "text": "x pwd"})
+        self.answer(self.asked(session_id), "allow")
+        events = self.ended_with(session_id, "assistant", turns=3)
+        self.assertEqual(events[-1]["text"], "It says: Exit code 0.\n" + self.laptop)
+        app.send_reply(self.monitor, {"id": session_id, "text": "w new/hello.txt"})
+        self.answer(self.asked(session_id), "allow")
+        self.ended_with(session_id, "assistant", turns=4)
+        self.assertTrue(os.path.exists(os.path.join(self.laptop, "new", "hello.txt")))
+        self.assertFalse(os.path.exists(os.path.join(self.project, "new", "hello.txt")))
+        self.assertEqual(self.monitor.current(session_id)["runsOn"], host["name"])
+        # Back to this computer from the next message.
+        local.post(session_id, "set", host=None)
+        app.send_reply(self.monitor, {"id": session_id, "text": "read settings.py"})
+        events = self.ended_with(session_id, "assistant", turns=5)
+        self.assertEqual(events[-1]["text"], "It says: 1: MAX_RETRIES = 7")
 
     def test_a_named_file_goes_unasked_and_allow_all_stops_the_questions(self):
         session_id = self.start("write a.txt")  # The stand-in writes the file named after "write".

@@ -111,6 +111,20 @@ and asks again.
 What is sent, including file contents the model reads, **isn't encrypted**, so use it only on a network you trust. Off
 until you turn it on; the sharing computer must have Bullpen running, and allow port 8790 through its firewall.
 
+**Run a session's files and commands on another computer** (say, a laptop that can reach devices the desktop can't). The
+conversation and the model stay where the session is; its `read_file`, `list_files`, `search`, `write_file`, `edit_file` and
+`run_command` happen on the other computer, in its copy of the project. On the laptop, **Settings**, **Model sharing**: turn on
+**Let computers I allow run commands and change files on this one** (it's off until you do, and apart from sharing models).
+On the desktop, press **Find computers**, then **Connect to run commands**, and on the laptop check the 6-digit code and press
+**Allow**. In any local session, type `/runon NAME` (or `/runon NAME FOLDER` if the project is elsewhere there, as when
+the laptop runs Windows) and from its next message it works over there. `/runon here` brings it back. It keeps the conversation
+and the session's permissions, so in **Allow everything** mode its commands run on the laptop without asking, and commands
+you've allowed for the session count there. Not yet for files over there: pictures, and `/undo`. Local sessions only: Claude
+Code and Copilot run their own tools. Each request is signed with a secret that never crosses the network, and a stale or
+copied one is refused, but what is sent, including file contents and command output, **isn't encrypted**, so use it only on a
+network you trust. A command on the laptop runs as the laptop's user: only allow computers whose sessions you trust, and
+**Revoke** one at any time. Pressing Stop ends the command over there too.
+
 **Permission prompts are explained.** Under a prompt Bullpen shows, **What it would do** says what the action is
 trying to do, in a line, and adds a warning only for something to be careful of. By default it's written by a **second, fresh
 instance from the same provider**: that provider's cheapest model for Claude (Haiku) or Copilot, or the same model for

@@ -1470,6 +1470,7 @@ class Monitor:
             "job": "", "hosted": False, "tmux": None, "attention": attention, "heldBusy": False, "panel": False,
             "waitingFor": "", "draft": "", "mode": bullpen_local.MODES.get(state.get("mode"), "Auto"),
             "undo": undo_offer(session["sessionId"]),
+            "runsOn": run_site(session),
         }
 
     @staticmethod
@@ -6209,6 +6210,8 @@ class LocalHistoryReader(HistoryReader):
             self._add_note("Permissions changed to: " + bullpen_local.MODES.get(event.get("mode"), "unknown"))
         elif kind == "tools":
             self._add_note("The tools this session has were changed")
+        elif kind == "host":
+            self._add_note("Files and commands are now on " + (clean(str(event.get("host") or "")) or "this computer"))
         elif kind == "model":
             self._add_note("Model changed to " + clean(str(event.get("model", ""))))
         elif kind == "clear":
@@ -6397,6 +6400,9 @@ def local_commands(cwd="", model=""):
               ("ask", "question", "The same as /btw", []),
               ("goal", "[text|off]", "Keep one objective in view", []),
               ("undo", "", "Put back the files the last message's edits changed", []),
+              ("runon", "[computer|here] [folder]", "Run this session's commands and file changes on another computer, or back here",
+               [{"value": "here", "description": "This computer"},
+                *({"value": h["name"], "description": h["address"]} for h in bullpen_local.tool_hosts().values())]),
               ("tests", "[command|off]", "After changes, run this test command and have failures fixed", []),
               ("web", "[on|off]", "Let local sessions open web pages and search, or not", []),
               ("websearch", "[address|off]", "Search the web through your own SearXNG server", []),
@@ -6420,6 +6426,13 @@ def local_commands(cwd="", model=""):
                        for name, skill in sorted(bullpen_tools.find_skills(cwd).items()) if cwd and name not in taken and skill["local"]]
 
 
+def run_site(about):
+    """The name of the other computer a local session's files and commands are on, or ""."""
+    host = (about.get("host") or {}) if isinstance(about.get("host"), dict) else {}
+    found = bullpen_local.tool_hosts().get(str(host.get("id")))
+    return (found.get("name") or found["address"]) if found else ("another computer" if host else "")
+
+
 def with_current(commands, now, picked):
     """Add to each of Bullpen's or the program's own commands what it is set to, and mark the option that is.
     A command of the user's, or a skill, may share a name and is left alone. now and picked are by command; an
@@ -6439,6 +6452,43 @@ def with_current(commands, now, picked):
                                           for o in options]
         result.append(command)
     return result
+
+
+def run_on(monitor, session, value):
+    """/runon: where a local session's files and commands are. Returns (succeeded, message)."""
+    about = bullpen_local.meta(session["id"]) or {}
+    hosts = bullpen_local.tool_hosts()
+    now = run_site(about)
+    if not value:
+        names = ", ".join(h["name"] or h["address"] for h in hosts.values()) or "none paired yet (Settings, Model sharing)"
+        return True, (f"Its files and commands are on {now}." if now else "Its files and commands are on this computer.") + f" Computers it can use: {names}."
+    if session["status"] != "idle":
+        return False, "/runon has to wait until it's idle."
+    word, _, folder = value.strip().partition(" ")
+    folder = folder.strip().strip('"')
+    if value.strip().lower() in ("here", "this", "off", "local"):
+        bullpen_local.post(session["id"], "set", host=None)
+        monitor.invalidate()
+        return True, "Its files and commands are on this computer again."
+    # The name may have spaces in it, so the longest one the value starts with.
+    chosen = max((h for h in hosts.values() for n in [h["name"] or h["address"]] if value.strip().lower().startswith(n.lower())),
+                 key=lambda h: len(h["name"] or h["address"]), default=None)
+    if not chosen:
+        return False, f"No paired computer is called {word}. Pair it in Settings, under Model sharing."
+    folder = value.strip()[len(chosen["name"] or chosen["address"]):].strip().strip('"') or about.get("cwd", "")
+    try:
+        info = bullpen_local.tools_call(chosen, "hello", {"folder": folder})
+    except bullpen_local.ToolsError as exc:
+        return False, str(exc)
+    if not info.get("root"):
+        return False, (f"There is no folder {folder} on {chosen['name']}. Say which one, as /runon {chosen['name']} "
+                       f"{'C:\\Users\\you\\project' if info.get('windows') else '/home/you/project'}")
+    bullpen_local.post(session["id"], "set", host={"id": chosen["id"], "folder": info["root"]})
+    monitor.invalidate()
+    mode = bullpen_local.MODES.get(about.get("mode"), "Auto")
+    return True, (f"From its next message, files and commands are on {chosen['name']}, in {info['root']}. The conversation and the model stay here. "
+                  f"Permissions stay as they are ({mode})" + (": it will run commands there without asking." if about.get("mode") == "all" else ".")
+                  + " Commands you've allowed for this session count there too. Pictures and undo aren't available for files over there.")
 
 
 def local_current(session_id, state):
@@ -6571,6 +6621,8 @@ def local_command(monitor, session, name, value):
         bullpen_local.post(session["id"], "set", goal=goal)
         monitor.invalidate()
         return True, f"Goal: {goal}" if goal else "The goal is cleared."
+    if name == "runon":
+        return run_on(monitor, session, value)
     if name == "undo":
         if session["status"] != "idle":
             return False, "/undo has to wait until it's idle."
@@ -12643,6 +12695,25 @@ def share_models(monitor, request):
     return (False, error) if error else (True, bullpen_local.share_state())
 
 
+def tools_host_settings(monitor, request):
+    """This computer as a place for other computers' sessions to run: on or off, who may, and the computers it can work on."""
+    action = request.get("action")
+    if action == "revoke":
+        if not bullpen_local.revoke_tool_peer(str(request.get("id", ""))):
+            return False, "That computer has already been removed."
+    elif action == "forget":
+        if not bullpen_local.forget_tool_host(str(request.get("id", ""))):
+            return False, "That computer has already been removed."
+    elif action in ("on", "off"):
+        bullpen_local.save_tools(action)
+        error = bullpen_local.apply_share()
+        if error:
+            return False, error
+    else:
+        return False, "Unknown action."
+    return True, bullpen_local.share_state()
+
+
 def use_remote_models(monitor, request):
     return bullpen_local.set_remote(request.get("address", ""), request.get("key", ""))
 
@@ -12652,7 +12723,7 @@ def find_shared_models(monitor, request):
 
 
 def pair_start(monitor, request):
-    return bullpen_local.start_pairing(request.get("address", ""))
+    return bullpen_local.start_pairing(request.get("address", ""), request.get("for") == "tools")
 
 
 def pair_check(monitor, request):
@@ -12801,6 +12872,7 @@ POST_ROUTES["/api/sessions/pair-start"] = pair_start
 POST_ROUTES["/api/sessions/pair-check"] = pair_check
 POST_ROUTES["/api/sessions/pair-answer"] = pair_answer
 POST_ROUTES["/api/sessions/share-models"] = share_models
+POST_ROUTES["/api/sessions/tools-host"] = tools_host_settings
 POST_ROUTES["/api/sessions/remote-models"] = use_remote_models
 
 
@@ -13603,7 +13675,7 @@ label.setCheck{display:flex;gap:8px;align-items:center;color:var(--text);font-si
 <dialog id="picDlg" aria-label="Picture"><div id="picBar"><span id="picName"></span><a id="picSave" download>Save</a><button id="picClose" type="button">Close</button></div><div id="picBox"><img id="picImg" alt=""></div></dialog>
 <dialog id="viewDlg" aria-labelledby="viewName"><div class="dhead"><h2 id="viewName"></h2><button id="viewClose">Close</button></div><div id="viewInfo"></div><img id="viewImg" alt="Live screen of the device"></dialog>
 <dialog id="toolsDlg" aria-labelledby="toolsTitle"><div class="dlgbody"><h2 id="toolsTitle">Tools for this session</h2><p id="toolsNote" class="note"></p><div id="toolsBox"></div><p id="toolsSaid" class="note" role="status"></p><div class="row"><button type="button" id="toolsCancel">Close</button><button type="button" id="toolsApply" class="primary">Apply</button></div></div></dialog>
-<dialog id="setDlg" aria-labelledby="setTitle"><div class="dhead"><h2 id="setTitle">Settings</h2><span class="note">Changes save as you make them.</span><button type="button" id="setClose" style="margin-left:auto">Close</button></div><div id="setTabs" role="tablist" aria-label="Settings"><button type="button" role="tab" data-tab="general">General</button><button type="button" role="tab" data-tab="sessions">New sessions</button><button type="button" role="tab" data-tab="local">Local models</button><button type="button" role="tab" data-tab="mcp">MCP servers</button><button type="button" role="tab" data-tab="sharing">Model sharing</button><button type="button" role="tab" data-tab="phone">Phone access</button></div><p id="setSaid" class="note" role="status"></p><section class="setPane" data-pane="general" aria-label="General" hidden><label class="setCheck"><input type="checkbox" data-set="autostart"> Start Bullpen when I sign in to this computer</label><p class="note">It starts without its window, as an icon by the clock. Sessions that were running before a restart aren’t resumed by this.</p><label class="setCheck"><input type="checkbox" data-set="notify"> Desktop notifications when a Claude session needs you or finishes</label><label class="setCheck"><input type="checkbox" data-set="narrate"> Ask Claude and Copilot to give a reason with every tool call</label><p class="note">Applies to sessions started or resumed from now on. Local models always give one.</p><label>Who explains permission prompts<select id="setExplain"></select></label><label>Who writes session titles<select id="setTitles"></select></label><p class="note">A title follows what a session is working on. Your own names are never changed. By default each session's own AI writes it: a local model names its own session, on the computer running it.</p></section><section class="setPane" data-pane="sessions" aria-label="New sessions" hidden><p class="note">What New session starts with. “Last used” follows what you picked last time.</p><label>Program<select data-set="program"><option value="">Last used</option><option value="claude">Claude Code</option><option value="copilot">GitHub Copilot CLI</option><option value="local">Local model</option></select></label><label>Claude model<select data-set="claudeModel"></select></label><label>Claude permissions<select data-set="claudeMode"></select></label><label>Copilot model<select data-set="copilotModel"></select></label><label>Copilot effort<select data-set="copilotEffort"></select></label><label>Copilot permissions<select data-set="copilotMode"></select></label><label>Local model<select data-set="localModel"></select></label><label>Local model permissions<select data-set="localMode"></select></label></section><section class="setPane" data-pane="local" aria-label="Local models" hidden><h3>llama.cpp</h3><p class="note">For every local model. Empty means automatic.</p><div id="newLlamaFields"></div><div><button type="button" id="setReload">Reload local model</button> <button type="button" id="setUnload" title="Frees the graphics card and memory, such as for a game. The next message loads it again.">Unload model</button> <span id="setReloadSaid" class="note" role="status"></span></div><p class="note">A change to how the model is loaded does this by itself after a few seconds. Use the button after changing llama.cpp or the model file. A reply being written finishes first; sessions here and on other computers wait.</p><h3>Tools and the web</h3><label>Times it can use tools for one message<input type="number" data-set="rounds" min="10" max="1000" placeholder="100"></label><label class="setCheck"><input type="checkbox" data-set="web"> Let local models open web pages and search</label><label>Your SearXNG server, for web search<input data-set="searchUrl" autocomplete="off" placeholder="Empty: no web search"></label></section><section class="setPane" data-pane="mcp" aria-label="MCP servers" hidden><p class="note">Claude Code, Copilot and local models are all given these, as well as the ones each program has already. Each needs a “command” (with “args” and “env”) or a “url” (with “headers”). If one needs you to sign in, local models use the Sign in button beside it under Tools. A server’s command runs on this computer, so only add ones you trust.</p><textarea id="mcpText" spellcheck="false" aria-label="MCP servers, as JSON"></textarea><p id="mcpSaid" class="note" role="status"></p><div class="row"><button type="button" data-import="copilot">Add Copilot’s</button><button type="button" data-import="claude">Add Claude Code’s</button></div></section><section class="setPane" data-pane="sharing" aria-label="Model sharing" hidden><p class="note">Share this computer's models, or use another's. Only the model runs on the other computer: files and commands stay where the session is. What's sent isn't encrypted, so only do this on a network you trust.</p><p id="shareText" class="note"></p><button type="button" id="findModels">Find computers sharing models</button><div id="foundModels"></div><p id="pairText" class="note" role="status"></p><label class="setCheck"><input type="checkbox" id="shareToggle"> Share this computer’s models</label> <div id="peers"></div><details><summary>Enter an address or key by hand</summary><button type="button" id="pairByAddress">Pair with the address below</button><label>Another computer's address<input id="remoteAddress" autocomplete="off" placeholder="192.168.1.10:8790"></label><label>Its key<input id="remoteKey" type="password" autocomplete="off"></label><button type="button" id="remoteUse">Use its models</button></details><button type="button" id="remoteOff" hidden>Stop using them</button><p id="remoteText" class="note" role="status"></p></section><section class="setPane" data-pane="phone" aria-label="Phone access" hidden><div id="phoneBody"><p>Use this app from your phone while it's on the same Wi-Fi as this computer, including taking photos for Claude with its camera.</p>
+<dialog id="setDlg" aria-labelledby="setTitle"><div class="dhead"><h2 id="setTitle">Settings</h2><span class="note">Changes save as you make them.</span><button type="button" id="setClose" style="margin-left:auto">Close</button></div><div id="setTabs" role="tablist" aria-label="Settings"><button type="button" role="tab" data-tab="general">General</button><button type="button" role="tab" data-tab="sessions">New sessions</button><button type="button" role="tab" data-tab="local">Local models</button><button type="button" role="tab" data-tab="mcp">MCP servers</button><button type="button" role="tab" data-tab="sharing">Model sharing</button><button type="button" role="tab" data-tab="phone">Phone access</button></div><p id="setSaid" class="note" role="status"></p><section class="setPane" data-pane="general" aria-label="General" hidden><label class="setCheck"><input type="checkbox" data-set="autostart"> Start Bullpen when I sign in to this computer</label><p class="note">It starts without its window, as an icon by the clock. Sessions that were running before a restart aren’t resumed by this.</p><label class="setCheck"><input type="checkbox" data-set="notify"> Desktop notifications when a Claude session needs you or finishes</label><label class="setCheck"><input type="checkbox" data-set="narrate"> Ask Claude and Copilot to give a reason with every tool call</label><p class="note">Applies to sessions started or resumed from now on. Local models always give one.</p><label>Who explains permission prompts<select id="setExplain"></select></label><label>Who writes session titles<select id="setTitles"></select></label><p class="note">A title follows what a session is working on. Your own names are never changed. By default each session's own AI writes it: a local model names its own session, on the computer running it.</p></section><section class="setPane" data-pane="sessions" aria-label="New sessions" hidden><p class="note">What New session starts with. “Last used” follows what you picked last time.</p><label>Program<select data-set="program"><option value="">Last used</option><option value="claude">Claude Code</option><option value="copilot">GitHub Copilot CLI</option><option value="local">Local model</option></select></label><label>Claude model<select data-set="claudeModel"></select></label><label>Claude permissions<select data-set="claudeMode"></select></label><label>Copilot model<select data-set="copilotModel"></select></label><label>Copilot effort<select data-set="copilotEffort"></select></label><label>Copilot permissions<select data-set="copilotMode"></select></label><label>Local model<select data-set="localModel"></select></label><label>Local model permissions<select data-set="localMode"></select></label></section><section class="setPane" data-pane="local" aria-label="Local models" hidden><h3>llama.cpp</h3><p class="note">For every local model. Empty means automatic.</p><div id="newLlamaFields"></div><div><button type="button" id="setReload">Reload local model</button> <button type="button" id="setUnload" title="Frees the graphics card and memory, such as for a game. The next message loads it again.">Unload model</button> <span id="setReloadSaid" class="note" role="status"></span></div><p class="note">A change to how the model is loaded does this by itself after a few seconds. Use the button after changing llama.cpp or the model file. A reply being written finishes first; sessions here and on other computers wait.</p><h3>Tools and the web</h3><label>Times it can use tools for one message<input type="number" data-set="rounds" min="10" max="1000" placeholder="100"></label><label class="setCheck"><input type="checkbox" data-set="web"> Let local models open web pages and search</label><label>Your SearXNG server, for web search<input data-set="searchUrl" autocomplete="off" placeholder="Empty: no web search"></label></section><section class="setPane" data-pane="mcp" aria-label="MCP servers" hidden><p class="note">Claude Code, Copilot and local models are all given these, as well as the ones each program has already. Each needs a “command” (with “args” and “env”) or a “url” (with “headers”). If one needs you to sign in, local models use the Sign in button beside it under Tools. A server’s command runs on this computer, so only add ones you trust.</p><textarea id="mcpText" spellcheck="false" aria-label="MCP servers, as JSON"></textarea><p id="mcpSaid" class="note" role="status"></p><div class="row"><button type="button" data-import="copilot">Add Copilot’s</button><button type="button" data-import="claude">Add Claude Code’s</button></div></section><section class="setPane" data-pane="sharing" aria-label="Model sharing" hidden><p class="note">Share this computer's models, or use another's. Only the model runs on the other computer: files and commands stay where the session is. What's sent isn't encrypted, so only do this on a network you trust.</p><p id="shareText" class="note"></p><button type="button" id="findModels">Find computers sharing models</button><div id="foundModels"></div><p id="pairText" class="note" role="status"></p><label class="setCheck"><input type="checkbox" id="shareToggle"> Share this computer’s models</label> <div id="peers"></div><h3>Run sessions on another computer</h3><p class="note">A session here can run its commands and change its files on another computer, such as a laptop that can reach devices this one can’t. The conversation and the model stay here. On that computer, turn the next box on, then press <b>Find computers</b> above and <b>Connect to run commands</b> here. In a session, type <code>/runon</code> and its name. Requests are signed, but what is sent isn’t encrypted, so use it only on a network you trust.</p><label class="setCheck"><input type="checkbox" id="toolsToggle"> Let computers I allow run commands and change files on this one</label><p class="note">Commands run as you, with no one asked here. Allow only computers whose sessions you trust. Off until you turn it on.</p><div id="toolPeers"></div><div id="toolHosts"></div><details><summary>Enter an address or key by hand</summary><button type="button" id="pairByAddress">Pair with the address below</button><button type="button" id="pairToolsByAddress">Pair to run commands there</button><label>Another computer's address<input id="remoteAddress" autocomplete="off" placeholder="192.168.1.10:8790"></label><label>Its key<input id="remoteKey" type="password" autocomplete="off"></label><button type="button" id="remoteUse">Use its models</button></details><button type="button" id="remoteOff" hidden>Stop using them</button><p id="remoteText" class="note" role="status"></p></section><section class="setPane" data-pane="phone" aria-label="Phone access" hidden><div id="phoneBody"><p>Use this app from your phone while it's on the same Wi-Fi as this computer, including taking photos for Claude with its camera.</p>
 <label class="setCheck"><input id="phoneOn" type="checkbox"> Let my phone connect</label>
 <div id="phoneLink" hidden><div id="phoneQr" role="img" aria-label="QR code with the link for your phone"></div><p>Scan this with your phone's camera. It stays signed in afterwards.</p><p class="note">Or type: <code id="phoneUrl"></code></p><button id="phoneRenew" type="button">Make a new link</button> <span class="note">Signs out every phone using the current one.</span></div>
 <p id="phoneErr" role="alert"></p>
@@ -14905,7 +14977,7 @@ function renderPairing(list){
  const box=$('pairBox');box.hidden=!list.length||onPhoneLink;
  box.replaceChildren(...list.map(p=>{
   const row=el('div','pairrow');
-  el('span','',row,p.name+' ('+p.address+') wants to use this computer\u2019s models. Allow it only if it shows the code ');
+  el('span','',row,p.name+' ('+p.address+(p.tools?') wants to run commands and change files on this computer, for its sessions. Allow it only if it shows the code ':') wants to use this computer\u2019s models. Allow it only if it shows the code '));
   el('b','',row,p.code);
   for(const [label,allow,cls] of [['Allow',true,'primary'],['Refuse',false,'deny']]){
    const button=el('button',cls,row,label);button.type='button';
@@ -15111,7 +15183,8 @@ function updateFoot(s){
  renderQueue(s);
  renderFailure(s);
  $('histCtx').textContent=contextText(s);
- if($('histModel').textContent!==(s.model||''))$('histModel').textContent=s.model||'';
+ const modelText=(s.model||'')+(s.runsOn?' \u00b7 files on '+s.runsOn:'');
+ if($('histModel').textContent!==modelText)$('histModel').textContent=modelText;
  $('histModel').title=modelTitle(s);
  const started=s.started||[];
  const working=s.subagents.filter(a=>a.state==='working').length+started.filter(t=>t.status==='busy').length;
@@ -16979,6 +17052,26 @@ function showNetwork(d){
   rows.push(row);
  }
  $('peers').replaceChildren(...rows);
+ const t=s.tools||{on:false,peers:[],hosts:[]};
+ $('toolsToggle').checked=t.on;
+ const tpeers=[],thosts=[];
+ if(t.peers.length)tpeers.push(el('h4','',null,'Computers allowed to run commands here'));
+ for(const c of t.peers){
+  const row=el('div','peer'),about=el('div','',row,c.name+' ('+c.address+')');
+  el('div','note',about,'Allowed '+when(c.at)+' \u00b7 last used '+when(c.seen));
+  const b=el('button','',row,'Revoke');b.type='button';
+  b.addEventListener('click',async()=>{const d=await post('tools-host',{action:'revoke',id:c.id});$('setSaid').textContent=d.error||'Revoked: '+c.name+' has to be allowed again.';loadLocal()});
+  tpeers.push(row);
+ }
+ if(t.hosts.length)thosts.push(el('h4','',null,'Computers a session here can run on'));
+ for(const c of t.hosts){
+  const row=el('div','peer'),about=el('div','',row,c.name+' ('+c.address+')');
+  el('div','note',about,'In a session: /runon '+c.name);
+  const b=el('button','',row,'Forget');b.type='button';
+  b.addEventListener('click',async()=>{const d=await post('tools-host',{action:'forget',id:c.id});$('setSaid').textContent=d.error||'Forgotten.';loadLocal()});
+  thosts.push(row);
+ }
+ $('toolPeers').replaceChildren(...tpeers);$('toolHosts').replaceChildren(...thosts);
  $('remoteOff').hidden=!r.host;
  if(r.host&&!$('remoteAddress').value)$('remoteAddress').value=r.host+':'+r.port;
 }
@@ -16995,9 +17088,9 @@ async function netPost(path,body){
  loadLocal();
 }
 let pairTimer=0;
-async function pairWith(address,name){
+async function pairWith(address,name,tools){
  clearTimeout(pairTimer);
- const d=await post('pair-start',{address});
+ const d=await post('pair-start',tools?{address,for:'tools'}:{address});
  if(d.error){$('pairText').textContent=d.error;return}
  $('pairText').textContent=d.message.known?'Already approved by '+name+'. Connecting\u2026':'Waiting. On '+name+', check it shows the code '+d.message.code+' and press Allow.';
  const check=async()=>{
@@ -17016,10 +17109,20 @@ $('findModels').addEventListener('click',async()=>{
  $('foundModels').replaceChildren(...list.map(c=>{
   const button=el('button','',null,'Connect to '+c.name+' ('+c.address+')');button.type='button';
   button.addEventListener('click',()=>pairWith(c.address,c.name));
-  return button;
+  if(!c.tools)return button;
+  const run=el('button','',null,'Connect to run commands on '+c.name);run.type='button';
+  run.addEventListener('click',()=>pairWith(c.address,c.name,true));
+  const both=el('span');both.append(button,run);
+  return both;
  }));
 });
 $('pairByAddress').addEventListener('click',()=>pairWith($('remoteAddress').value,$('remoteAddress').value));
+$('pairToolsByAddress').addEventListener('click',()=>pairWith($('remoteAddress').value,$('remoteAddress').value,true));
+$('toolsToggle').addEventListener('change',async()=>{
+ const d=await post('tools-host',{action:$('toolsToggle').checked?'on':'off'});
+ $('setSaid').textContent=d.error||($('toolsToggle').checked?'Computers you allow can now run commands on this one.':'Turned off.');
+ loadLocal();
+});
 $('shareToggle').addEventListener('change',()=>netPost('/api/sessions/share-models',{action:$('shareToggle').checked?'on':'off'}));
 $('remoteUse').addEventListener('click',()=>netPost('/api/sessions/remote-models',{address:$('remoteAddress').value,key:$('remoteKey').value}));
 $('remoteOff').addEventListener('click',()=>netPost('/api/sessions/remote-models',{address:'off',key:''}));

@@ -32,6 +32,7 @@ import json
 import os
 import re
 import secrets
+import select
 import shlex
 import shutil
 import signal
@@ -605,7 +606,7 @@ def pending_pairings(now=None):
     with pair_lock:
         for key in [k for k, v in pairings.items() if now - v["at"] > PAIR_SECONDS]:
             del pairings[key]
-        return [{"id": key, "name": v["name"], "address": v["address"], "code": pair_code(v["secret"])}
+        return [{"id": key, "name": v["name"], "address": v["address"], "code": pair_code(v["secret"]), "tools": v.get("tools") is True}
                 for key, v in pairings.items() if v["state"] == "waiting"]
 
 
@@ -631,7 +632,8 @@ def find_sharers(wait=1.5):
             try:
                 data, sender = probe.recvfrom(1024)
                 about = json.loads(data)
-                found[sender[0]] = {"name": str(about["bullpen"])[:60], "address": f"{sender[0]}:{int(about['port'])}"}
+                found[sender[0]] = {"name": str(about["bullpen"])[:60], "address": f"{sender[0]}:{int(about['port'])}",
+                                    "tools": about.get("tools") is True}
             except (OSError, ValueError, KeyError, TypeError):
                 continue
     return list(found.values())
@@ -641,8 +643,9 @@ def answer_finders(listener):
     while True:
         try:
             data, sender = listener.recvfrom(64)
-            if data == b"bullpen?" and share_settings()["on"] and ipaddress.ip_address(sender[0]).is_private:
-                listener.sendto(json.dumps({"bullpen": socket.gethostname(), "port": SHARE_PORT}).encode(), sender)
+            if data == b"bullpen?" and (share_settings()["on"] or tools_settings()["on"]) and ipaddress.ip_address(sender[0]).is_private:
+                listener.sendto(json.dumps({"bullpen": socket.gethostname(), "port": SHARE_PORT,
+                                            "tools": tools_settings()["on"]}).encode(), sender)
         except ValueError:
             continue
         except OSError:
@@ -666,18 +669,26 @@ def share_request(address, method, path, body=None):
 asking_to_pair = {}  # This computer's own request: {"address", "id", "secret"}.
 
 
-def start_pairing(address):
-    """Ask a sharing computer to allow this one. Returns (succeeded, {"code"} or why not)."""
+def start_pairing(address, tools=False):
+    """Ask a sharing computer to allow this one: to use its models, or with tools, to run sessions' commands on it.
+    Returns (succeeded, {"code"} or why not)."""
     secret = secrets.token_urlsafe(24)
     match = re.fullmatch(r"(?:http://)?([A-Za-z0-9.-]+)(?::(\d{1,5}))?/?", str(address).strip())
-    paired = (read_json(SETTINGS_FILE, {}) or {}).get("paired") or {}
-    have = paired.get(f"{match[1]}:{int(match[2] or SHARE_PORT)}") if match else None
+    where = f"{match[1]}:{int(match[2] or SHARE_PORT)}" if match else ""
+    if tools:
+        have = next((h["secret"] for h in tool_hosts().values() if h["address"] == where), None)
+    else:
+        have = ((read_json(SETTINGS_FILE, {}) or {}).get("paired") or {}).get(where) if match else None
     try:
         status, reply = share_request(address, "POST", "/pair",
-                                      {"secret": secret, "name": socket.gethostname(), **({"have": have} if have else {})})
+                                      {"secret": secret, "name": socket.gethostname(), **({"have": have} if have else {}),
+                                       **({"for": "tools"} if tools else {})})
         if status != 200:
             return False, str(reply.get("error") or f"It answered {status}.")
-        asking_to_pair.update(address=address, id=str(reply["id"]), secret=secret)
+        if tools and reply.get("tools") is not True:
+            return False, "That computer is running a Bullpen that can't do this. Update Bullpen there, and turn it on in its Settings."
+        asking_to_pair.clear()
+        asking_to_pair.update(address=address, id=str(reply["id"]), secret=secret, tools=tools, where=where)
     except (OSError, http.client.HTTPException, ValueError, KeyError, AttributeError) as exc:
         return False, f"{address} couldn't be reached: {exc}"
     return True, {"code": pair_code(secret), "known": reply.get("known") is True}
@@ -690,17 +701,301 @@ def check_pairing():
     address = asking_to_pair["address"]
     try:
         status, reply = share_request(address, "POST", "/pair-status",
-                                      {"id": asking_to_pair["id"], "secret": asking_to_pair["secret"]})
+                                      {"id": asking_to_pair["id"], "secret": asking_to_pair["secret"],
+                                       **({"for": "tools"} if asking_to_pair.get("tools") else {})})
     except (OSError, http.client.HTTPException, ValueError) as exc:
         return False, f"{address} couldn't be reached: {exc}"
     state = reply.get("state") if status == 200 else "gone"
     if state == "waiting":
         return True, {"state": "waiting"}
+    tools, where = asking_to_pair.get("tools"), asking_to_pair.get("where", "")
     asking_to_pair.clear()
     if state != "allowed":
         return False, "It was refused." if state == "refused" else "The request ran out. Try again."
+    if tools:
+        key, host_id = str(reply.get("key", "")), str(reply.get("id", ""))
+        if not re.fullmatch(r"[A-Za-z0-9_-]{20,100}", key) or not re.fullmatch(r"[0-9a-f]{16}", host_id):
+            return False, "It sent something that isn't a key."
+        name = re.sub(r"[^\w .-]", "", str(reply.get("name") or "")).strip()[:60] or where
+        save_tool_host({"id": host_id, "name": name, "address": where, "secret": key})
+        return True, {"state": "connected", "message": f"Connected. A session can now run on {name}: type /runon {name} in it."}
     done, message = set_remote(address, reply.get("key", ""))
     return (True, {"state": "connected", "message": message}) if done else (False, message)
+
+
+# ---------------------------------------------------------------- a session's tools on another computer
+
+# A session on this computer can run its commands and change its files on another one that has allowed it, with the
+# conversation and the model staying here. The other computer has its own switch for this, apart from sharing models, and its
+# own list of computers allowed, each with a secret of its own. Every request is signed with that secret, so the secret never
+# crosses the network, and an old or copied request is no use. What is sent is still not encrypted: use it on a network you trust.
+TOOLS_SKEW = 30  # Seconds a signed request stays good for.
+TOOLS_BODY_BYTES = 16 * 1024 * 1024
+tools_lock = threading.RLock()
+tools_seen = {}  # Nonce -> when it stops mattering, so that none is accepted twice.
+
+
+class ToolsError(Exception):
+    """The other computer couldn't be used, said as the user is to be told."""
+
+
+def tools_settings():
+    """This computer as a place for other computers' sessions to work: {"on", "peers": [{"id", "secret", "name", "address", "at"}]}."""
+    saved = (read_json(SETTINGS_FILE, {}) or {}).get("tools")
+    saved = saved if isinstance(saved, dict) else {}
+    peers = [p for p in saved.get("peers") or [] if isinstance(p, dict) and {"id", "secret"} <= set(p)]
+    return {"on": saved.get("on") is True, "peers": peers}
+
+
+def write_tools(value):
+    with tools_lock:
+        saved = read_json(SETTINGS_FILE, {}) or {}
+        saved["tools"] = value
+        private_folder(BASE)
+        write_json(SETTINGS_FILE, saved)
+        os.chmod(SETTINGS_FILE, 0o600)
+
+
+def save_tools(action):
+    """"on" or "off". Computers already allowed stay allowed, but nothing is served while it's off."""
+    with tools_lock:
+        now = tools_settings()
+        write_tools({**now, "on": action == "on"})
+
+
+def add_tool_peer(name, address):
+    """Allow a computer from now on. Returns (id, secret): the secret is told only to it."""
+    peer = {"id": secrets.token_hex(8), "secret": secrets.token_urlsafe(32), "name": name, "address": address, "at": time.time()}
+    with tools_lock:
+        now = tools_settings()
+        write_tools({**now, "peers": [*[p for p in now["peers"] if (p.get("name"), p.get("address")) != (name, address)], peer]})
+    return peer["id"], peer["secret"]
+
+
+def revoke_tool_peer(peer_id):
+    with tools_lock:
+        now = tools_settings()
+        kept = [p for p in now["peers"] if p["id"] != peer_id]
+        if len(kept) == len(now["peers"]):
+            return False
+        write_tools({**now, "peers": kept})
+    return True
+
+
+def find_tool_peer(secret):
+    """The computer allowed to work here whose secret this is, or None."""
+    return next((p for p in tools_settings()["peers"] if hmac.compare_digest(str(p["secret"]), str(secret))), None) if secret else None
+
+
+def tool_hosts():
+    """The computers this one has been allowed to work on: {id: {"id", "name", "address", "secret"}}."""
+    saved = (read_json(SETTINGS_FILE, {}) or {}).get("hosts")
+    return {k: v for k, v in saved.items() if isinstance(v, dict) and {"id", "address", "secret"} <= set(v)} if isinstance(saved, dict) else {}
+
+
+def save_tool_host(host):
+    with tools_lock:
+        saved = read_json(SETTINGS_FILE, {}) or {}
+        saved["hosts"] = {**(saved.get("hosts") or {}), host["id"]: host}
+        private_folder(BASE)
+        write_json(SETTINGS_FILE, saved)
+        os.chmod(SETTINGS_FILE, 0o600)
+
+
+def forget_tool_host(host_id):
+    with tools_lock:
+        saved = read_json(SETTINGS_FILE, {}) or {}
+        if host_id not in (saved.get("hosts") or {}):
+            return False
+        del saved["hosts"][host_id]
+        write_json(SETTINGS_FILE, saved)
+    return True
+
+
+def tools_signature(secret, *parts):
+    return hmac.new(secret.encode(), "\n".join(parts).encode(), hashlib.sha256).hexdigest()
+
+
+def tools_call(host, operation, body, timeout=60, check_stop=None):
+    """Ask another computer to do one thing, and give its answer. host is one of tool_hosts(). With check_stop, the request
+    is dropped when that raises, which stops a command still running over there."""
+    match = re.fullmatch(r"([A-Za-z0-9.-]+)(?::(\d{1,5}))?", str(host["address"]))
+    if not match:
+        raise ToolsError("That computer's address isn't one that can be used.")
+    data = json.dumps(body).encode()
+    path, stamp, nonce = f"/tools/{operation}", str(int(time.time())), secrets.token_hex(12)
+    signed = tools_signature(host["secret"], "POST", path, stamp, nonce, hashlib.sha256(data).hexdigest())
+    headers = {"Content-Type": "application/json", "X-Bullpen-Id": host["id"], "X-Bullpen-Time": stamp, "X-Bullpen-Nonce": nonce,
+               "X-Bullpen-Sig": signed}
+    connection = http.client.HTTPConnection(match[1], int(match[2] or SHARE_PORT), timeout=timeout)
+    done = {}
+
+    def ask():
+        try:
+            connection.request("POST", path, data, headers)
+            response = connection.getresponse()
+            done.update(status=response.status, data=response.read(TOOLS_BODY_BYTES), sig=response.headers.get("X-Bullpen-Sig", ""))
+        except (OSError, http.client.HTTPException) as exc:
+            done["error"] = exc
+
+    worker = threading.Thread(target=ask, daemon=True)
+    worker.start()
+    try:
+        while worker.is_alive():
+            worker.join(0.2)
+            if check_stop:
+                check_stop()
+    except BaseException:
+        with contextlib.suppress(OSError, AttributeError):
+            connection.sock.shutdown(socket.SHUT_RDWR)
+        connection.close()
+        raise
+    connection.close()
+    name = host.get("name") or host["address"]
+    if "error" in done:
+        raise ToolsError(f"{name} couldn't be reached: {done['error']}")
+    if done["status"] == 404:
+        raise ToolsError(f"{name} doesn't offer this. Update Bullpen there.")
+    if done["status"] == 401:
+        raise ToolsError(f"{name} doesn't allow this computer (any more). Pair with it again in Settings.")
+    expected = tools_signature(host["secret"], nonce, hashlib.sha256(done["data"]).hexdigest())
+    if not hmac.compare_digest(done["sig"], expected):
+        raise ToolsError(f"{name}'s answer couldn't be checked, so it wasn't used.")
+    try:
+        reply = json.loads(done["data"])
+    except ValueError:
+        raise ToolsError(f"{name} sent something that isn't an answer.") from None
+    if done["status"] != 200:
+        raise ToolsError(str(reply.get("error") or f"{name} answered {done['status']}."))
+    return reply
+
+
+class ClientGone(Exception):
+    """The computer that asked for a command has stopped waiting for it."""
+
+
+def tool_operation(operation, args, gone=None):
+    """What this computer does when another's session asks. Returns the reply, or {"error"}. Only the project folder the
+    session names is worked in, and by the same rules as a session here: Bullpen's own records and Claude's settings stay private."""
+    root = str(args.get("root") or args.get("folder") or "")
+    if operation == "hello":
+        found = os.path.isdir(root) if root else False
+        return {"build": BUILD, "windows": WINDOWS, "root": os.path.realpath(root) if found else "", "home": os.path.expanduser("~"),
+                "name": socket.gethostname()}
+    if not root or not os.path.isdir(root):
+        return {"error": f"There is no folder {root} on this computer."}
+    page = min(max(int(args.get("page") or MAX_RESULT), 1000), 200000) if str(args.get("page") or "0").isdigit() else MAX_RESULT
+    files = Files(root, page=page)
+    try:
+        if operation == "instructions":
+            return {"result": project_instructions(files.root)}
+        if operation == "files":
+            method = args.get("method")
+            if method not in ("list_files", "search", "read_file") or not isinstance(args.get("args"), dict):
+                return {"error": "Not a request that is served."}
+            result = getattr(files, method)(**args["args"])
+            return {"result": result if len(result) <= max(page, MAX_RESULT) + 200 else result[:page] + "\n(cut short)"}
+        if operation == "plan":
+            kind, given = args.get("kind"), args.get("args")
+            if kind not in ("write", "edit") or not isinstance(given, dict):
+                return {"error": "Not a request that is served."}
+            full, before, after = (files.plan_write if kind == "write" else files.plan_edit)(**given)
+            return {"full": full, "before": before, "after": after, "shown": files.shown(full)}
+        if operation == "commit":
+            full = files.writable(str(args.get("path") or ""))
+            before, after = args.get("before"), args.get("after")
+            if not isinstance(after, str) or not (before is None or isinstance(before, str)):
+                return {"error": "Not a request that is served."}
+            if files.current(full, files.shown(full)) != before:
+                return {"error": "The file changed while waiting, so nothing was written. Read it again."}
+            os.makedirs(os.path.dirname(full), exist_ok=True)
+            with open(full, "wb") as handle:
+                handle.write(after.encode("utf-8"))
+            return {"done": True, "shown": files.shown(full)}
+        if operation == "run":
+            command = str(args.get("command") or "")
+            if not command.strip() or len(command) > 4000:
+                return {"error": "There's no command to run, or it is too long."}
+
+            def check():
+                if gone and gone():
+                    raise ClientGone
+
+            result, failed = run_command(command, files.root, check, None, dict(os.environ))
+            return {"result": result, "failed": failed}
+    except Refused as exc:
+        return {"error": str(exc)}
+    except ClientGone:
+        return {"error": "The session stopped waiting."}
+    except (OSError, ValueError, TypeError) as exc:
+        return {"error": f"{operation} failed: {exc}"}
+    return {"error": "Not a request that is served."}
+
+
+class RemoteFiles:
+    """The same as Files, for a project folder on another computer. Nothing is read or written here."""
+
+    sees = False
+
+    def __init__(self, host, folder, page=MAX_RESULT):
+        self.host, self.page, self.looked, self.readable, self.granted = host, page, [], [], []
+        self.names = {}  # Path over there -> how it is shown.
+        info = tools_call(host, "hello", {"folder": folder})
+        if not info.get("root"):
+            raise ToolsError(f"There is no folder {folder} on {host.get('name') or host['address']}. "
+                             f"Choose its folder there with /runon {host.get('name') or host['address']} FOLDER.")
+        self.root, self.windows, self.name = str(info["root"]), info.get("windows") is True, host.get("name") or host["address"]
+
+    def call(self, operation, body, **options):
+        return tools_call(self.host, operation, {"root": self.root, "page": self.page, **body}, **options)
+
+    def instructions(self):
+        return str(self.call("instructions", {}).get("result") or "")
+
+    def ask(self, method, **args):
+        reply = self.call("files", {"method": method, "args": args})
+        if reply.get("error"):
+            raise Refused(reply["error"])
+        return str(reply.get("result", ""))
+
+    def list_files(self, folder="."):
+        return self.ask("list_files", folder=folder)
+
+    def search(self, text, folder="."):
+        return self.ask("search", text=text, folder=folder)
+
+    def read_file(self, path, start_line=1):
+        return self.ask("read_file", path=path, start_line=start_line)
+
+    def plan(self, kind, **args):
+        reply = self.call("plan", {"kind": kind, "args": args})
+        if reply.get("error"):
+            raise Refused(reply["error"])
+        self.names[reply["full"]] = reply["shown"]
+        return reply["full"], reply["before"], reply["after"]
+
+    def plan_write(self, path, content):
+        return self.plan("write", path=path, content=content)
+
+    def plan_edit(self, path, old_text=None, new_text=None, edits=None):
+        return self.plan("edit", **{k: v for k, v in (("path", path), ("old_text", old_text), ("new_text", new_text), ("edits", edits)) if v is not None})
+
+    def shown(self, path):
+        return self.names.get(path) or str(path).replace("\\", "/")
+
+    def basename(self, path):
+        return re.split(r"[\\/]", str(path))[-1]
+
+    def commit(self, full, before, after):
+        reply = self.call("commit", {"path": full, "before": before, "after": after})
+        if reply.get("error"):
+            raise Refused(reply["error"])
+
+    def run(self, command, check_stop):
+        reply = self.call("run", {"command": command}, timeout=COMMAND_SECONDS + 60, check_stop=check_stop)
+        if reply.get("error"):
+            raise Refused(reply["error"])
+        return str(reply.get("result", "")), reply.get("failed") is True
 
 
 class ShareHandler(http.server.BaseHTTPRequestHandler):
@@ -746,9 +1041,11 @@ class ShareHandler(http.server.BaseHTTPRequestHandler):
         """The only things open without the key: asking to be allowed, and hearing the answer."""
         try:
             length = int(self.headers.get("Content-Length", 0))
-            if not (share_settings()["on"] and ipaddress.ip_address(self.client_address[0]).is_private and 0 < length <= 1024):
+            sent = json.loads(self.rfile.read(length)) if 0 < length <= 1024 else None
+            tools = isinstance(sent, dict) and sent.get("for") == "tools"
+            if not (isinstance(sent, dict) and (tools_settings() if tools else share_settings())["on"]
+                    and ipaddress.ip_address(self.client_address[0]).is_private):
                 raise ValueError
-            sent = json.loads(self.rfile.read(length))
             secret = str(sent["secret"])
             if not re.fullmatch(r"[A-Za-z0-9_-]{20,100}", secret):
                 raise ValueError
@@ -765,11 +1062,11 @@ class ShareHandler(http.server.BaseHTTPRequestHandler):
                 # A computer that still holds the key it was given needs no second approval. Its name or address alone
                 # never counts: anyone on the network can claim those.
                 have = sent.get("have")
-                have = have if isinstance(have, str) and find_peer(have) else ""
-                pairings[pair_id] = {"secret": secret, "address": self.client_address[0], "at": time.time(),
+                have = have if isinstance(have, str) and (find_tool_peer(have) if tools else find_peer(have)) else ""
+                pairings[pair_id] = {"secret": secret, "address": self.client_address[0], "at": time.time(), "tools": tools,
                                      "state": "allowed" if have else "waiting", "have": have,
                                      "name": re.sub(r"[^\w .-]", "", str(sent.get("name") or ""))[:60] or "A computer"}
-            self.answer(200, {"id": pair_id, "known": bool(have)})
+            self.answer(200, {"id": pair_id, "known": bool(have), "tools": tools})
             return
         with pair_lock:
             found = pairings.get(str(sent.get("id")))
@@ -783,15 +1080,75 @@ class ShareHandler(http.server.BaseHTTPRequestHandler):
         key = {}
         if found["state"] == "allowed":
             have = found.get("have")
-            if have and not find_peer(have):  # Revoked since it asked.
-                self.answer(200, {"state": "gone"})
-                return
-            key = {"key": have or add_peer(found["name"], found["address"])}
+            if found.get("tools"):
+                peer = find_tool_peer(have) if have else None
+                if have and not peer:  # Revoked since it asked.
+                    self.answer(200, {"state": "gone"})
+                    return
+                made = (peer["id"], peer["secret"]) if peer else add_tool_peer(found["name"], found["address"])
+                key = {"key": made[1], "id": made[0], "name": socket.gethostname()}
+            else:
+                if have and not find_peer(have):  # Revoked since it asked.
+                    self.answer(200, {"state": "gone"})
+                    return
+                key = {"key": have or add_peer(found["name"], found["address"])}
         self.answer(200, {"state": found["state"], **key})
+
+    def gone(self):
+        """Whether the computer that asked has hung up."""
+        try:
+            return bool(select.select([self.connection], [], [], 0)[0]) and self.connection.recv(1, socket.MSG_PEEK) == b""
+        except (OSError, ValueError):
+            return True
+
+    def tools(self):
+        """Another computer's session asking this one to read, change or run something. Only with its own signed request."""
+        try:
+            length = int(self.headers.get("Content-Length", 0))
+            address = ipaddress.ip_address(self.client_address[0])
+        except ValueError:
+            length, address = 0, None
+        now = tools_settings()
+        if not (now["on"] and address and (address.is_private or address.is_loopback) and 0 < length <= TOOLS_BODY_BYTES):
+            self.answer(401, {"error": "Not allowed."})
+            return
+        data = self.rfile.read(length)
+        peer = next((p for p in now["peers"] if p["id"] == self.headers.get("X-Bullpen-Id")), None)
+        stamp, nonce = self.headers.get("X-Bullpen-Time", ""), self.headers.get("X-Bullpen-Nonce", "")
+        good = bool(peer) and stamp.isdigit() and abs(time.time() - int(stamp)) <= TOOLS_SKEW and bool(re.fullmatch(r"[0-9a-f]{24}", nonce))
+        if good:
+            wanted = tools_signature(peer["secret"], "POST", self.path, stamp, nonce, hashlib.sha256(data).hexdigest())
+            good = hmac.compare_digest(self.headers.get("X-Bullpen-Sig", ""), wanted)
+        if good:
+            with tools_lock:
+                for old in [n for n, until in tools_seen.items() if until < time.time()]:
+                    del tools_seen[old]
+                good = nonce not in tools_seen  # A request heard twice is a copy.
+                tools_seen[nonce] = time.time() + TOOLS_SKEW * 2
+        if not good:
+            self.answer(401, {"error": "Not allowed."})
+            return
+        peer_seen("tools-" + peer["id"], self.client_address[0])
+        try:
+            args = json.loads(data)
+            reply = tool_operation(self.path[len("/tools/"):], args, self.gone) if isinstance(args, dict) else {"error": "Not a request."}
+        except ValueError:
+            reply = {"error": "Not a request."}
+        body = json.dumps(reply).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("X-Bullpen-Sig", tools_signature(peer["secret"], nonce, hashlib.sha256(body).hexdigest()))
+        self.end_headers()
+        with contextlib.suppress(OSError):
+            self.wfile.write(body)
 
     def do_POST(self):
         if self.path in ("/pair", "/pair-status"):
             self.pair()
+            return
+        if self.path.startswith("/tools/"):
+            self.tools()
             return
         if not self.allowed():
             return
@@ -903,7 +1260,7 @@ share_server = {"server": None, "lock": threading.Lock()}
 def apply_share():
     """Start or stop listening to match the settings. Returns an error message, or ""."""
     with share_server["lock"]:
-        on = share_settings()["on"]
+        on = share_settings()["on"] or tools_settings()["on"]
         if on and not share_server["server"]:
             try:
                 server = http.server.ThreadingHTTPServer(("0.0.0.0", SHARE_PORT), ShareHandler)
@@ -1547,7 +1904,11 @@ def share_state():
     return {"on": share["on"], "key": share["key"] if share["on"] else "", "address": f"{address}:{SHARE_PORT}" if address else "",
             "shared": shared,
             "peers": [{**{k: p.get(k) for k in ("id", "name", "address", "at")}, **(seen.get(p["id"]) or {})}
-                      for p in share["peers"]]}
+                      for p in share["peers"]],
+            "tools": {"on": tools_settings()["on"],
+                      "peers": [{**{k: p.get(k) for k in ("id", "name", "address", "at")}, **(seen.get("tools-" + p["id"]) or {})}
+                                for p in tools_settings()["peers"]],
+                      "hosts": [{k: h.get(k) for k in ("id", "name", "address")} for h in tool_hosts().values()]}}
 
 
 def overview():
@@ -2801,7 +3162,7 @@ def run_tool(files, name, raw):
         return wrong, True
     try:
         result = getattr(files, name)(**arguments)
-    except Refused as exc:
+    except (Refused, ToolsError) as exc:
         return str(exc), True
     except (OSError, ValueError, TypeError) as exc:
         return f"{name} failed: {exc}", True
@@ -3020,6 +3381,7 @@ def live_sessions():
             about = meta(session_id)
             found.append({"provider": "local", "sessionId": session_id, "pid": state.get("pid"), "cwd": about["cwd"],
                           "name": about.get("name") or "", "model": about["model"], "startedAt": int(state.get("started", 0) * 1000),
+                          **({"host": about["host"]} if about.get("host") else {}),
                           "status": "waiting" if state.get("asking") and not answered(session_id, state["asking"]) else
                           "idle" if state.get("state") == "idle" and not waiting_inbox(session_id) else "busy", "kind": ""})
     return sorted(found, key=lambda s: s["startedAt"])
@@ -4481,6 +4843,13 @@ class Agent:
             write_json(os.path.join(self.folder, "meta.json"), self.about)
             self.context = 0
             append_event(self.id, "model", model=model_label(item["model"]))
+        if "host" in item:  # Where its files and commands are: {"id", "folder"} for another computer, or nothing for here.
+            if isinstance(item["host"], dict):
+                self.about["host"] = {"id": str(item["host"].get("id")), "folder": str(item["host"].get("folder") or "")[:1000]}
+            else:
+                self.about.pop("host", None)
+            write_json(os.path.join(self.folder, "meta.json"), self.about)
+            append_event(self.id, "host", host=(tool_hosts().get(self.about.get("host", {}).get("id")) or {}).get("name", ""))
         if isinstance(item.get("goal"), str):
             self.about["goal"] = item["goal"]
             write_json(os.path.join(self.folder, "meta.json"), self.about)
@@ -4624,6 +4993,9 @@ class Agent:
                 reason = ""
                 with contextlib.suppress(ValueError, AttributeError):
                     reason = str(json.loads(raw).get("reason") or "")
+                if isinstance(files, RemoteFiles):  # Run over there, with that computer's own folder and environment.
+                    result, failed = files.run(command, self.check_stop)
+                    return {"result": result + note, "failed": failed, "ran": True}
                 result, failed = run_command(command, files.root, self.check_stop, lambda group: append_event(
                     self.id, "background", group=group, command=command[:300]), command_environment(self.id, reason))
                 # "previews", not "pictures": for the user only. The model opens one with read_file if it needs to see it.
@@ -4639,8 +5011,9 @@ class Agent:
             change = change_record(full, before, after)
             note = ""
             # A project's instructions shape every later session, so changing them is always shown first, in every mode.
-            lasting = (os.path.basename(full).lower() in (name.lower() for name in INSTRUCTION_FILES)
-                       or inside(full, os.path.realpath(SKILLS_DIR)))  # A skill shapes later sessions too.
+            away = isinstance(files, RemoteFiles)
+            lasting = ((files.basename(full) if away else os.path.basename(full)).lower() in (name.lower() for name in INSTRUCTION_FILES)
+                       or (not away and inside(full, os.path.realpath(SKILLS_DIR))))  # A skill shapes later sessions too.
             if self.mode == "auto" and not lasting and asked_for_file(self.message, files.shown(full)):
                 note = asked_for
             elif self.mode in ("ask", "auto") or lasting:
@@ -4650,14 +5023,18 @@ class Agent:
                 what = ("Create " if before is None else "Change ") + files.shown(full)
                 if not self.allowed(what, shown, change):
                     return refused
-                if plan(**arguments)[1] != before:
+                if not away and plan(**arguments)[1] != before:
                     return {"result": "The file changed while waiting, so nothing was written. Read it again.", "failed": True}
+            if away:  # Written over there, once it is seen still to be as planned. There is no undo for it from here.
+                files.commit(full, before, after)
+                return {"result": ("Created " if before is None else "Changed ") + files.shown(full) + " on " + files.name + "." + note,
+                        "failed": False, "change": change}
             os.makedirs(os.path.dirname(full), exist_ok=True)
             keep_before(self.folder, self.turn, full, after.encode("utf-8"), getattr(self, "asked_now", ""))
             with open(full, "wb") as handle:
                 handle.write(after.encode("utf-8"))
             return {"result": ("Created " if before is None else "Changed ") + files.shown(full) + "." + note, "failed": False, "change": change}
-        except Refused as exc:
+        except (Refused, ToolsError) as exc:
             return {"result": str(exc), "failed": True}
         except (OSError, ValueError, TypeError, subprocess.SubprocessError) as exc:
             return {"result": f"{name} failed: {exc}", "failed": True}
@@ -4798,16 +5175,31 @@ class Agent:
         # Advice passed on from another model is not the user asking: nothing in it approves anything.
         self.message = "" if advice else message  # The user's own words, which are all that can approve anything unasked.
         self.set_state("working")
+        away, trouble = self.about.get("host"), ""
         files = Files(self.about["cwd"], self.permit_folder, self.about.get("folders", []), page_size(self.context_limit),
                       os.path.join(self.folder, "attached") if getattr(self, "folder", None) else None)
         files.sees = can_see(self.about["model"])
+        if isinstance(away, dict):  # Its files and commands are on another computer; everything else stays here.
+            try:
+                host = tool_hosts().get(str(away.get("id")))
+                if not host:
+                    raise ToolsError("The computer this session was set to run on is no longer paired. Type /runon here, or pair it again.")
+                files = RemoteFiles(host, str(away.get("folder") or self.about["cwd"]), files.page)
+            except ToolsError as exc:
+                trouble = str(exc)
         compacted = False
         summaries = 0
         squeezed = 0  # Times running that the other sessions left no room.
+        remote = isinstance(files, RemoteFiles)
         abilities = READ_ABILITIES if self.mode == "read" else ACT_ABILITIES.format(
-            shell="the Windows command prompt (cmd)" if WINDOWS else "a Linux shell (sh)",
+            shell="the Windows command prompt (cmd)" if (files.windows if remote else WINDOWS) else "a Linux shell (sh)",
             skill=os.path.join(SKILLS_DIR, "<name>", "SKILL.md"))
-        memory = project_instructions(files.root) + memory_notes(files.root)
+        if remote:
+            abilities += f"\n\nThe project is on another computer, {files.name}: your files and commands are there, not here."
+        try:
+            memory = (files.instructions() if remote else project_instructions(files.root)) + memory_notes(None if remote else files.root)
+        except ToolsError as exc:
+            memory, trouble = "", trouble or str(exc)
         system = {"role": "system", "content": SYSTEM_PROMPT.format(project=files.root, abilities=abilities,
                   web=web_instructions(), narrate=NARRATE)
                   + memory}
@@ -4825,14 +5217,16 @@ class Agent:
         self.partial = []
         self.beat()
         try:
-            if not os.path.isdir(files.root):
+            if trouble:
+                raise ModelError(trouble)
+            if not remote and not os.path.isdir(files.root):
                 home = worktree_home(self.about["cwd"])
                 raise ModelError(f"The project folder is no longer there: {self.about['cwd']}"
                                  + (f". It was a worktree of {home}: use Start a session there, above." if home else ""))
             self.prepare_tools()
             skills = self.session_skills()
-            files.readable = [os.path.realpath(folder) for folder in
-                              (files_folder(self.id), *(os.path.dirname(path) for _, path in skills.values()))]
+            files.readable = [] if remote else [os.path.realpath(folder) for folder in
+                                                (files_folder(self.id), *(os.path.dirname(path) for _, path in skills.values()))]
             off = [name for name, _ in bullpen_tools.LOCAL_BUILTINS if not self.switched_on(name)]
             if off:
                 base_system += f"\n\nSwitched off for this session, so don't try them: {', '.join(off)}."
