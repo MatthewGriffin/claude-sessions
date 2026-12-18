@@ -3006,6 +3006,8 @@ NEVER_TRUSTED = frozenset("""sh bash zsh fish dash ksh csh tcsh eval exec source
 # Programs whose first argument says what they do, so that "git status" can be allowed without "git push".
 SUBCOMMANDED = frozenset("git gh npm cargo docker podman go dotnet kubectl flatpak dnf apt brew".split())
 SHELL_BREAKS = ";&|\n"
+# Redirects that only join one output to another or throw it away, so they don't stop a command being allowed.
+HARMLESS_REDIRECT = re.compile(r"(?:&>>?|>>?)\s*(?:/dev/null|&(?:\d+|-))(?![\w/.-])")
 
 
 def command_parts(command):
@@ -3036,6 +3038,10 @@ def command_parts(command):
             text += c
         elif c == "`" or command.startswith("$(", i) or c in "(){}":
             return []
+        elif c in "<>&" and (found := HARMLESS_REDIRECT.match(command, i)):
+            text += found.group(0)  # 2>&1, >/dev/null and &>/dev/null write nowhere new.
+            i = found.end()
+            continue
         elif c in "<>":
             plain = False
             text += c
@@ -3057,7 +3063,7 @@ def command_parts(command):
         except ValueError:
             return []
         program = words[0] if words else ""
-        if plain and program and "/" not in program and "=" not in program and program not in NEVER_TRUSTED:
+        if plain and re.fullmatch(r"[A-Za-z][\w.+-]*", program) and program not in NEVER_TRUSTED:
             key = program
             if program in SUBCOMMANDED:
                 key = f"{program} {words[1]}" if len(words) > 1 and re.fullmatch(r"[a-z][a-z-]*", words[1]) else ""

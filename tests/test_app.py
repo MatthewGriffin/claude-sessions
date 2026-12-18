@@ -3312,7 +3312,11 @@ class LocalSessionTests(ToolHostMixin, unittest.TestCase):
     def test_a_command_can_be_allowed_for_the_session_one_part_at_a_time(self):
         parts = lambda c: [(t, k) for t, k in local.command_parts(c)]
         self.assertEqual(parts("ls -la && git status | grep x"), [("ls -la", "ls"), ("git status", "git status"), ("grep x", "grep")])
-        for risky in ("ls > out.txt", "FOO=1 ls", "sudo ls", "./ls", "echo $(rm x)", "git -c a=b status"):
+        # 2>&1 and /dev/null are not commands of their own, nor do they make one risky; a real file is.
+        self.assertEqual(parts("which unrar 7z 2>&1; mkdir -p /tmp/x"), [("which unrar 7z 2>&1", "which"), ("mkdir -p /tmp/x", "mkdir")])
+        self.assertEqual(parts("ls 2>/dev/null"), [("ls 2>/dev/null", "ls")])
+        self.assertEqual(parts("sleep 1 & ls"), [("sleep 1", "sleep"), ("ls", "ls")])
+        for risky in ("ls > out.txt", "cat >/dev/nullx", "FOO=1 ls", "sudo ls", "./ls", "echo $(rm x)", "git -c a=b status"):
             self.assertFalse(all(k for _, k in local.command_parts(risky)) and local.command_parts(risky), risky)
         session_id = self.start("x echo one && ls")
         session = self.asked(session_id)
