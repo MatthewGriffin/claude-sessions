@@ -1312,6 +1312,7 @@ class Monitor:
                 queue_state = read_queue()
                 context_percents, usage, models = read_status_files()
                 for session in sessions:
+                    command_choices(session)
                     session["queue"] = queue_state["messages"].get(session["id"], [])
                     transcript = self.transcripts.get(session["id"])
                     failure = transcript.failure if transcript else None
@@ -1449,7 +1450,8 @@ class Monitor:
         attention = {"kind": "question" if question else "permission", "message": clean(asking["line"])[:MAX_TEXT], "at": asking["at"],
                      "choices": [clean(c) for c in asking.get("choices") or []], "diff": edit_diff(asking.get("change")),
                      "ago": int(time.time() - asking["at"]), "ask": asking["id"],
-                     "detail": history_text(asking["detail"], 6000)} if asking else None
+                     "detail": history_text(asking["detail"], 6000),
+                     "parts": [{"key": clean(p["key"])[:80], "text": clean(p["text"])[:300]} for p in asking.get("parts") or []]} if asking else None
         if not attention and not busy and transcript.done_at:
             attention = {"kind": "done", "message": transcript.text[:MAX_TEXT], "at": transcript.done_at,
                          "ago": int(time.time() - transcript.done_at)}
@@ -1494,7 +1496,8 @@ class Monitor:
         if not wanted:
             return None
         return {"kind": wanted["kind"], "message": wanted["message"], "at": wanted["at"], "ago": int(time.time() - wanted["at"]) if wanted["at"] else 0,
-                "detail": wanted.get("detail", ""), "diff": wanted.get("diff"), "plan": wanted.get("plan", "")}
+                "detail": wanted.get("detail", ""), "diff": wanted.get("diff"), "plan": wanted.get("plan", ""),
+                **({"command": wanted["command"]} if wanted.get("command") else {})}
 
     def background_state(self, session, transcript):
         open_tasks = open_background_tasks()
@@ -3678,6 +3681,7 @@ def read_attention(session):
         "ago": int(time.time() - state.get("at", time.time())),
         **({"plan": history_text(state["plan"], MAX_PLAN)} if state.get("plan") else {}),
         **({"detail": history_text(state["detail"], MAX_ASKED)} if state.get("detail") else {}),
+        **({"command": str(state["command"])[:4000]} if state.get("command") else {}),
         **({"several": True} if len(state.get("pending") or []) > 1 else {}),
     }
 
@@ -5329,6 +5333,44 @@ def pending_edit_diff(tool, given):
     return edit_diff(bullpen_local.change_record(path or "file", before, after.replace("\r\n", "\n")))
 
 
+def command_choices(session):
+    """For a Claude or Copilot prompt to run a shell command: what the user may allow for the rest of the session, and
+    whether it has all been allowed already. A local model's own prompt says so itself."""
+    attention = session.get("attention")
+    if session["provider"] == "local" or not attention or attention.get("kind") != "permission" or not attention.get("command"):
+        return
+    every, offers = bullpen_local.command_offers(attention["command"], bullpen_local.trusted_commands(session["id"]))
+    session["attention"] = {**attention, "parts": offers, "trusted": every}
+
+
+auto_approved = {}  # Session id -> the prompt that was approved for it without asking.
+
+
+def approve_trusted(monitor):
+    """Say yes to a Claude or Copilot prompt for a command the user already allowed for the session."""
+    snapshot = monitor.snapshot()
+    if snapshot["error"]:
+        return
+    for session in snapshot["sessions"]:
+        wanted = session.get("attention") or {}
+        if (session["provider"] == "local" or not session["hosted"] or session["status"] != "waiting" or not wanted.get("trusted")
+                or auto_approved.get(session["id"]) == wanted["at"]):
+            continue
+        auto_approved[session["id"]] = wanted["at"]  # Once for each prompt, whatever happens.
+        press_key(monitor, {"id": session["id"], "action": "approve", "prompt": wanted["at"]})
+
+
+def trusted_commands_for(monitor, request):
+    """The commands allowed for a session, and with "remove", taking some away. For any program's session."""
+    session = monitor.current(str(request.get("id", "")))
+    if not session:
+        return False, "That session is no longer running."
+    remove = request.get("remove")
+    keys = bullpen_local.trust_commands(session["id"], remove=[k for k in remove if isinstance(k, str)] if isinstance(remove, list) else ())
+    monitor.invalidate()
+    return True, keys
+
+
 def with_edit_diff(attention, transcript):
     """A Claude permission prompt for a file edit, with the lines it would change."""
     if not attention or attention.get("kind") != "permission" or not transcript or not transcript.edits:
@@ -5448,6 +5490,7 @@ class CopilotTranscript:
         self.turn_open = False
         self.permissions = {}  # Permission request id -> what is being asked, until answered.
         self.permission_details = {}  # Permission request id -> the command or file it is about.
+        self.permission_commands = {}  # Permission request id -> the whole shell command it would run.
         self.permission_diffs = {}  # Request id -> the lines a file edit would change.
         self.done_at = 0  # When it last gave its answer, until it's given something else to do.
         self.questions = {}  # ask_user tool call id -> the question, until answered.
@@ -5497,6 +5540,7 @@ class CopilotTranscript:
             request = list(self.permissions)[-1]
             return {"kind": "permission", "message": self.permissions[request], "detail": self.permission_details.get(request, ""),
                     **({"diff": self.permission_diffs[request]} if self.permission_diffs.get(request) else {}),
+                    **({"command": self.permission_commands[request]} if self.permission_commands.get(request) else {}),
                     "at": self.waiting_at}
         if self.questions:
             call, message = list(self.questions.items())[-1]
@@ -5638,11 +5682,14 @@ class CopilotTranscript:
             self.permissions[data.get("requestId")] = clean(str(request.get("intention") or request.get("fullCommandText") or request.get("kind") or "Permission"))[:MAX_TEXT]
             detail = request.get("fullCommandText") or request.get("fileName") or request.get("path") or request.get("url") or ""
             self.permission_details[data.get("requestId")] = history_text(str(detail), 4000)
+            if request.get("kind") == "shell" and isinstance(request.get("fullCommandText"), str) and len(request["fullCommandText"]) <= 4000:
+                self.permission_commands[data.get("requestId")] = request["fullCommandText"]
             found = copilot_diff_results(request.get("diff")) if "diff --git" in str(request.get("diff") or "") else []
             if found:
                 self.permission_diffs[data.get("requestId")] = edit_diff(found[0])
         elif kind == "permission.completed":
             self.permissions.pop(data.get("requestId"), None)
+            self.permission_commands.pop(data.get("requestId"), None)
         elif kind == "session.usage_record":
             usage = data.get("usage") or {}
             if usage.get("maxPromptTokens") and not agent:  # A subagent has a window of its own.
@@ -11189,6 +11236,8 @@ def deliver_queued(monitor):
                 if old in state["sent"]:
                     state["sent"][new] = state["sent"].pop(old)
                 state["checks"].pop(old, None)
+        for old, new in changes:
+            bullpen_local.move_trusted(old, new)
         move_btw(changes)
         bullpen_tools.move_choices(changes)
     sessions = {s["id"]: s for s in snapshot["sessions"]}
@@ -11240,6 +11289,7 @@ def run_queue_delivery(monitor):
     while True:
         time.sleep(QUEUE_POLL_SECONDS)
         try:
+            approve_trusted(monitor)
             deliver_queued(monitor)
         except Exception as exc:  # This thread has to outlive any one failure.
             print(f"claude-monitor: queue delivery failed: {clean(exc)}", file=sys.stderr, flush=True)
@@ -11302,7 +11352,9 @@ def press_key(monitor, request):
             wanted = local["attention"] or {}
             if not wanted.get("ask") or request.get("ask") != wanted["ask"]:
                 return False, "That question has gone. Look at what it's asking now."
-            bullpen_local.post(local["id"], action, ask=wanted["ask"])
+            trust = request.get("trust")
+            more = {"trust": [k for k in trust if isinstance(k, str)][:20]} if action == "allow" and isinstance(trust, list) else {}
+            bullpen_local.post(local["id"], action, ask=wanted["ask"], **more)
             return True, "Sent."
         if action != "interrupt" or local["status"] == "idle":
             return False, "It isn't working on anything right now."
@@ -11345,12 +11397,18 @@ def press_key(monitor, request):
         # Tied to the prompt that was on screen, so it can't land on a newer one.
         if not is_permission or attention.get("at") != request.get("prompt"):
             return False, "That prompt is no longer waiting. Check the screen and try again."
+        def keep_allowed():  # Only what the prompt offered, and only once the answer has gone.
+            trust = request.get("trust")
+            if action == "approve" and isinstance(trust, list) and attention.get("command"):
+                offers = bullpen_local.command_offers(attention["command"], bullpen_local.trusted_commands(session["id"]))[1]
+                bullpen_local.trust_commands(session["id"], [k for k in trust if k in {o["key"] for o in offers}])
         if session.get("provider") == "copilot":
             # Its menu is moved through, not typed into: Enter is only pressed with Yes seen to be highlighted.
             yes = next((o for o in menu_options(session_screen(session["tmux"])) if o["label"].startswith("Yes")), None)
             if action == "approve" and not (yes and choose_answer(session["tmux"], yes, by_number=False)):
                 return False, "Could not pick Yes. Check the screen and try again."
             if action == "approve":
+                keep_allowed()
                 return True, "Sent."
         key = "1" if action == "approve" else "Escape"  # Option 1 is always Yes.
     elif action == "interrupt":
@@ -11365,6 +11423,8 @@ def press_key(monitor, request):
         return False, "Unknown action."
     if not send_keys(session["tmux"], key):
         return False, "Could not reach the session."
+    if action == "approve":
+        keep_allowed()
     return True, "Sent."
 
 
@@ -11816,6 +11876,7 @@ POST_ROUTES = {
     "/api/sessions/mcp": mcp_settings,
     "/api/sessions/send": send_reply,
     "/api/sessions/undo-preview": preview_undo,
+    "/api/sessions/trusted": trusted_commands_for,
     "/api/sessions/unqueue": remove_queued,
     "/api/sessions/message": read_message,
     "/api/sessions/rewind": rewind_session,
@@ -11943,14 +12004,14 @@ def asked_detail(tool_input):
     return text if len(text) <= MAX_ASKED else ""
 
 
-def write_attention(session_id, kind, message, notification, plan="", quiet=False, pending=(), at=None, detail=""):
+def write_attention(session_id, kind, message, notification, plan="", quiet=False, pending=(), at=None, detail="", command=""):
     os.makedirs(ATTENTION_DIR, exist_ok=True)
     target = os.path.join(ATTENTION_DIR, session_id + ".json")
     temporary = f"{target}.{os.getpid()}"
     with open(temporary, "w") as handle:
         json.dump({"kind": kind, "message": message, "at": at or time.time(), "notification": notification,
                    **({"plan": plan} if plan else {}), **({"quiet": True} if quiet else {}),
-                   **({"detail": detail} if detail else {}),
+                   **({"detail": detail} if detail else {}), **({"command": command} if command else {}),
                    **({"pending": list(pending)} if pending else {})}, handle)
     replace_file(temporary, target)
 
@@ -12458,10 +12519,13 @@ def record_attention(payload, session_id, event):
     pending = [item for item in pending if item["key"] not in answered]
     pending.append({"tool": payload.get("tool_name"), "key": request_key(payload.get("tool_name"), payload.get("tool_input")),
                     "kind": kind, "message": message, "at": time.time(), **({"plan": plan} if plan else {}),
-                    **({"detail": asked_detail(payload.get("tool_input"))} if kind == "permission" and not plan else {})})
+                    **({"detail": asked_detail(payload.get("tool_input"))} if kind == "permission" and not plan else {}),
+                    **({"command": given["command"]} if kind == "permission" and payload.get("tool_name") == "Bash"
+                       and isinstance(given := payload.get("tool_input"), dict) and isinstance(given.get("command"), str)
+                       and not {k for k, v in given.items() if v} - {"command", "description", "timeout"} else {})})
     first = pending[0]
     write_attention(session_id, first["kind"], first["message"], notification, first.get("plan", ""), pending=pending, at=first["at"],
-                    detail=first.get("detail", ""))
+                    detail=first.get("detail", ""), command=first.get("command", ""))
 
 
 # Phone access: a second listener on the local network, with its own token, so turning it off
@@ -13210,11 +13274,11 @@ dialog::backdrop{background:#0009}
  #hist>.dhead h2{flex:1 1 0;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
  #histClose .wide{display:none}
  #histMore{display:inline-block;font-size:16px;line-height:1;padding:4px 10px}
- #hist>.dhead:not(.more) :is(#histRename,#histUsage,#histRefresh,#histFiles,#histTools,#histTerm,#histEnd){display:none}
+ #hist>.dhead:not(.more) :is(#histRename,#histUsage,#histRefresh,#histFiles,#histTools,#histTrusted,#histTerm,#histEnd){display:none}
  #hist>.dhead.more::before{content:'';flex-basis:100%;order:1}
- #hist>.dhead :is(#renameForm,#histRename,#histUsage,#histRefresh,#histFiles,#histTools,#histTerm,#histEnd){order:2}
+ #hist>.dhead :is(#renameForm,#histRename,#histUsage,#histRefresh,#histFiles,#histTools,#histTrusted,#histTerm,#histEnd){order:2}
  #hist>.dhead.more #histUsage{flex-basis:100%;order:3}
- #hist>.dhead.more :is(#histRefresh,#histFiles,#histTools,#histTerm,#histEnd){order:4}
+ #hist>.dhead.more :is(#histRefresh,#histFiles,#histTools,#histTrusted,#histTerm,#histEnd){order:4}
 }
 #histPage{flex:1;min-height:0;display:flex}
 #histChat{flex:1;min-width:0;display:flex;flex-direction:column}
@@ -13481,7 +13545,7 @@ button.deny{color:var(--bad)}
 .qimgs{display:flex;flex-wrap:wrap;gap:4px;margin-top:4px}.qimgs img{width:36px;height:36px;object-fit:cover;border-radius:3px}
 div.askdetail.diff{flex:1 1 100%;max-height:40vh;overflow:auto;border:1px solid var(--line);border-radius:4px;font-family:ui-monospace,SFMono-Regular,Consolas,monospace}div.askdetail.diff div{white-space:pre-wrap}
 .askdetail.sql{max-height:40vh;line-height:1.5;color:#d4d4d4}.sql-kw{color:#569cd6}.sql-fn{color:#dcdcaa}.sql-str{color:#ce9178}.sql-num{color:#b5cea8}.sql-com{color:#6a9955}.sql-var{color:#9cdcfe}.sql-id{color:#4ec9b0}.sqlexact{flex:1 1 100%;min-width:0;font-size:12px;color:var(--dim)}
-.askline{flex:1 1 100%;font-weight:700;overflow-wrap:anywhere}.askdetail{flex:1 1 100%;margin:0;max-height:30vh;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;font-size:12px;background:#14161f;border-radius:4px;padding:6px 8px}
+.askparts{flex:1 1 100%;display:flex;flex-direction:column;gap:4px}.askline{flex:1 1 100%;font-weight:700;overflow-wrap:anywhere}.askdetail{flex:1 1 100%;margin:0;max-height:30vh;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;font-size:12px;background:#14161f;border-radius:4px;padding:6px 8px}
 .filechip{font-size:11px;border:1px solid var(--line);border-radius:4px;padding:3px 6px;overflow-wrap:anywhere}
 .pimg.pfile{width:auto;max-width:180px;display:flex;align-items:center;padding-right:8px}.pfile .filechip{overflow:hidden;max-height:100%}
 .msg.system a.picture img{max-width:min(320px,100%);max-height:240px;border-radius:4px;display:block;margin-top:2px}
@@ -13527,7 +13591,7 @@ label.setCheck{display:flex;gap:8px;align-items:center;color:var(--text);font-si
 <header><h1>Bullpen</h1><span id="summary">connecting…</span><span id="error"></span><button id="updateApp" class="primary update" hidden><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M8 1.5v8.5M4.5 6.5 8 10l3.5-3.5M2.5 12.5v2h11v-2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg><span></span></button><button id="restartApp" class="primary" title="Loads the new version of this app. Your sessions keep running." hidden>Restart to update</button><button id="devices">Devices</button><button id="settingsBtn">Settings</button><button id="new" class="primary">New session</button></header>
 <div id="pairBox" role="alert" hidden></div><main id="grid"></main><div id="empty" hidden>No sessions running.</div>
 <section id="previous" aria-labelledby="prevTitle"><div id="prevHead"><h2 id="prevTitle">Previous sessions</h2><button id="prevAll" type="button" hidden>Resume all</button><select id="prevClear" aria-label="Clear old previous sessions" title="Removes older sessions from this list. Their conversations are not deleted." hidden></select><form id="pastForm" role="search"><input id="pastText" type="search" minlength="3" maxlength="200" aria-label="Search past conversations" placeholder="Search past conversations"></form><label title="Keeps a list of sessions that have ended, for example after a restart, so you can bring them back. Turning this off clears the list."><input id="prevRemember" type="checkbox">Remember sessions</label></div><div id="prevErr" role="alert"></div><div id="pastResults"></div><div id="prevList"></div><div id="prevPager" hidden></div></section>
-<dialog id="reviewDlg" aria-labelledby="reviewTitle"><div class="reviewform"><h2 id="reviewTitle">Second opinion</h2><div class="reviewpicks"><label>Reviewer<select id="reviewBy"><option value="claude">Claude</option><option value="copilot">GitHub Copilot</option><option value="local">Local model</option></select></label><label>Model<select id="reviewModel"></select></label><label id="reviewEffortRow">Effort<select id="reviewEffort"><option value="">Default</option><option value="low">Low</option><option value="medium">Medium</option><option value="high">High</option><option value="xhigh">Extra high</option><option value="max">Max</option></select></label></div><p id="reviewAbout"></p><div id="reviewChecks"><p class="note">The reviewer reads a copy of your project to check the work.</p><label>Commands it may run, one a line (empty for none)<textarea id="reviewCommands" rows="3" spellcheck="false"></textarea></label><p class="note">These run the code being reviewed, which an AI wrote, as you: it could read your files or use the network. The copy only protects the project's own files. Allow commands only for code you'd run yourself.</p></div><p id="reviewLeft" class="note" hidden></p><div id="reviewFilesBox" hidden><b id="reviewCount"></b><ul id="reviewFiles"></ul></div><p id="reviewText" role="alert"></p><div class="askbtns"><button type="button" id="reviewClose">Close</button><button type="button" id="reviewGo" class="primary">Review</button></div></div></dialog><dialog id="editDlg" aria-labelledby="editHead"><form id="editForm"><h2 id="editHead">Edit message</h2><textarea id="editText" rows="10" aria-label="Your message"></textarea><p class="note" id="editAbout"></p><div id="editFiles" aria-label="Files to send again" hidden></div><p id="editErr" role="alert"></p><input id="editFile" type="file" multiple hidden><div class="askbtns"><button type="button" id="editAttach" title="Add a picture or file to this message">Attach…</button><button type="button" id="editCancel">Cancel</button><button type="submit" class="primary">Send</button></div></form></dialog><dialog id="askDlg" aria-labelledby="askText"><form method="dialog" id="askForm"><p id="askText"></p><div class="askbtns"><button value="no" id="askNo">Cancel</button><button value="yes" id="askYes" class="primary">OK</button></div></form></dialog><dialog id="hist" aria-labelledby="histName"><div class="dhead"><button id="histClose" aria-label="Back to sessions">←<span class="wide"> Sessions</span></button><span id="histProv" class="prov"></span><h2 id="histName"></h2><span id="histModel" title="The model this session is using"></span><span id="histCtx"></span><button id="histMore" type="button" aria-expanded="false" aria-label="More actions" title="More actions">⋯</button><button id="histUpdateApp" class="primary update" hidden><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M8 1.5v8.5M4.5 6.5 8 10l3.5-3.5M2.5 12.5v2h11v-2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg><span></span></button><button id="histRestartApp" class="primary" title="Loads the new version of this app. Your sessions keep running." hidden>Restart to update</button><form id="renameForm" hidden><input id="renameText" aria-label="Session name" maxlength="80" autocomplete="off" placeholder="Leave empty for its original name"><button type="submit" class="primary">Save</button><button type="button" id="renameCancel">Cancel</button></form><button id="histRename">Rename</button><span id="histUsage" class="usage"></span><button id="histRefresh" title="Save progress to the project's notes, clear the chat, then read the notes and carry on">Fresh start</button><button id="histReview" title="Have another model review this branch's changes, as a pull request would show them">Review</button><button id="histFiles" aria-expanded="false">Files changed</button><button id="histTools" hidden title="Switch tools, MCP servers, skills and extensions on or off for this session">Tools</button><button id="histTerm">Open in terminal</button><button id="histAdopt" hidden title="Ends the copy in its own terminal and carries on with the same session here">Move into app</button><button id="histEnd">End session</button><button id="histAllow" hidden title="Same as typing /allow-all: stop asking for permission in this session">Allow all</button><button id="histAuto" hidden title="Same as typing /autopilot: let it keep going without you">Autopilot</button></div><div id="previewHandle" class="resizer" role="separator" aria-orientation="vertical" aria-label="Resize the preview. Double-click to reset." tabindex="0" title="Drag to resize. Double-click to reset." hidden></div><div id="histPage"><div id="histDevices" aria-label="Live preview" hidden><section id="printCtl" aria-label="Printer controls" hidden></section></div><div id="histChat"><div id="histHint"></div><div id="movedBox" role="status" hidden><span id="movedText"></span><button id="movedGo" type="button" class="primary" hidden>Start a session there\u2026</button></div><div id="histBody"></div>
+<dialog id="reviewDlg" aria-labelledby="reviewTitle"><div class="reviewform"><h2 id="reviewTitle">Second opinion</h2><div class="reviewpicks"><label>Reviewer<select id="reviewBy"><option value="claude">Claude</option><option value="copilot">GitHub Copilot</option><option value="local">Local model</option></select></label><label>Model<select id="reviewModel"></select></label><label id="reviewEffortRow">Effort<select id="reviewEffort"><option value="">Default</option><option value="low">Low</option><option value="medium">Medium</option><option value="high">High</option><option value="xhigh">Extra high</option><option value="max">Max</option></select></label></div><p id="reviewAbout"></p><div id="reviewChecks"><p class="note">The reviewer reads a copy of your project to check the work.</p><label>Commands it may run, one a line (empty for none)<textarea id="reviewCommands" rows="3" spellcheck="false"></textarea></label><p class="note">These run the code being reviewed, which an AI wrote, as you: it could read your files or use the network. The copy only protects the project's own files. Allow commands only for code you'd run yourself.</p></div><p id="reviewLeft" class="note" hidden></p><div id="reviewFilesBox" hidden><b id="reviewCount"></b><ul id="reviewFiles"></ul></div><p id="reviewText" role="alert"></p><div class="askbtns"><button type="button" id="reviewClose">Close</button><button type="button" id="reviewGo" class="primary">Review</button></div></div></dialog><dialog id="editDlg" aria-labelledby="editHead"><form id="editForm"><h2 id="editHead">Edit message</h2><textarea id="editText" rows="10" aria-label="Your message"></textarea><p class="note" id="editAbout"></p><div id="editFiles" aria-label="Files to send again" hidden></div><p id="editErr" role="alert"></p><input id="editFile" type="file" multiple hidden><div class="askbtns"><button type="button" id="editAttach" title="Add a picture or file to this message">Attach…</button><button type="button" id="editCancel">Cancel</button><button type="submit" class="primary">Send</button></div></form></dialog><dialog id="askDlg" aria-labelledby="askText"><form method="dialog" id="askForm"><p id="askText"></p><div class="askbtns"><button value="no" id="askNo">Cancel</button><button value="yes" id="askYes" class="primary">OK</button></div></form></dialog><dialog id="hist" aria-labelledby="histName"><div class="dhead"><button id="histClose" aria-label="Back to sessions">←<span class="wide"> Sessions</span></button><span id="histProv" class="prov"></span><h2 id="histName"></h2><span id="histModel" title="The model this session is using"></span><span id="histCtx"></span><button id="histMore" type="button" aria-expanded="false" aria-label="More actions" title="More actions">⋯</button><button id="histUpdateApp" class="primary update" hidden><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M8 1.5v8.5M4.5 6.5 8 10l3.5-3.5M2.5 12.5v2h11v-2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg><span></span></button><button id="histRestartApp" class="primary" title="Loads the new version of this app. Your sessions keep running." hidden>Restart to update</button><form id="renameForm" hidden><input id="renameText" aria-label="Session name" maxlength="80" autocomplete="off" placeholder="Leave empty for its original name"><button type="submit" class="primary">Save</button><button type="button" id="renameCancel">Cancel</button></form><button id="histRename">Rename</button><span id="histUsage" class="usage"></span><button id="histRefresh" title="Save progress to the project's notes, clear the chat, then read the notes and carry on">Fresh start</button><button id="histReview" title="Have another model review this branch's changes, as a pull request would show them">Review</button><button id="histFiles" aria-expanded="false">Files changed</button><button id="histTools" hidden title="Switch tools, MCP servers, skills and extensions on or off for this session">Tools</button><button id="histTrusted" title="Commands this session may run without asking">Allowed commands</button><button id="histTerm">Open in terminal</button><button id="histAdopt" hidden title="Ends the copy in its own terminal and carries on with the same session here">Move into app</button><button id="histEnd">End session</button><button id="histAllow" hidden title="Same as typing /allow-all: stop asking for permission in this session">Allow all</button><button id="histAuto" hidden title="Same as typing /autopilot: let it keep going without you">Autopilot</button></div><div id="previewHandle" class="resizer" role="separator" aria-orientation="vertical" aria-label="Resize the preview. Double-click to reset." tabindex="0" title="Drag to resize. Double-click to reset." hidden></div><div id="histPage"><div id="histDevices" aria-label="Live preview" hidden><section id="printCtl" aria-label="Printer controls" hidden></section></div><div id="histChat"><div id="histHint"></div><div id="movedBox" role="status" hidden><span id="movedText"></span><button id="movedGo" type="button" class="primary" hidden>Start a session there\u2026</button></div><div id="histBody"></div>
 <div id="histFoot"><div id="failBox" role="alert" hidden><span id="failText"></span><button id="failNow" type="button">Retry now</button><button id="failReset" type="button" class="primary"></button><button id="failCancel" type="button">Cancel retry</button><button id="failDismiss" type="button">Dismiss</button></div><pre id="screen" hidden></pre><div id="explainBox" hidden><div id="explainHead"><b>What it would do</b><select id="explainBy" aria-label="Who explains permission prompts"><option value="same">Same provider, cheapest</option><option value="auto">Any available</option><option value="claude">Claude Haiku</option><option value="copilot">GitHub Copilot</option><option value="local">Local model only</option><option value="off">Off</option></select></div><div id="explainText" role="status"></div></div><div id="keys"></div><div id="replyErr" role="alert"></div><div id="replySlow" role="status"></div><div id="replyNote"></div><div id="replyDraft" hidden><span id="replyDraftText"></span> <button id="replyDraftClear" type="button">Empty its input box</button></div><div id="queue" hidden></div>
 <div id="replyImages" aria-label="Files to send" hidden></div><form id="replyForm"><div id="cmdList" role="listbox" aria-label="Commands" hidden></div><button id="replyCamera" type="button" title="Take a photo" aria-label="Take a photo" hidden><svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="M2 4.5h3l1.2-2h3.6l1.2 2h3v9H2z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><circle cx="8" cy="8.7" r="2.5" fill="none" stroke="currentColor" stroke-width="1.5"/></svg></button><input id="replyCameraFile" type="file" accept="image/jpeg" capture="environment" hidden><button id="replyAttach" type="button" title="Add pictures or documents. You can also drop them onto the session, or paste pictures into the reply box." aria-label="Add files"><svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><rect x="2" y="3" width="12" height="10" rx="1" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M3 12l3.5-4 2.5 3 1.5-1.5L13 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><circle cx="10.5" cy="6" r="1" fill="currentColor"/></svg></button><input id="replyFile" type="file" multiple hidden><textarea id="replyText" aria-label="Reply" aria-controls="cmdList" aria-autocomplete="list" placeholder="Reply…"></textarea><button id="replySend" type="submit" class="primary">Send</button></form></div></div><div id="sideHandle" class="resizer" role="separator" aria-orientation="vertical" aria-label="Resize the side panel. Double-click to reset." tabindex="0" title="Drag to resize. Double-click to reset." hidden></div><aside id="histSide" hidden><div id="sideTabs" role="tablist" aria-label="What to show" hidden><button id="tabChat" type="button" role="tab" hidden>Chat</button><button id="tabPreview" type="button" role="tab">Preview</button><button id="tabNotes" type="button" role="tab" title="What it thought and said while working, short of its responses" hidden>Thinking</button><button id="tabRequests" type="button" role="tab" hidden>Requests</button><button id="tabBtw" type="button" role="tab" title="Slash commands: what they showed, side questions (/btw), and any panel open now" hidden>Commands</button><button id="tabFiles" type="button" role="tab">Files changed</button><button id="tabContext" type="button" role="tab" title="What fills this session's context window">Context</button><button id="tabReviews" type="button" role="tab" hidden>Reviews</button><button id="tabPr" type="button" role="tab" hidden>Pull request</button><button id="tabAgents" type="button" role="tab" hidden>Subagents</button></div><div id="histChanges" aria-label="Files changed"></div><div id="notesBox" aria-label="Thinking" hidden></div><div id="reqBox" aria-label="Requests" hidden></div><div id="reviewsBox" hidden></div><div id="prBox" hidden></div><div id="btwBox" aria-label="Commands" hidden><section id="panelLive" aria-label="Panel open on its screen" hidden><h3 id="panelTitle"></h3><div class="reqnote">A command has this panel open on the session’s screen. Use the buttons as you would the keys. Messages wait in the queue until it closes.</div><pre id="panelText"></pre><div id="panelOpts" class="panelbtns"></div><div id="panelKeys" class="panelbtns"></div><form id="panelType"><input id="panelTypeText" aria-label="Type into the panel" placeholder="Type into it, such as to search or filter" maxlength="200" autocomplete="off"><button type="submit">Type</button></form><div id="panelErr" class="err"></div></section><div id="cmdHist"></div></div><div id="ctxBox" aria-label="Context" hidden></div><div id="startedBox" aria-label="Sessions it started" hidden></div><div id="agentList" aria-label="Subagents" hidden></div></aside></div></dialog>
 <dialog id="devDlg" aria-labelledby="devTitle"><div class="dhead"><h2 id="devTitle">Devices</h2><button id="devClose" style="margin-left:auto">Close</button></div><div id="devEmpty">No emulators or devices found. Emulators appear here once they start, and -no-window keeps them from opening their own window.</div><div id="devGrid"></div>
@@ -13544,7 +13608,7 @@ label.setCheck{display:flex;gap:8px;align-items:center;color:var(--text);font-si
 <div id="phoneLink" hidden><div id="phoneQr" role="img" aria-label="QR code with the link for your phone"></div><p>Scan this with your phone's camera. It stays signed in afterwards.</p><p class="note">Or type: <code id="phoneUrl"></code></p><button id="phoneRenew" type="button">Make a new link</button> <span class="note">Signs out every phone using the current one.</span></div>
 <p id="phoneErr" role="alert"></p>
 <p class="note">Anyone on your network who gets this link can control your sessions, so only share it with your own devices. The connection isn't encrypted, so use it on your home Wi-Fi, not public Wi-Fi. Turning this off stops the app listening on the network.</p></div></section></dialog>
-<dialog id="undoDlg" aria-labelledby="undoTitle"><div class="dhead"><h2 id="undoTitle"></h2></div><div id="undoBody"></div><div class="row undofoot"><button type="button" id="undoCancel">Cancel</button><button type="button" id="undoGo" class="deny">Undo these changes</button></div></dialog>
+<dialog id="trustDlg" aria-labelledby="trustTitle"><div class="dhead"><h2 id="trustTitle">Allowed commands</h2></div><p class="note">These run in this session without asking. Anything else still asks.</p><div id="trustBody"></div><div class="row undofoot"><button type="button" id="trustClose">Close</button></div></dialog><dialog id="undoDlg" aria-labelledby="undoTitle"><div class="dhead"><h2 id="undoTitle"></h2></div><div id="undoBody"></div><div class="row undofoot"><button type="button" id="undoCancel">Cancel</button><button type="button" id="undoGo" class="deny">Undo these changes</button></div></dialog>
 <dialog id="newDlg" aria-labelledby="newTitle"><form id="newForm"><h2 id="newTitle">New session</h2>
 <label>Program<select id="newProg"><option value="claude">Claude Code</option><option value="copilot">GitHub Copilot CLI</option><option value="local">Local model</option></select></label>
 <div id="newLocalBox" hidden><label>Model<select id="newLocalModel"></select></label>
@@ -15003,7 +15067,9 @@ function localFoot(s){
   el('div','askline',$('keys'),asking.message+'?');
   if(asking.diff)diffLines(el('div','diff askdetail',$('keys')),asking.diff);
   else showCommand($('keys'),asking.detail);
-  keyButton('Allow','primary',{action:'allow',ask:asking.ask});
+  const trust=trustControls(asking.parts||[],keys=>act('key',{id:histSession,action:'allow',ask:asking.ask,trust:keys}));
+  keyButton((asking.parts||[]).length?'Allow once':'Allow','primary',{action:'allow',ask:asking.ask});
+  trust();
   keyButton('Deny','deny',{action:'deny',ask:asking.ask});
   const all=el('button','',$('keys'),'Allow all');all.type='button';
   all.addEventListener('click',async()=>{
@@ -15116,6 +15182,7 @@ function updateFoot(s){
  if(!s.hosted)return;  // Nothing typed here would reach it.
  // A button for each answer on the session's menu, for permissions and questions alike.
  // Until the menu has been read, or if it can't be, permissions get Yes and No and other prompts the keys.
+ const trust=trustControls(permission?a.parts||[]:[],keys=>act('key',{id:histSession,action:'approve',prompt:a.at,trust:keys}));
  if(options.length){
   // With several questions the chat lists them all, so say which of them these answer.
   if(asked&&askedNow.list.length>1)el('div','askline',$('keys'),asked.question);
@@ -15135,13 +15202,51 @@ function updateFoot(s){
    const tip=[...more,o.description].filter(Boolean).join(' · ');
    if(tip)b.title=tip;
   }
+  if(permission)trust();
   if(permission&&!options.some(o=>/^No\b/.test(o.label)))keyButton('Deny','deny',{action:'deny',prompt:a.at});
   else if(!permission)keyButton('Cancel (Esc)','',{action:'escape'});
   if(onPage&&!plan)terminalButton();
  }
- else if(permission){keyButton('Approve once','primary',{action:'approve',prompt:a.at});keyButton('Deny','deny',{action:'deny',prompt:a.at})}
+ else if(permission){keyButton('Approve once','primary',{action:'approve',prompt:a.at});trust();keyButton('Deny','deny',{action:'deny',prompt:a.at})}
  else if(want==='wait'){keyButton('↑','',{action:'up'});keyButton('↓','',{action:'down'});keyButton('Enter','primary',{action:'enter'});keyButton('Esc','',{action:'escape'})}
  else if(want==='busy')keyButton('Interrupt','deny',{action:'interrupt'});
+}
+// Commands the user may allow for the rest of the session, for any program's session: tick boxes for several
+// (drawn now), and the button that allows and remembers (returned, to put among the others). send(keys) answers yes.
+function trustControls(parts,send){
+ const picked=new Set();let button=null;
+ if(parts.length>1){
+  const list=el('div','askparts',$('keys'));
+  for(const part of parts){
+   const label=el('label','setCheck',list),box=document.createElement('input');
+   box.type='checkbox';
+   box.addEventListener('change',()=>{box.checked?picked.add(part.key):picked.delete(part.key);if(button)button.disabled=!picked.size});
+   label.append(box,' Always allow ');label.append(el('code','',null,part.key));label.append(' this session');label.title=part.text;
+  }
+ }
+ return ()=>{
+  if(!parts.length)return;
+  const only=parts.length===1;
+  button=el('button','',$('keys'),only?'Always allow '+parts[0].key:'Allow, and always allow those ticked');button.type='button';
+  button.title=only?'Allows every \u201c'+parts[0].key+'\u201d command for the rest of this session. Anything else still asks.'
+   :'Runs this now, and allows each ticked command for the rest of this session. The others ask again.';
+  button.disabled=!only;
+  button.addEventListener('click',()=>send(only?[parts[0].key]:[...picked]));
+ };
+}
+// What a session may already run without asking, with a way to take each back.
+async function showTrusted(){
+ const d=await post('trusted',{id:histSession});
+ if(d.error){tell(d.error);return}
+ const body=$('trustBody');body.replaceChildren();
+ const keys=d.message;
+ if(!keys.length)el('p','note',body,'Nothing yet. When a command asks, \u201cAlways allow\u201d lets that command run without asking for the rest of this session.');
+ for(const key of keys){
+  const row=el('div','row',body);el('code','',row,key);
+  const b=el('button','',row,'Stop allowing');b.type='button';
+  b.addEventListener('click',async()=>{b.disabled=true;await post('trusted',{id:histSession,remove:[key]});showTrusted()});
+ }
+ if(!$('trustDlg').open)$('trustDlg').showModal();
 }
 function diffLines(box,diff){
  box.replaceChildren();
@@ -16690,6 +16795,8 @@ $('newTools').addEventListener('toggle',()=>{if($('newTools').open&&!newTools.va
 $('newCwd').addEventListener('change',()=>{if($('newTools').open)newTools.load()});
 let toolsFor='';
 const sessionTools=toolPicker($('toolsBox'),()=>toolsFor?{id:toolsFor}:null);
+$('histTrusted').addEventListener('click',showTrusted);
+$('trustClose').addEventListener('click',()=>$('trustDlg').close());
 $('histTools').addEventListener('click',()=>{
  toolsFor=histSession;
  const local=(cards.get(histSession)||{session:{}}).session.provider==='local';

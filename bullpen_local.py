@@ -32,6 +32,7 @@ import json
 import os
 import re
 import secrets
+import shlex
 import shutil
 import signal
 import socket
@@ -2635,6 +2636,120 @@ ASKS_TO_RUN = re.compile(r"\b(?:run|execute)\b", re.I)
 HARMLESS_COMMANDS = ("dir", "ls", "ls -l", "ls -la")  # List the project folder, and nothing else.
 
 
+# Programs that can't be allowed for the rest of a session: they run whatever they are given, change or delete things
+# beyond saying so in their name, or reach another computer. Each is always asked about.
+NEVER_TRUSTED = frozenset("""sh bash zsh fish dash ksh csh tcsh eval exec source sudo su doas env xargs nohup time timeout nice ionice
+    watch find awk gawk sed perl python python3 pip pip3 node npx uvx pipx ruby php lua pwsh powershell cmd ssh scp sftp rsync
+    curl wget nc ncat socat rm rmdir mv cp dd chmod chown chgrp mkfs shred truncate ln tee kill pkill killall reboot shutdown
+    systemctl mount umount crontab at make""".split())
+# Programs whose first argument says what they do, so that "git status" can be allowed without "git push".
+SUBCOMMANDED = frozenset("git gh npm cargo docker podman go dotnet kubectl flatpak dnf apt brew".split())
+SHELL_BREAKS = ";&|\n"
+
+
+def command_parts(command):
+    """The commands a line runs, as [(text, key)]. The key is what allowing it for the session would allow, such as "ls" or
+    "git status", or "" for one that can't be (see NEVER_TRUSTED), or that does more than run a program: a redirect,
+    another command inside it, a variable put in front. Empty if the line can't be taken apart with confidence."""
+    parts, text, quote, plain, i = [], "", "", True, 0
+
+    def finish():
+        nonlocal text, plain
+        if text.strip():
+            parts.append((text.strip(), plain))
+        text, plain = "", True
+    while i < len(command):
+        c = command[i]
+        if c == "\\" and quote != "'":
+            text += command[i:i + 2]
+            i += 2
+            continue
+        if quote:
+            if c == quote:
+                quote = ""
+            elif quote == '"' and (c == "`" or command.startswith("$(", i)):
+                return []
+            text += c
+        elif c in "'\"":
+            quote = c
+            text += c
+        elif c == "`" or command.startswith("$(", i) or c in "(){}":
+            return []
+        elif c in "<>":
+            plain = False
+            text += c
+        elif c in SHELL_BREAKS:
+            finish()
+            if command.startswith(c * 2, i):
+                i += 1  # && and ||
+        else:
+            text += c
+        i += 1
+    if quote:
+        return []
+    finish()
+    found = []
+    for part, plain in parts:
+        key = ""
+        try:
+            words = shlex.split(part)
+        except ValueError:
+            return []
+        program = words[0] if words else ""
+        if plain and program and "/" not in program and "=" not in program and program not in NEVER_TRUSTED:
+            key = program
+            if program in SUBCOMMANDED:
+                key = f"{program} {words[1]}" if len(words) > 1 and re.fullmatch(r"[a-z][a-z-]*", words[1]) else ""
+        found.append((part, key))
+    return found
+
+
+TRUSTED_DIR = os.path.join(BASE, "trusted-commands")  # One file for each session of any program, so all share the same.
+
+
+def trusted_path(session_id):
+    return os.path.join(TRUSTED_DIR, f"{session_id}.json") if SESSION_ID.match(str(session_id)) else ""
+
+
+def trusted_commands(session_id):
+    """What the user allowed for the rest of this session, as keys such as "ls" or "git status"."""
+    found = (read_json(trusted_path(session_id), {}) if trusted_path(session_id) else {}).get("keys")  # read_json gives objects only.
+    return [key for key in found if isinstance(key, str)] if isinstance(found, list) else []
+
+
+def trust_commands(session_id, keys=(), remove=()):
+    """Add to, or take from, what a session may run without asking. Returns what is allowed now."""
+    if not trusted_path(session_id):
+        return []
+    now = [key for key in dict.fromkeys([*trusted_commands(session_id), *(k for k in keys if isinstance(k, str) and k)])
+           if key not in remove]
+    write_json(trusted_path(session_id), {"keys": now})
+    return now
+
+
+def move_trusted(old, new):
+    """A session that was cleared has a new id and keeps what it was allowed."""
+    if trusted_path(old) and trusted_path(new) and os.path.exists(trusted_path(old)):
+        trust_commands(new, trusted_commands(old))
+        remove(trusted_path(old))
+
+
+def command_offers(command, trusted):
+    """(allowed, offers): whether every part of the command was allowed for the session already, and the parts the user may
+    still choose to allow, as [{"key", "text"}]."""
+    left, every = untrusted_parts(command, trusted)
+    return every, list({key: {"key": key, "text": text[:300]} for text, key in left if key}.values())
+
+
+def untrusted_parts(command, trusted):
+    """(parts, all_allowed): the parts of a command that were not allowed for the session, and whether none are left."""
+    parts = command_parts(command)
+    if not parts:
+        return [], False
+    left = [(text, key) for text, key in parts if not key or key not in trusted]
+    return left, not left
+
+
 def named_in(message, text):
     """Whether the message has exactly this as a word of its own, not as part of a longer name or path."""
     return bool(re.search(r"(?<![\w./\\-])" + re.escape(text) + r"(?![\w/\\-]|\.\w)", message))
@@ -4425,9 +4540,11 @@ class Agent:
             self.stop_turn.clear()
             self.set_state("idle")
 
-    def allowed(self, line, detail, change=None):
-        """Wait for the user to allow or refuse something. The model is given up meanwhile, for other sessions to use."""
+    def allowed(self, line, detail, change=None, parts=()):
+        """Wait for the user to allow or refuse something. The model is given up meanwhile, for other sessions to use.
+        parts: the commands in a line that the user may choose to allow for the rest of the session, as {"key", "text"}."""
         self.asking = {"id": secrets.token_hex(8), "line": line[:300], "detail": detail[:6000], "at": time.time(),
+                       **({"parts": list(parts)[:20]} if parts else {}),
                        **({"change": {**change, "structuredPatch": [{**h, "lines": h["lines"][:300]}
                                                                    for h in change["structuredPatch"][:20]]}} if change else {})}
         wanting, self.wanting_since = self.wanting_since, 0
@@ -4441,6 +4558,9 @@ class Agent:
                     if item.get("ask") == self.asking["id"]:
                         if item["type"] == "allow-all":
                             self.set_mode("all")
+                        if item["type"] == "allow" and isinstance(item.get("trust"), list):
+                            offered = {part["key"] for part in self.asking.get("parts", [])}  # Nothing else can be allowed this way.
+                            trust_commands(self.id, [k for k in item["trust"] if k in offered])
                         return item["type"] != "deny"
                 time.sleep(POLL_SECONDS)
         finally:
@@ -4492,10 +4612,14 @@ class Agent:
                     return {"result": "That command is too long to show for approval. Put it in a script file.", "failed": True}
                 note = ""
                 if self.mode != "all":
-                    if self.mode == "auto" and asked_for_command(self.message, command):
+                    every, offers = command_offers(command, trusted_commands(self.id))
+                    if every:
+                        note = "\n(Not asked about: the user allowed each of these commands for this session.)"
+                    elif self.mode == "auto" and asked_for_command(self.message, command):
                         note = asked_for
-                    elif not self.allowed("Run a command", command):
-                        return refused
+                    else:
+                        if not self.allowed("Run a command", command, parts=offers):
+                            return refused
                 began = time.time()
                 reason = ""
                 with contextlib.suppress(ValueError, AttributeError):

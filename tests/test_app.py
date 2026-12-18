@@ -3217,6 +3217,27 @@ class LocalSessionTests(unittest.TestCase):
         events = self.ended_with(session_id, "assistant", turns=2)
         self.assertEqual(events[-1]["text"], "It says: Exit code 0.\nran")
 
+    def test_a_command_can_be_allowed_for_the_session_one_part_at_a_time(self):
+        parts = lambda c: [(t, k) for t, k in local.command_parts(c)]
+        self.assertEqual(parts("ls -la && git status | grep x"), [("ls -la", "ls"), ("git status", "git status"), ("grep x", "grep")])
+        for risky in ("ls > out.txt", "FOO=1 ls", "sudo ls", "./ls", "echo $(rm x)", "git -c a=b status"):
+            self.assertFalse(all(k for _, k in local.command_parts(risky)) and local.command_parts(risky), risky)
+        session_id = self.start("x echo one && ls")
+        session = self.asked(session_id)
+        self.assertEqual([p["key"] for p in session["attention"]["parts"]], ["echo", "ls"])
+        # Allowed once, and only "echo" for the session: "ls" is still asked about next time.
+        self.assertEqual(app.press_key(self.monitor, {"id": session_id, "action": "allow", "ask": session["attention"]["ask"],
+                                                      "trust": ["echo", "rm"]}), (True, "Sent."))
+        self.ended_with(session_id, "assistant")
+        self.assertEqual(local.trusted_commands(session_id), ["echo"])  # "rm" was never offered.
+        app.send_reply(self.monitor, {"id": session_id, "text": "x echo two"})
+        events = self.ended_with(session_id, "assistant", turns=2)  # No question this time.
+        self.assertIn("Not asked about", events[-1]["text"])
+        app.send_reply(self.monitor, {"id": session_id, "text": "x echo three && ls"})
+        session = self.asked(session_id)
+        self.assertEqual([p["key"] for p in session["attention"]["parts"]], ["ls"])
+        self.answer(session, "deny")
+
     def test_a_named_file_goes_unasked_and_allow_all_stops_the_questions(self):
         session_id = self.start("write a.txt")  # The stand-in writes the file named after "write".
         events = self.ended_with(session_id, "assistant")
@@ -4616,6 +4637,41 @@ class CopilotHostedTests(unittest.TestCase):
         result = app.press_key(monitor, {"id": "cop", "action": "approve", "prompt": state["attention"]["at"]})
         self.assertEqual(result, (True, "Sent."))
         self.assertEqual(picked, [("term-1", "Yes", False)])
+
+    def test_a_copilot_command_can_be_allowed_for_the_session_and_is_then_approved_unasked(self):
+        folder = os.path.join(self.state, "cop")
+        command = "ls -la && git push"
+        with open(os.path.join(folder, "events.jsonl"), "w") as handle:
+            for n, (kind, data) in enumerate([("assistant.turn_start", {}), ("permission.requested", {"requestId": "r", "permissionRequest": {
+                    "kind": "shell", "intention": "List", "fullCommandText": command}})]):
+                handle.write(json.dumps({"type": kind, "data": data, "timestamp": f"2026-11-20T15:10:0{n}.000Z"}) + "\n")
+        self.screen = screen_of("copilot-permission.txt")
+        monitor, state = self.state_of({101: "term-1"})
+        app.command_choices(state)
+        self.addCleanup(local.trust_commands, "cop", (), ["ls", "git push"])
+        self.assertEqual(([p["key"] for p in state["attention"]["parts"]], state["attention"]["trusted"]), (["ls", "git push"], False))
+        app.hosted_session = lambda m, request: state
+        app.choose_answer = lambda *args, **kwargs: True
+        # "ls" for the session, and a made-up key is ignored.
+        self.assertTrue(app.press_key(monitor, {"id": "cop", "action": "approve", "prompt": state["attention"]["at"],
+                                                "trust": ["ls", "rm"]})[0])
+        self.assertEqual(local.trusted_commands("cop"), ["ls"])
+        app.command_choices(state)
+        self.assertEqual([p["key"] for p in state["attention"]["parts"]], ["git push"])
+        # Once every part is allowed the prompt is approved without anyone clicking, once.
+        local.trust_commands("cop", ["git push"])
+        monitor.cached = None
+        pressed = []
+        for name, fake in (("press_key", lambda m, request: pressed.append(request) or (True, "Sent.")), ("command_choices", lambda s: None)):
+            patch = mock.patch.object(app, name, fake)
+            patch.start()
+            self.addCleanup(patch.stop)
+        monitor.snapshot = lambda: {"error": None, "sessions": [{**state, "attention": {**state["attention"], "trusted": True}}]}
+        app.auto_approved.clear()
+        app.approve_trusted(monitor)
+        app.approve_trusted(monitor)
+        self.assertEqual([(r["action"], r["prompt"]) for r in pressed], [("approve", state["attention"]["at"])])
+        self.assertEqual(app.trusted_commands_for(monitor, {"id": "cop", "remove": ["ls"]}), (True, ["git push"]))
 
     def test_denying_and_interrupting(self):
         self.waiting()
@@ -6577,6 +6633,7 @@ console.log(JSON.stringify([
         constants = next(line for line in page.split("\n") if line.startswith("const PLAN_CHANGES="))
         script = """
 let keysFor=null;const made=[];const $=()=>({replaceChildren(){},focus(){}});
+const trustControls=()=>()=>{};
 const keyButton=(label,cls,send)=>{made.push([label,send.action]);return {}};
 const el=(tag,cls,parent,label)=>{made.push([label,'type in the box']);return {addEventListener(){}}};
 %s
