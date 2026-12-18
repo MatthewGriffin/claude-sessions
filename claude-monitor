@@ -15139,14 +15139,14 @@ function localFoot(s){
   el('div','askline',$('keys'),asking.message+'?');
   if(asking.diff)diffLines(el('div','diff askdetail',$('keys')),asking.diff);
   else showCommand($('keys'),asking.detail);
+  const choices=(asking.parts||[]).length>0;
   const trust=trustControls(asking.parts||[],keys=>act('key',{id:histSession,action:'allow',ask:asking.ask,trust:keys}));
-  keyButton((asking.parts||[]).length?'Allow once':'Allow','primary',{action:'allow',ask:asking.ask});
-  trust();
+  if(choices)trust();else keyButton('Allow','primary',{action:'allow',ask:asking.ask});
   keyButton('Deny','deny',{action:'deny',ask:asking.ask});
-  const all=el('button','',$('keys'),'Allow all');all.type='button';
+  if(!choices){const all=el('button','',$('keys'),'Allow all');all.type='button';
   all.addEventListener('click',async()=>{
    if(await ask('Allow everything for the rest of this session? It will change files and run any command without asking, and a command can do anything you can.',{yes:'Allow all',danger:true}))act('key',{id:histSession,action:'allow-all',ask:asking.ask});
-  });
+  });}
  }
  if(busy||asking)keyButton('Interrupt','deny',{action:'interrupt'});
  else if(s.undo){
@@ -15255,7 +15255,9 @@ function updateFoot(s){
  if(!s.hosted)return;  // Nothing typed here would reach it.
  // A button for each answer on the session's menu, for permissions and questions alike.
  // Until the menu has been read, or if it can't be, permissions get Yes and No and other prompts the keys.
- const trust=trustControls(permission?a.parts||[]:[],keys=>act('key',{id:histSession,action:'approve',prompt:a.at,trust:keys}));
+ const choices=permission&&(a.parts||[]).length>0;
+ const trust=trustControls(choices?a.parts:[],keys=>act('key',{id:histSession,action:'approve',prompt:a.at,trust:keys}));
+ if(choices)trust();  // Its own say-yes buttons are left out below: this one allows once, or for the session.
  if(options.length){
   // With several questions the chat lists them all, so say which of them these answer.
   if(asked&&askedNow.list.length>1)el('div','askline',$('keys'),asked.question);
@@ -15269,18 +15271,18 @@ function updateFoot(s){
     continue;
    }
    if(TYPE_OWN.test(o.label)&&!o.checked)continue;
+   if(choices&&/^Yes\b/.test(label))continue;
    const tick=o.checked===null?'':o.checked?'☑ ':'☐ ';
    const strong=permission?o.key==='1':/^Submit/.test(label);
    const b=keyButton(tick+label,strong?'primary':no||/^Cancel$/.test(label)?'deny':'',{action:'choose',...body});
    const tip=[...more,o.description].filter(Boolean).join(' · ');
    if(tip)b.title=tip;
   }
-  if(permission)trust();
   if(permission&&!options.some(o=>/^No\b/.test(o.label)))keyButton('Deny','deny',{action:'deny',prompt:a.at});
   else if(!permission)keyButton('Cancel (Esc)','',{action:'escape'});
   if(onPage&&!plan)terminalButton();
  }
- else if(permission){keyButton('Approve once','primary',{action:'approve',prompt:a.at});trust();keyButton('Deny','deny',{action:'deny',prompt:a.at})}
+ else if(permission){if(!choices)keyButton('Approve once','primary',{action:'approve',prompt:a.at});keyButton('Deny','deny',{action:'deny',prompt:a.at})}
  else if(want==='wait'){keyButton('↑','',{action:'up'});keyButton('↓','',{action:'down'});keyButton('Enter','primary',{action:'enter'});keyButton('Esc','',{action:'escape'})}
  else if(want==='busy')keyButton('Interrupt','deny',{action:'interrupt'});
 }
@@ -15288,23 +15290,21 @@ function updateFoot(s){
 // (drawn now), and the button that allows and remembers (returned, to put among the others). send(keys) answers yes.
 function trustControls(parts,send){
  const picked=new Set();let button=null;
- if(parts.length>1){
+ const words=()=>picked.size?'Allow, and always allow ticked':'Allow once';
+ if(parts.length){
   const list=el('div','askparts',$('keys'));
   for(const part of parts){
    const label=el('label','setCheck',list),box=document.createElement('input');
    box.type='checkbox';
-   box.addEventListener('change',()=>{box.checked?picked.add(part.key):picked.delete(part.key);if(button)button.disabled=!picked.size});
+   box.addEventListener('change',()=>{box.checked?picked.add(part.key):picked.delete(part.key);if(button)button.textContent=words()});
    label.append(box,' Always allow ');label.append(el('code','',null,part.key));label.append(' this session');label.title=part.text;
   }
  }
+ // The one button that says yes: what is ticked is allowed for the session, and the rest of this command only now.
  return ()=>{
-  if(!parts.length)return;
-  const only=parts.length===1;
-  button=el('button','',$('keys'),only?'Always allow '+parts[0].key:'Allow, and always allow those ticked');button.type='button';
-  button.title=only?'Allows every \u201c'+parts[0].key+'\u201d command for the rest of this session. Anything else still asks.'
-   :'Runs this now, and allows each ticked command for the rest of this session. The others ask again.';
-  button.disabled=!only;
-  button.addEventListener('click',()=>send(only?[parts[0].key]:[...picked]));
+  button=el('button','primary',$('keys'),words());button.type='button';
+  button.title='Runs this now. Anything ticked is also allowed for the rest of this session, and everything else still asks.';
+  button.addEventListener('click',()=>send([...picked]));
  };
 }
 // What a session may already run without asking, with a way to take each back.
