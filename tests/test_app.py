@@ -6724,7 +6724,7 @@ class AnswerButtonPageTests(unittest.TestCase):
         start = page.index(" const options=waiting&&menuOptions.at===", page.index("function updateFoot("))
         body = page[start:page.index("\n", page.index(" $('screen').hidden=", start))]
         script = """
-const histSession='s';let menuOptions;const screen={};const $=()=>screen;
+const histSession='s';let menuOptions;const screen={};const $=()=>screen;const screenHeld=wanted=>wanted;
 %s
 function shown(o){const a={at:1,...o.a},waiting=true,permission=!!o.permission,plan='',s={hosted:true};
  menuOptions={at:o.unread?null:'1',list:(o.menu||[]).map(label=>({label}))};askedNow={id:'s',list:o.questions||[]};
@@ -6743,6 +6743,26 @@ console.log(JSON.stringify([
         self.assertEqual(result.returncode, 0, result.stderr)
         #   question, one of two, not read yet, review step, not in chat, unread menu, ambiguous, with detail, without, unread menu, several waiting
         self.assertEqual(json.loads(result.stdout), [False, False, False, True, True, True, True, False, True, True, True])
+
+    def test_the_terminal_waits_a_moment_so_the_step_after_an_answer_does_not_flash_it(self):
+        page = app.PAGE
+        start = page.index("const SCREEN_DELAY=")
+        helper = page[start:page.index("function updateFoot(s){", start)]
+        script = """
+let now=0;Date.now=()=>now;
+const timers=[];global.setTimeout=(f,ms)=>{timers.push([f,ms]);return timers.length};global.clearTimeout=()=>{timers.length=0};
+const cards=new Map(),histSession='s';const updateFoot=()=>{};
+%s
+const out=[screenHeld(true,false)];
+now=1000;out.push(screenHeld(true,false),screenHeld(false,false));
+now=1500;out.push(screenHeld(true,false));
+now=4600;out.push(screenHeld(true,false),screenHeld(false,false));
+now=5000;out.push(screenHeld(true,true));
+console.log(JSON.stringify([out,timers.length>0]));""" % helper
+        result = subprocess.run(["node", "-e", script], capture_output=True, text=True, encoding="utf-8", timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        # Not yet, not yet, no longer wanted, wanted afresh, over three seconds, gone, asked for at once. A later look was set.
+        self.assertEqual(json.loads(result.stdout), [[False, False, False, False, True, False, True], True])
 
     def test_a_permission_prompt_keeps_all_of_what_it_would_run(self):
         self.assertEqual(app.asked_detail({"command": "rm a\nrm b", "description": "Tidy"}), "rm a\nrm b")

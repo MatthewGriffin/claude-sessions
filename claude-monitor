@@ -15174,6 +15174,20 @@ async function showUndo(id,label){
  $('undoDlg').showModal();$('undoCancel').focus();
 }
 $('undoCancel').addEventListener('click',()=>$('undoDlg').close());
+// The terminal shows only once it has been needed for a moment, so that the instant between an answer and what comes next
+// doesn't flash it up. Asking for it with Show terminal is at once.
+const SCREEN_DELAY=3000;
+let screenWanted=0,screenTimer=0;
+function screenHeld(wanted,asked){
+ if(!wanted){screenWanted=0;return false}
+ if(asked)return true;
+ if(!screenWanted)screenWanted=Date.now();
+ const left=SCREEN_DELAY-(Date.now()-screenWanted);
+ if(left<=0)return true;
+ clearTimeout(screenTimer);
+ screenTimer=setTimeout(()=>{const card=cards.get(histSession);if(card)updateFoot(card.session)},left+50);
+ return false;
+}
 function updateFoot(s){
  showMoved(s);
  loadReviews();
@@ -15219,7 +15233,7 @@ function updateFoot(s){
  // Before the menu has been read it isn't shown either, so that it doesn't flash up.
  const read=menuOptions.at===String(a.at);
  const onPage=waiting&&(read?options.length>0&&(permission?described:!!asked):described);
- $('screen').hidden=!(s.hosted&&waiting)||((!!plan||onPage)&&planTerminal!==a.at);
+ $('screen').hidden=!screenHeld(s.hosted&&waiting&&!((!!plan||onPage)&&planTerminal!==a.at),planTerminal===a.at);
  // A question that takes its own answer is answered from the reply box, not a box of its own.
  const own=s.hosted&&options.find(o=>TYPE_OWN.test(o.label));
  answerFor=own?{prompt:a.at,key:own.key,label:own.label}:null;
