@@ -3315,6 +3315,9 @@ class LocalSessionTests(ToolHostMixin, unittest.TestCase):
         # 2>&1 and /dev/null are not commands of their own, nor do they make one risky; a real file is.
         self.assertEqual(parts("which unrar 7z 2>&1; mkdir -p /tmp/x"), [("which unrar 7z 2>&1", "which"), ("mkdir -p /tmp/x", "mkdir")])
         self.assertEqual(parts("ls 2>/dev/null"), [("ls 2>/dev/null", "ls")])
+        # find's {} is an argument; a { } group is not, so what is in it is never offered.
+        self.assertEqual(parts("find . -exec ls {} \\; | head"), [("find . -exec ls {} \\;", ""), ("head", "head")])
+        self.assertEqual(parts("ls; { rm x; }"), [("ls", "ls"), ("{ rm x", ""), ("}", "")])
         self.assertEqual(parts("sleep 1 & ls"), [("sleep 1", "sleep"), ("ls", "ls")])
         for risky in ("ls > out.txt", "cat >/dev/nullx", "FOO=1 ls", "sudo ls", "./ls", "echo $(rm x)", "git -c a=b status"):
             self.assertFalse(all(k for _, k in local.command_parts(risky)) and local.command_parts(risky), risky)

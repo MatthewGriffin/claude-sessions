@@ -3036,7 +3036,7 @@ def command_parts(command):
         elif c in "'\"":
             quote = c
             text += c
-        elif c == "`" or command.startswith("$(", i) or c in "(){}":
+        elif c == "`" or command.startswith("$(", i) or c in "()":
             return []
         elif c in "<>&" and (found := HARMLESS_REDIRECT.match(command, i)):
             text += found.group(0)  # 2>&1, >/dev/null and &>/dev/null write nowhere new.
@@ -3063,6 +3063,7 @@ def command_parts(command):
         except ValueError:
             return []
         program = words[0] if words else ""
+        # A { or } on its own is a group of commands, not an argument such as find's {}, so what is inside isn't taken apart.
         if plain and re.fullmatch(r"[A-Za-z][\w.+-]*", program) and program not in NEVER_TRUSTED:
             key = program
             if program in SUBCOMMANDED:
