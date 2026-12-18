@@ -15303,21 +15303,20 @@ function updateFoot(s){
 // Commands the user may allow for the rest of the session, for any program's session: tick boxes for several
 // (drawn now), and the button that allows and remembers (returned, to put among the others). send(keys) answers yes.
 function trustControls(parts,send){
- const picked=new Set();let button=null;
- const words=()=>picked.size?'Allow, and always allow ticked':'Allow once';
+ const picked=new Set();
  if(parts.length){
   const list=el('div','askparts',$('keys'));
   for(const part of parts){
    const label=el('label','setCheck',list),box=document.createElement('input');
    box.type='checkbox';
-   box.addEventListener('change',()=>{box.checked?picked.add(part.key):picked.delete(part.key);if(button)button.textContent=words()});
+   box.addEventListener('change',()=>{box.checked?picked.add(part.key):picked.delete(part.key)});
    label.append(box,' Always allow ');label.append(el('code','',null,part.key));label.append(' this session');label.title=part.text;
   }
  }
  // The one button that says yes: what is ticked is allowed for the session, and the rest of this command only now.
  return ()=>{
-  button=el('button','primary',$('keys'),words());button.type='button';
-  button.title='Runs this now. Anything ticked is also allowed for the rest of this session, and everything else still asks.';
+  const button=el('button','primary',$('keys'),'Allow');button.type='button';
+  button.title='Runs this now. Anything ticked is also allowed for the rest of this session; everything else still asks.';
   button.addEventListener('click',()=>send([...picked]));
  };
 }
