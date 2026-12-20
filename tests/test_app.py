@@ -3384,7 +3384,8 @@ class LocalSessionTests(ToolHostMixin, unittest.TestCase):
         app.send_reply(self.monitor, {"id": session_id, "text": "read settings.py"})
         events = self.ended_with(session_id, "assistant", turns=2)
         self.assertEqual(events[-1]["text"], "It says: 1: MAX_RETRIES = 99")  # The other folder's file, not this one's.
-        app.send_reply(self.monitor, {"id": session_id, "text": "x pwd"})
+        # On Windows, a pwd on the PATH is Git's, which names the folder its own way; cd says it as Windows does.
+        app.send_reply(self.monitor, {"id": session_id, "text": "x cd" if os.name == "nt" else "x pwd"})
         self.answer(self.asked(session_id), "allow")
         events = self.ended_with(session_id, "assistant", turns=3)
         self.assertEqual(events[-1]["text"], "It says: Exit code 0.\n" + self.laptop)
