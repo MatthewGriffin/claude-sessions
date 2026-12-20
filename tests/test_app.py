@@ -1005,6 +1005,35 @@ class RequestTests(unittest.TestCase):
         self.assertEqual(app.request_place(["https://localhost.example.com/"]), "internet")
 
 
+class DetachedJobTests(unittest.TestCase):
+    """A job a session moved out from under Claude Code with nohup or & shows its progress and an ETA."""
+
+    def test_percent_in_a_progress_bar(self):
+        bar = "model.gguf:  12%|#     | 1.2G/10G [00:10<01:20, 100MB/s]\rmodel.gguf:  45%|####  | 4.5G/10G [00:40<00:50, 100MB/s]"
+        fraction, left, last = app.parse_progress(bar)
+        self.assertAlmostEqual(fraction, 0.45)
+        self.assertEqual(left, 50)  # The bar's own estimate, not ours.
+        self.assertIn("45%", last)
+
+    def test_counts_and_plain_lines(self):
+        self.assertEqual(app.parse_progress("starting\nrun 3/12 done\n")[0], 0.25)
+        self.assertEqual(app.parse_progress("21:31:42 hard laguna-xs\n"), (None, None, "21:31:42 hard laguna-xs"))
+        self.assertEqual(app.parse_progress(""), (None, None, ""))
+        self.assertIsNone(app.parse_progress("7/3 nonsense")[0])
+
+    def test_eta_from_how_fast_it_goes(self):
+        self.assertEqual(app.eta_from_history([(0, 0.1), (60, 0.4)], 60), 120)
+        self.assertIsNone(app.eta_from_history([(0, 0.1), (5, 0.4)], 5))  # Too short a wait to tell.
+        self.assertIsNone(app.eta_from_history([(0, 0.4), (60, 0.4)], 60))  # Stuck.
+
+    def test_shown_with_the_sessions_background_tasks(self):
+        job = {"id": "pid-5", "detached": True, "pid": 5, "description": "sh go.sh", "running": 10, "last": "x", "progress": 0.5, "eta": 30}
+        with mock.patch.object(app, "detached_jobs", return_value={77: [job]}), mock.patch.object(app, "open_background_tasks", return_value={}):
+            transcript = app.Transcript("session", os.devnull)
+            state = app.Monitor.background_state(mock.Mock(), {"sessionId": "s", "pid": 77}, transcript)
+        self.assertEqual(state, [job])
+
+
 class BackgroundTaskTests(unittest.TestCase):
     """Background commands are found in the transcript and end when Claude Code reports back."""
 

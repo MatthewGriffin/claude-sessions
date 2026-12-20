@@ -1509,10 +1509,12 @@ class Monitor:
         live = None if open_tasks is None else set().union(*(open_tasks.get(f, set()) for f in folders))
         started = session.get("startedAt")
         now = time.time()
-        return [
+        tasks = [
             {"id": t["id"], "description": t["description"], "running": int(now - t["started"]) if t["started"] else None}
             for t in transcript.background_tasks(live, started / 1000 if started else None)
         ]
+        # What the session moved out from under Claude Code with nohup or &.
+        return tasks + (detached_jobs().get(session.get("pid")) or [])
 
     def linked_devices(self, sessions):
         """Devices for the web view, each with every session that started it or named it since it booted.
@@ -3986,6 +3988,176 @@ def open_background_tasks():
             if match:
                 found.setdefault(match.group(1), set()).add(match.group(2))
     _open_tasks.update(at=time.time(), found=found)
+    return found
+
+
+PERCENT_DONE = re.compile(r"(\d{1,3}(?:\.\d+)?)\s?%")
+COUNT_DONE = re.compile(r"(?<![\w./:-])(\d{1,12})\s?/\s?(\d{1,12})(?![\w./:-])")
+ETA_TEXT = re.compile(r"(?:<|\bETA[: ]+|\bremaining[: ]+|\bleft[: ]+)\s?(?:(\d+):)?(\d{1,2}):(\d{2})\b", re.I)
+# Programs a session may leave running that say nothing about its own work.
+DAEMON_NAMES = {"adb", "tmux", "ssh-agent", "gpg-agent", "dbus-daemon", "ollama"}
+DETACHED_SCAN_SECONDS = 5
+_detached = {"at": 0, "found": {}}
+_job_history = {}  # (session pid, job pid, start) -> [(time, fraction)], for an ETA from how fast it is going.
+
+
+def parse_progress(text):
+    """(fraction 0-1 or None, seconds left the output itself gives or None, last line) from the end of a job's output."""
+    lines = [ANSI_CODES.sub("", part).strip() for part in re.split(r"[\r\n]+", text or "")]
+    lines = [line for line in lines if line]
+    if not lines:
+        return None, None, ""
+    last = lines[-1][:200]
+    fraction = left = None
+    for line in reversed(lines[-6:]):  # A progress bar redraws one line; a log may print it between others.
+        found = PERCENT_DONE.findall(line)
+        if found and 0 <= float(found[-1]) <= 100:
+            fraction = float(found[-1]) / 100
+        else:
+            counts = [(int(a), int(b)) for a, b in COUNT_DONE.findall(line) if int(b) >= 2 and int(a) <= int(b)]
+            if counts:
+                fraction = counts[-1][0] / counts[-1][1]
+        eta = ETA_TEXT.search(line)
+        if eta:
+            left = int(eta.group(1) or 0) * 3600 + int(eta.group(2)) * 60 + int(eta.group(3))
+        if fraction is not None:
+            break
+    return fraction, left, last
+
+
+def eta_from_history(history, now):
+    """Seconds left, from how much of the job was done at the oldest and latest samples. None if it isn't moving."""
+    if len(history) < 2:
+        return None
+    (t0, f0), (t1, f1) = history[0], history[-1]
+    if t1 - t0 < 15 or f1 <= f0 or f1 >= 1:
+        return None
+    return round((1 - f1) / ((f1 - f0) / (t1 - t0)))
+
+
+def job_progress(key, fraction, now):
+    history = _job_history.setdefault(key, [])
+    if fraction is not None:
+        if history and fraction < history[-1][1]:
+            history.clear()  # It started over, or the number meant something else.
+        history.append((now, fraction))
+        del history[:-30]
+    for old in [k for k, h in _job_history.items() if h and now - h[-1][0] > 3600]:
+        del _job_history[old]
+    return history
+
+
+def written_files(pids):
+    """Regular files these processes have open for writing, newest first: where a job keeps its log."""
+    files = {}
+    for pid in pids:
+        try:
+            names = os.listdir(f"/proc/{pid}/fd")
+        except OSError:
+            continue
+        for name in names[:64]:
+            try:
+                target = os.readlink(f"/proc/{pid}/fd/{name}")
+                if not target.startswith("/") or target.startswith(("/dev/", "/proc/", "/sys/", "/run/user/")):
+                    continue
+                with open(f"/proc/{pid}/fdinfo/{name}") as info:
+                    flags = int(next(line for line in info if line.startswith("flags:")).split()[1], 8)
+                if flags & 3 == 0 or not stat.S_ISREG(os.stat(target).st_mode):
+                    continue  # Read only, or not a file.
+                files[target] = os.stat(target).st_mtime
+            except (OSError, ValueError, StopIteration):
+                continue
+    return sorted(files, key=files.get, reverse=True)
+
+
+def holds_task_file(pid):
+    try:
+        return any(TASK_OUTPUT_FILE.search(os.readlink(f"/proc/{pid}/fd/{name}")) for name in os.listdir(f"/proc/{pid}/fd"))
+    except OSError:
+        return False
+
+
+def read_tail(path, size=4096):
+    try:
+        with open(path, "rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            handle.seek(max(0, handle.tell() - size))
+            return handle.read().decode("utf-8", "replace")
+    except OSError:
+        return ""
+
+
+def detached_jobs():
+    """Claude Code pid -> jobs its session left running that Claude Code isn't tracking.
+
+    A process started by a session carries CLAUDE_PID in its environment, even after nohup or
+    & has moved it out from under Claude Code. One that isn't below that Claude Code process any more
+    is detached: no task file is held open for it, so nothing else would show it.
+    """
+    if WINDOWS or not os.path.isdir("/proc/self/fd"):
+        return {}
+    now = time.time()
+    if now - _detached["at"] < DETACHED_SCAN_SECONDS:
+        return _detached["found"]
+    procs = {}
+    for name in os.listdir("/proc"):
+        if not name.isdigit():
+            continue
+        try:
+            with open(f"/proc/{name}/stat", "rb") as handle:
+                fields = handle.read().rsplit(b")", 1)[1].split()
+            with open(f"/proc/{name}/environ", "rb") as handle:
+                environ = handle.read()
+        except (OSError, IndexError):
+            continue
+        owner = re.search(rb"(?:^|\0)CLAUDE_PID=(\d+)\0", environ)
+        procs[int(name)] = (int(fields[1]), int(fields[19]), int(owner.group(1)) if owner else None)
+
+    def below(pid, top):
+        for _ in range(64):
+            pid = procs.get(pid, (0,))[0]
+            if pid == top:
+                return True
+            if pid <= 1:
+                return False
+        return False
+
+    mine = {pid: info for pid, info in procs.items() if info[2] in procs and pid != info[2] and not below(pid, info[2])}
+    try:
+        with open("/proc/stat") as handle:
+            booted = next(float(line.split()[1]) for line in handle if line.startswith("btime"))
+        ticks = os.sysconf("SC_CLK_TCK")
+    except (OSError, StopIteration, ValueError):
+        booted, ticks = 0, 100
+    found = {}
+    for pid, (parent, start, owner) in sorted(mine.items()):
+        if parent in mine and mine[parent][2] == owner:
+            continue  # Part of a job whose first process is listed.
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as handle:
+                argv = [a.decode("utf-8", "replace") for a in handle.read().split(b"\0") if a]
+        except OSError:
+            continue
+        if not argv or os.path.basename(argv[0]) in DAEMON_NAMES:
+            continue
+        group = [pid] + [p for p in mine if p != pid and below(p, pid)]
+        if any(holds_task_file(p) for p in group):
+            continue  # Claude Code has it as a task, or it is the command being run now.
+        started = booted + start / ticks
+        key = (owner, pid, start)
+        fraction = left = None
+        last = ""
+        for path in (written_files([pid]) + written_files(group[1:]))[:4]:  # Its own output first, then what it started.
+            fraction, left, last = parse_progress(read_tail(path))
+            if last:
+                break
+        history = job_progress(key, fraction, now)
+        found.setdefault(owner, []).append({
+            "id": f"pid-{pid}", "detached": True, "pid": pid, "description": clean(" ".join(argv))[:160],
+            "running": int(now - started) if booted else None, "last": clean(last)[:160],
+            "progress": fraction, "eta": left if left is not None else eta_from_history(history, now),
+        })
+    _detached.update(at=now, found=found)
     return found
 
 
@@ -12547,6 +12719,8 @@ def record_attention(payload, session_id, event):
     elif event == "Stop":
         # Newer Claude Code lists what is still running; otherwise, on Linux, its open output files show it.
         running = payload.get("background_tasks") or (open_background_tasks() or {}).get(session_id)
+        if not running and os.environ.get("CLAUDE_PID", "").isdigit():
+            running = detached_jobs().get(int(os.environ["CLAUDE_PID"]))  # Moved out from under Claude Code with nohup or &.
         kind, title = "done", "is waiting on background tasks" if running else "finished"
         message = clean(payload.get("last_assistant_message", "")) or "Ready for your reply"
         # A turn that ends only to wait for subagents, or to take in one's report while others work, isn't
@@ -14344,8 +14518,14 @@ function update(c,s){
  for(const t of bg){
   const row=el('div','sub bgtask',c.subs);
   el('i','',row);
-  el('span','',row,'Background: '+t.description);
-  el('small','',row,t.running!==null?'running for '+age(t.running):'running');
+  el('span','',row,(t.detached?'Detached: ':'Background: ')+t.description);
+  const facts=[t.running!==null?'running for '+age(t.running):'running'];
+  if(t.progress!=null)facts.push(Math.round(t.progress*100)+'%');
+  if(t.eta!=null)facts.push('about '+age(t.eta)+' left');
+  else if(t.detached&&t.progress!=null)facts.push('no estimate yet');
+  if(t.detached&&t.last)facts.push(t.last);
+  el('small','',row,facts.join(' · '));
+  if(t.detached)row.title='Started by this session, then moved out from under Claude Code (nohup or &), so Claude Code will not report when it ends.\npid '+t.pid+(t.last?'\nlast output: '+t.last:'');
  }
  for(const t of s.started||[]){
   const row=el('div','sub started',c.subs);
