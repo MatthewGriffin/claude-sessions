@@ -337,6 +337,10 @@ the model, `/compact` and `/clear` wait until it's idle.
   report success), the model is told after 3, and loses its tools after 5. Changing a file starts the count again.
 - **Loops:** a model that goes on repeating a request after being refused three times loses its tools for that reply,
   and has to answer with what it has.
+- **Watching for changes:** making the same check again isn't a loop if the model says it is waiting (Bullpen then
+  pauses 10 seconds before the next check, and longer each time, up to a minute), or if the command sleeps for 5 seconds
+  or more (`sleep 30`). A command that is only slow, or whose output had been changing, is refused after giving the same
+  result 5 times. The tool limit still applies.
 - **Questions:** when what you want is unclear, it can stop and ask, with likely answers as buttons. Type your own in
   the reply box. An answer never approves a change or a command.
 - **Undo:** **Undo last changes** (or `/undo`) puts back the files that the last message's edits changed, and can be

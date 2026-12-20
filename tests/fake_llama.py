@@ -10,6 +10,8 @@ same key and streams replies the same way. What it replies depends on the last m
   "crowd twice"                does so twice running
   "batch NAME"                 asks to make two changes to that file at once
   "repeat"                     does the same, but answers once told its tools are off
+  "watch N COMMAND"            says it is waiting and runs the command N times, then answers
+  "poll N COMMAND"             the same without saying anything about waiting
   "loop"                       asks to list the files again and again
   "call NAME JSON"             asks for that tool with those arguments
   "offered"                    names the tools it was offered
@@ -74,6 +76,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if asked.startswith("(Note from Bullpen, not from the user: write a title"):
             self.send({"content": '"Stand-in session title."'})
             return self.finish("stop")
+        watched = next((re.match(r"(watch|poll) (\d+) ([^\n]+)", str(m.get("content"))) for m in request["messages"]
+                        if m["role"] == "user" and re.match(r"(watch|poll) \d+ ", str(m.get("content")))), None)
+        if watched:
+            ran = sum(1 for m in request["messages"] if m["role"] == "tool")
+            if ran >= int(watched[2]) or "your tools are off" in asked:
+                self.send({"content": "Done watching."})
+                return self.finish("stop")
+            self.send({"content": "Waiting for the build to finish before going on." if watched[1] == "watch"
+                       else "Let me look at what the command says about this now."})
+            return self.call("run_command", {"command": watched[3]})
         if any(m.get("content") == "wander" for m in request["messages"]):  # Never the same thing twice.
             if asked.startswith("(Note from Bullpen: since the fresh start"):
                 self.send({"content": "Waiting for you."})

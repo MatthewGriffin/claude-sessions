@@ -78,6 +78,19 @@ CARRY_NOTE_ROUNDS, CARRY_STOP_ROUNDS = 8, 16
 CIRCLE_NOTE, CIRCLE_STOP = 3, 5
 CIRCLE_REMARK, CIRCLE_RESULT = 40, 200  # Shorter ones, such as "Running it again." or "(no output)", say little.
 MAX_REPEATS = 3  # Refused repeats after which a model loses its tools, as one that ignores the refusal goes on asking.
+# Watching for something to change isn't looping. A repeated check is let through if the call says it's waiting (Bullpen
+# then pauses first, for longer each time) or its command sleeps for this long. One that is merely slow, as a build is,
+# or whose output has been changing, is only allowed more goes.
+WATCH_SECONDS = float(os.environ.get("CLAUDE_SESSIONS_WATCH_SECONDS") or 5)
+SLEEPS = re.compile(r"(?i)\b(?:sleep|start-sleep|timeout /t)\b")
+STILL_LIVE = 5  # Times a slow or once changing check may give the same result, without waiting, before it's refused.
+WATCHABLE = ("read_file", "list_files", "search", "run_command", "fetch_url")  # And outside tools. Not changes.
+WAITING = re.compile(r"(?i)\bwait(?:ing)? (?:for|until|to see)\b|\b(?:monitoring|polling|watching)\b|\b(?:monitor|poll|watch) (?:for|the)\b|"
+                     r"\bkeep(?:ing)? (?:an )?(?:eye|checking|watching)\b|\bfor (?:new |any |further )?(?:changes|updates)\b|"
+                     r"\bstill (?:running|building|going|loading|downloading|in progress|pending)\b|"
+                     r"\bnot (?:yet )?(?:done|finished|ready|complete)d?\b|\bcheck(?:ing)? (?:on )?(?:the |its )?(?:\w+ )?progress\b")
+TIMING = re.compile(r"\b\d+(?:\.\d+)? ?(?:ms|s|sec|seconds)\b")  # "Ran in 2.31s" differing isn't a change.
+DENIED = "The user didn't allow it."
 MAX_ROUNDS = 100  # Replies that can use tools in answer to one message, unless /rounds says otherwise.
 ROUNDS_RANGE = (10, 1000)
 MAX_RESULT = 6000  # Characters of a tool's result, about 1,700 tokens.
@@ -4977,7 +4990,7 @@ class Agent:
         arguments, wrong = read_arguments(name, raw)
         if wrong:
             return {"result": wrong, "failed": True}
-        refused = {"result": "The user didn't allow it.", "failed": True}
+        refused = {"result": DENIED, "failed": True}
         asked_for = "\n(Not asked about: the user's message asked for this.)"
         try:
             if name == "run_command":
@@ -5002,12 +5015,13 @@ class Agent:
                     reason = str(json.loads(raw).get("reason") or "")
                 if isinstance(files, RemoteFiles):  # Run over there, with that computer's own folder and environment.
                     result, failed = files.run(command, self.check_stop)
-                    return {"result": result + note, "failed": failed, "ran": True}
+                    return {"result": result + note, "failed": failed, "ran": True, "took": time.time() - began}
                 result, failed = run_command(command, files.root, self.check_stop, lambda group: append_event(
                     self.id, "background", group=group, command=command[:300]), command_environment(self.id, reason))
+                took = time.time() - began
                 # "previews", not "pictures": for the user only. The model opens one with read_file if it needs to see it.
                 made = self.pictures_kept(pictures_made(f"{command}\n{result}", files.root, began))
-                return {"result": result + note, "failed": failed, "ran": True,
+                return {"result": result + note, "failed": failed, "ran": True, "took": took,
                         **({"previews": made["pictures"]} if made else {})}
             plan = files.plan_write if name == "write_file" else files.plan_edit
             full, before, after = plan(**arguments)
@@ -5121,6 +5135,15 @@ class Agent:
         self.about["named"] = {"at": said, "time": time.time()}  # Failed or not, so it isn't asked after every reply.
         write_json(os.path.join(self.folder, "meta.json"), self.about)
 
+    def pause_between_checks(self, times):
+        """Wait before a check that was just made is made again. A message sent meanwhile ends the wait."""
+        until = time.time() + WATCH_SECONDS * min(2 * 2 ** times, 12)  # 10, 20, 40, then every 60 seconds.
+        self.set_state("waiting before checking again")
+        while time.time() < until and not waiting_inbox(self.id):
+            self.stop_turn.wait(max(0, min(1, until - time.time())))
+            self.check_stop()
+        self.set_state("working")
+
     def steer(self):
         """Hand over messages sent while it was working, between one round of tools and the next. Returns whether any were."""
         taken = False
@@ -5203,6 +5226,8 @@ class Agent:
             skill=os.path.join(SKILLS_DIR, "<name>", "SKILL.md"))
         if remote:
             abilities += f"\n\nThe project is on another computer, {files.name}: your files and commands are there, not here."
+        abilities += ("\n\nWhen you are waiting for something to change, say so in the reason, such as \"Waiting for the build "
+                      "to finish\": Bullpen then pauses between checks, and doesn't take them for going round in circles.")
         try:
             memory = (files.instructions() if remote else project_instructions(files.root)) + memory_notes(None if remote else files.root)
         except ToolsError as exc:
@@ -5211,7 +5236,7 @@ class Agent:
                   web=web_instructions(), narrate=NARRATE)
                   + memory}
         base_system = system["content"]
-        asked = {}
+        asked = {}  # A request -> how it went: see WATCH_SECONDS.
         failures = {}  # Error line -> how many results have had it since a file last changed.
         repeats = 0
         said, got = {}, {}  # A remark before a call, and a result -> how often it has come since a file last changed.
@@ -5351,16 +5376,28 @@ class Agent:
                 looked += 1
                 remark = " ".join(text.lower().split())[:300]
                 # Reading on through a file or a page is announced the same way each time, and is progress.
-                if len(remark) >= CIRCLE_REMARK and not all(c["name"] in ("read_file", "fetch_url") for c in calls):
-                    said[remark] = said.get(remark, 0) + 1
+                reading = all(c["name"] in ("read_file", "fetch_url") for c in calls)
                 for call in calls:
                     self.check_stop()
                     key = (call["name"], without_reason(call["arguments"]))
-                    asked[key] = asked.get(key, 0) + 1
-                    if asked[key] > 2:
+                    seen = asked.get(key)
+                    watchable = call["name"] in WATCHABLE or call["name"] in self.external
+                    reason = command = ""
+                    with contextlib.suppress(ValueError, TypeError, AttributeError):
+                        arguments = json.loads(call["arguments"])
+                        reason, command = str(arguments.get("reason") or ""), str(arguments.get("command") or "")
+                    sleeps = call["name"] == "run_command" and bool(SLEEPS.search(command))
+                    waiting = (watchable and not (seen and seen["result"] == DENIED)  # Never a way to ask the user again.
+                               and bool(WAITING.search(f"{reason}\n{text}")))
+                    refused = (bool(seen) and not waiting and not seen["slept"]
+                               and seen["still"] >= (STILL_LIVE if seen["live"] or seen["slow"] else 2))
+                    if waiting and seen and not sleeps:
+                        self.pause_between_checks(seen["pauses"])
+                    if refused:
                         repeats += 1
-                        done = {"result": "You have asked for exactly this twice already. Use what you got, or try something else.",
-                                "failed": True}
+                        done = {"result": "You have asked for exactly this twice already. Use what you got, or try something else. "
+                                "If you are waiting for it to change, say so in the reason (\"Waiting for the build to finish\") "
+                                "and ask again.", "failed": True}
                     elif call["name"] in self.external:
                         done = self.use_outside(self.external[call["name"]], call["arguments"])
                     elif call["name"] in ARGUMENTS and not self.switched_on(call["name"]):
@@ -5390,9 +5427,23 @@ class Agent:
                         result, failed = run_tool(files, call["name"], call["arguments"])
                         done = {"result": result, "failed": failed, **self.pictures_kept(files.looked)}
                         files.looked.clear()
+                    # Watched: a repeat made while waiting, so nothing about it counts against it. Changed: it isn't going round.
+                    # Neither is true of a first time, so different tries at one error are counted however long they take.
+                    took = done.pop("took", 0)
+                    slept = sleeps and took >= WATCH_SECONDS
+                    watched = bool(seen) and watchable and not refused and (waiting or slept)
+                    compared = TIMING.sub("", str(done.get("result", "")))
+                    changed = bool(seen) and watchable and not refused and compared != seen["result"]
+                    if not refused and "change" not in done:
+                        asked[key] = {"result": compared, "live": changed or bool(seen and seen["live"]),
+                                      "still": 1 if watched or changed or not seen else seen["still"] + 1,
+                                      "slept": slept, "slow": took >= WATCH_SECONDS,
+                                      "pauses": seen["pauses"] + 1 if seen and waiting and not changed else 0}
+                    if watched:
+                        repeats = 0
                     if "change" in done:
                         failures.clear()  # Something is different now, so the same error again is worth seeing.
-                    elif call["name"] in ("run_command", "fetch_url"):
+                    elif call["name"] in ("run_command", "fetch_url") and not watched:
                         for signature in error_signatures(done.get("result", "")):
                             failures[signature] = failures.get(signature, 0) + 1
                         most_seen = max((failures[s] for s in error_signatures(done.get("result", ""))), default=0)
@@ -5406,7 +5457,11 @@ class Agent:
                     if "change" in done or call["name"] == "ask_user":
                         said.clear()
                         got.clear()
+                    elif watched or changed:
+                        looked -= call is calls[-1]
                     else:
+                        if call is calls[-1] and len(remark) >= CIRCLE_REMARK and not reading:
+                            said[remark] = said.get(remark, 0) + 1
                         result, around = done.get("result", ""), said.get(remark, 0) if call is calls[-1] else 0
                         if len(result) >= CIRCLE_RESULT:
                             got[result] = got.get(result, 0) + 1

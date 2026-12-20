@@ -3052,6 +3052,44 @@ class LocalSessionTests(ToolHostMixin, unittest.TestCase):
         self.assertTrue(events, local.read_events(local.events_path(session_id)))
         return events
 
+    def watched(self, message):
+        """The results of the commands run for a message that runs one over and over, allowing it when asked."""
+        session_id = self.start(message)
+        asked = wait_for(lambda: (local.agent_state(session_id) or {}).get("asking"), 30)
+        if asked:
+            local.post(session_id, "allow-all", ask=asked["id"])
+        events = self.ended_with(session_id, "assistant")
+        self.assertEqual(events[-1]["text"], "Done watching.")
+        return [e["result"] for e in events if e["type"] == "tool"]
+
+    def test_waiting_for_a_change_is_not_looping(self):
+        with mock.patch.dict(os.environ, {"CLAUDE_SESSIONS_WATCH_SECONDS": "0.05"}):
+            results = self.watched("watch 8 echo still building")
+        self.assertEqual(len(results), 8)
+        self.assertFalse([r for r in results if "twice already" in r or "going round" in r])
+
+    def test_a_command_that_pauses_may_be_repeated(self):
+        with mock.patch.dict(os.environ, {"CLAUDE_SESSIONS_WATCH_SECONDS": "0.5"}):
+            results = self.watched(f'poll 6 "{sys.executable}" -c "import time; time.sleep(1)"')
+        self.assertEqual(len(results), 6)
+        self.assertFalse([r for r in results if "twice already" in r or "going round" in r])
+
+    def test_a_command_whose_output_changes_may_be_repeated(self):
+        results = self.watched(f'poll 8 "{sys.executable}" -c "import time; print(time.time_ns())"')
+        self.assertEqual(len(results), 8)
+        self.assertFalse([r for r in results if "twice already" in r or "going round" in r])
+
+    def test_a_command_repeated_for_nothing_is_still_stopped(self):
+        results = self.watched("poll 30 echo nothing new")
+        self.assertEqual(len(results), 2 + local.MAX_REPEATS)
+        self.assertIn("twice already", results[-1])
+
+    def test_a_slow_command_repeated_for_nothing_is_still_stopped(self):
+        with mock.patch.dict(os.environ, {"CLAUDE_SESSIONS_WATCH_SECONDS": "0.05"}):
+            results = self.watched(f'poll 30 "{sys.executable}" -c "import threading; threading.Event().wait(0.2); print(1)"')
+        self.assertEqual(len(results), local.CIRCLE_STOP)  # More goes than a quick one gets, but not for ever.
+        self.assertIn("going round in circles", results[local.CIRCLE_NOTE - 1])
+
     def test_going_round_in_circles_is_stopped_though_no_call_repeats(self):
         events = self.ended_with(self.start("circle"), "assistant")
         tools = [e for e in events if e["type"] == "tool"]
@@ -7683,6 +7721,10 @@ class LocalTestRunTests(unittest.TestCase):
         self.assertIn("same error", results[-1])
         self.assertNotIn("same error", results[0])
         self.assertEqual(local.error_signatures("Exit code 0.\n    0 Error(s)\nPassed: 18, Failed: 0"), set())
+
+    def test_the_same_error_from_slow_commands_ends_the_trying_too(self):
+        with mock.patch.object(app.bullpen_local, "WATCH_SECONDS", 0):  # Every command counts as slow.
+            self.test_the_same_error_from_different_commands_ends_the_trying()
 
     def test_the_tool_limit_can_be_changed(self):
         local = app.bullpen_local
