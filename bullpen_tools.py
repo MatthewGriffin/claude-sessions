@@ -59,7 +59,8 @@ PROTOCOL = "2025-06-18"
 LOCAL_BUILTINS = [("list_files", "List files"), ("search", "Find text in files"), ("read_file", "Read a file"),
                   ("write_file", "Create or replace a file"), ("edit_file", "Change part of a file"),
                   ("run_command", "Run a command"), ("fetch_url", "Read a web page"), ("web_search", "Search the web"),
-                  ("ask_user", "Stop and ask you a question"), ("remember", "Keep a fact for later sessions")]
+                  ("ask_user", "Stop and ask you a question"), ("remember", "Keep a fact for later sessions"),
+                  ("ask_reviewer", "Have your reviewer check the work, once /reviewer has chosen one")]
 # Used when Claude Code's own list of its tools can't be had.
 CLAUDE_BUILTINS = ["Agent", "Bash", "Edit", "Glob", "Grep", "NotebookEdit", "PowerShell", "Read", "Skill", "WebFetch",
                    "WebSearch", "Write"]

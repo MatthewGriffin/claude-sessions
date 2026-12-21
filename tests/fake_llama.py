@@ -68,6 +68,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             self.send({"content": "notes taken in place"})
             return self.finish("stop")
+        if str(request["messages"][0].get("content", "")).startswith("You are checking the work"):
+            found = "Verdict: OK" if "a reviewer checked it" in asked else "Verdict: PROBLEM\nThe file needs a second line."
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            self.send({"content": found})
+            return self.finish("stop")
         if "tools" not in request:  # Asked for notes on a long conversation.
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")

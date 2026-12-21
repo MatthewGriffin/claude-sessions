@@ -95,6 +95,20 @@ its code is used. Switch it off per session with **compact_output** under **Bull
 What's stored is in `~/.claude/monitor/output/`, readable only by you, and is deleted after 14 days without new
 output, or with a local session.
 
+## A reviewer for local models
+
+`/reviewer claude`, `/reviewer copilot` or `/reviewer local` has a second model check every local session's
+work; `/reviewer off` stops. It is asked when the model calls `ask_reviewer`, when the model is stuck (the same error
+again and again, a repeated request, going round in circles), and after it has changed files, before its answer
+stands. A problem found then goes back to the model, at most twice for a message, and five questions in all.
+
+It is off until you choose one. Claude and Copilot are sent the conversation and the changed lines, and it counts
+against your usage. `local` asks the session's own model with a fresh view, which sends nothing out but catches less.
+It uses the model already loaded, and llama.cpp keeps the session's cached reading while the review runs, so there is
+no reload. `/reviewer local NAME` can name a model shared by another computer.
+The reviewer has no tools: it judges from the record. Changes made by commands, not by the file tools, don't start a
+review on their own.
+
 ## GitHub Copilot CLI sessions
 
 Running `copilot` sessions are listed beside Claude's, each marked with a **Claude** or **Copilot** badge

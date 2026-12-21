@@ -6372,6 +6372,10 @@ class LocalHistoryReader(HistoryReader):
             if event.get("changedTests"):
                 self.add({"role": "system", "text": history_text(
                     "Check these: the model changed existing tests: " + ", ".join(map(str, event["changedTests"])), HISTORY_TEXT)})
+        elif kind == "reviewer":
+            then = "\n\nSent back to the model." if event.get("again") else ""
+            self.add({"role": "system", "text": history_text(
+                f"Reviewer: {event.get('by', '')}\n\n{event.get('text', '')}{then}", HISTORY_TEXT)})
         elif kind == "empty":
             if str(event.get("thinking", "")).strip():
                 self.add({"role": "thinking", "text": history_text(event["thinking"], HISTORY_TEXT)})
@@ -6581,6 +6585,11 @@ def local_commands(cwd="", model=""):
                [{"value": "here", "description": "This computer"},
                 *({"value": h["name"], "description": h["address"]} for h in bullpen_local.tool_hosts().values())]),
               ("tests", "[command|off]", "After changes, run this test command and have failures fixed", []),
+              ("reviewer", "[claude|copilot|local|off] [model]", "Have another model check local sessions' work", [
+                  {"value": "claude", "description": "Claude, sent the conversation; counts against your usage"},
+                  {"value": "copilot", "description": "GitHub Copilot, sent the conversation; uses your allowance"},
+                  {"value": "local", "description": "The session's own model looking afresh, or another computer's"},
+                  {"value": "off", "description": "No reviewer"}]),
               ("web", "[on|off]", "Let local sessions open web pages and search, or not", []),
               ("websearch", "[address|off]", "Search the web through your own SearXNG server", []),
               ("schedule", "[interval task|off n]", "Run a read-only check on a timer", []),
@@ -6680,6 +6689,7 @@ def local_current(session_id, state):
            "allow-all": "on" if mode == "all" else "off", "rounds": str(bullpen_local.tool_rounds()), "web": web,
            "websearch": bullpen_local.search_url() or "off", "goal": about.get("goal") or "none",
            "tests": about.get("tests") or "off",
+           "reviewer": (bullpen_local.reviewer() or {}).get("by", "off"),
            "llama": {key: "auto" if value is None else str(value) for key, value in values.items()}}
     picked = {"permissions": {"ask": "ask", "auto": "auto", "edits": "accept-edits", "read": "plan", "all": "allow-all"}[mode],
               "web": web}
@@ -6745,6 +6755,35 @@ def local_command(monitor, session, name, value):
     if name == "schedule":
         about = bullpen_local.meta(session["id"]) or {}
         return bullpen_local.schedule_command(value, about.get("cwd", ""), about.get("model", ""))
+    if name == "reviewer":
+        by, _, named = value.strip().partition(" ")
+        by, named = by.lower(), named.strip()
+        if not by:
+            chosen = bullpen_local.reviewer()
+            return True, (f"The reviewer is {bullpen_local.reviewer_name(chosen)}. To stop: /reviewer off" if chosen else
+                          "No reviewer. To have local sessions' work checked: /reviewer claude, copilot or local.")
+        if by == "off":
+            bullpen_local.save_reviewer("")
+            return True, "Local sessions have no reviewer now."
+        if by not in bullpen_local.REVIEWERS:
+            return False, "Use /reviewer claude, copilot, local or off."
+        if by == "local" and named:
+            models = bullpen_local.remote_models()
+            found = next((m["path"] for m in models if named.lower() in (m["name"].lower(), m["path"].lower())), "")
+            if not found:
+                return False, ("/reviewer local uses the session's own model, which is already loaded. Only another computer's "
+                               "model can be named" + (": " + ", ".join(m["name"] for m in models) if models else "") + ".")
+            named = found
+        elif by != "local":
+            if not shutil.which(by):
+                return False, f"{by} isn't installed, or isn't on your PATH."
+            if named and not COPILOT_MODEL.match(named):
+                return False, f"Model not available here: {named}"
+        bullpen_local.save_reviewer(by, named)
+        sent = "" if by == "local" else (f" When it's asked, the conversation and changed lines go to "
+                                         f"{bullpen_local.REVIEWERS[by]} and count against your usage.")
+        return True, (f"Every local session's work is now checked by {bullpen_local.reviewer_name({'by': by, 'model': named})}: "
+                      f"when the model asks, when it's stuck, and after it changes files.{sent}")
     if name == "web":
         if value.lower() in ("on", "off"):
             bullpen_local.save_web(value.lower() == "on")
@@ -8467,6 +8506,57 @@ def run_reviewer(session_id, review, command, text):
     # After the answer is saved, as clearing a big project takes a while. If it's cut off, the next start finishes it.
     if folder:
         shutil.rmtree(folder, ignore_errors=True)
+
+
+REVIEWER_ASK_SECONDS = 300
+
+
+def ask_reviewer_program(by, model, text, check_stop):
+    """Claude's or Copilot's opinion for a local session's reviewer: no tools, from an empty folder, and no session kept."""
+    program = shutil.which(by)
+    if not program:
+        raise bullpen_local.ModelError(f"{by} isn't installed, or isn't on your PATH.")
+    saved = str(uuid.uuid4())  # Copilot saves every run, so this one is named, to be removed afterwards.
+    if by == "claude":
+        command = [program, "-p", "--safe-mode", "--tools", "", "--strict-mcp-config", "--no-session-persistence"]
+    else:
+        command = [takes_any_argument(program), "-p", text.replace("\0", ""), "-s", f"--session-id={saved}", *copilot_tool_options([])]
+    command += [f"--model={model}"] if model else []
+    folder = tempfile.mkdtemp(prefix=HELPER_FOLDER)
+    try:
+        with tempfile.TemporaryFile() as given, tempfile.TemporaryFile() as said, tempfile.TemporaryFile() as errors:
+            if by == "claude":
+                given.write(text.encode("utf-8", "replace"))
+                given.seek(0)
+            process = subprocess.Popen(command, cwd=folder, stdin=given, stdout=said, stderr=errors,  # Warnings aren't its opinion.
+                                       creationflags=0x08000000 if WINDOWS else 0)
+            deadline = time.time() + REVIEWER_ASK_SECONDS
+            try:
+                while process.poll() is None:
+                    check_stop()
+                    if time.time() > deadline:
+                        raise bullpen_local.ModelError("It took too long.")
+                    time.sleep(0.2)
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                    process.wait(10)
+            said.seek(0)
+            answer = said.read(100_000).decode("utf-8", "replace").strip()
+            errors.seek(0)
+            wrong = errors.read(100_000).decode("utf-8", "replace").strip()
+        if process.returncode or not answer:
+            raise bullpen_local.ModelError(clean(wrong or answer)[-300:] or f"{by} gave no answer.")
+        return answer
+    except OSError as exc:
+        raise bullpen_local.ModelError(str(exc)) from None
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+        if by == "copilot":
+            shutil.rmtree(os.path.join(COPILOT_STATE_DIR, saved), ignore_errors=True)
+
+
+bullpen_local.ask_program = ask_reviewer_program
 
 
 def listed_session(monitor, session_id):

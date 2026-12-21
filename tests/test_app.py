@@ -3141,6 +3141,95 @@ class LocalSessionTests(ToolHostMixin, unittest.TestCase):
         (found,) = [e for e in events if e["type"] == "tool"]
         self.assertEqual((found["failed"], found["result"]), (False, "Nothing stored matches that."))
 
+    def reviewing(self):
+        local.save_reviewer("local")
+        self.addCleanup(local.save_reviewer, "")
+
+    def test_changes_are_reviewed_and_a_problem_goes_back_to_the_model(self):
+        self.reviewing()
+        session_id, events = self.reviewed_write()
+        reviews = [e for e in events if e["type"] == "reviewer"]
+        self.assertEqual((reviews[0]["verdict"], reviews[0]["again"]), ("problem", True))
+        self.assertIn("second line", reviews[0]["text"])
+        self.assertEqual(events[-1]["type"], "assistant")
+        self.monitor.invalidate()
+        self.assertTrue(self.monitor.current(session_id))
+        said = [m for m in self.monitor.history(session_id)["messages"] if "Sent back to the model" in str(m.get("text"))]
+        self.assertTrue(said)
+
+    def reviewed_write(self):
+        """The record of a session that writes a file and has it reviewed."""
+        session_id = self.start("write notes.txt")  # Asked for in so many words, so there's no prompt.
+
+        def done():
+            events = local.read_events(local.events_path(session_id))
+            idle = (local.agent_state(session_id) or {}).get("state") == "idle"
+            return events if idle and events[-1]["type"] == "assistant" and any(e["type"] == "reviewer" for e in events) else None
+        events = wait_for(done, 60)
+        self.assertTrue(events, local.read_events(local.events_path(session_id)))
+        return session_id, events
+
+    def test_a_local_review_never_swaps_the_loaded_model(self):
+        other = os.path.join(self.project, "bigger.gguf")
+        with open(other, "wb") as handle:
+            handle.write(b"GGUF")
+        local.save_reviewer("local", other)  # A file here is not loaded in place of the session's.
+        self.addCleanup(local.save_reviewer, "")
+        asked = []
+        agent = local.Agent.__new__(local.Agent)
+        agent.__dict__.update(id="s", about={"model": self.model}, state="working", stop_turn=threading.Event())
+        agent.set_state = lambda state: None
+        agent.ask_local = lambda model, text: asked.append(model) or "Verdict: OK"
+        self.assertEqual(agent.consult(), ("Verdict: OK", "ok"))
+        self.assertEqual(asked, [self.model])
+
+    @unittest.skipIf(WINDOWS, "the stand-in program is a script")
+    def test_claude_as_reviewer_is_run_by_the_session(self):
+        programs = tempfile.mkdtemp(prefix="stub-claude-")
+        self.addCleanup(shutil.rmtree, programs, True)
+        stub = os.path.join(programs, "claude")
+        write_text(stub, f"#!{sys.executable}\nimport sys\nsys.stderr.write('a warning')\n"
+                         "print('Verdict: PROBLEM' if 'notes.txt' in sys.stdin.read() else 'Verdict: OK')\n")
+        os.chmod(stub, 0o755)
+        local.save_reviewer("claude")
+        self.addCleanup(local.save_reviewer, "")
+        with mock.patch.dict(os.environ, {"PATH": programs + os.pathsep + os.environ["PATH"]}):
+            _, events = self.reviewed_write()
+        first = next(e for e in events if e["type"] == "reviewer")
+        self.assertEqual((first["by"], first["text"], first["again"]), ("Claude", "Verdict: PROBLEM", True))
+
+    def test_a_reviewer_that_cannot_be_asked_is_not_passed_on_as_advice(self):
+        local.save_reviewer("claude")
+        self.addCleanup(local.save_reviewer, "")
+        agent = local.Agent.__new__(local.Agent)
+        agent.__dict__.update(id="s", about={}, state="working", wanting_since=0, stop_turn=threading.Event())
+        agent.set_state = lambda state: None
+
+        def ask(*_):
+            raise local.ModelError("no sign-in")
+
+        with mock.patch.object(local, "ask_program", ask):
+            self.assertIn("no sign-in", agent.consult()[0])
+        self.assertTrue(agent.consult_failed)
+
+    def test_the_model_may_ask_its_reviewer(self):
+        self.reviewing()
+        events = self.ended_with(self.start('call ask_reviewer {"reason": "unsure"}'), "assistant")
+        (found,) = [e for e in events if e["type"] == "tool"]
+        self.assertEqual(found["failed"], False)
+        self.assertIn("Verdict: PROBLEM", found["result"])
+
+    def test_a_stuck_model_is_given_its_reviewer_s_advice(self):
+        self.reviewing()
+        results = self.watched("poll 30 echo nothing new")
+        self.assertTrue([r for r in results if "a reviewer was asked" in r])
+
+    def test_there_is_no_reviewer_until_one_is_chosen(self):
+        agent = local.Agent.__new__(local.Agent)
+        agent.__dict__.update(id="s", about={}, mode="all")
+        self.assertIsNone(agent.consult())
+        self.assertNotIn("ask_reviewer", [t["function"]["name"] for t in agent.offered()])
+
     def test_waiting_for_a_change_is_not_looping(self):
         with mock.patch.dict(os.environ, {"CLAUDE_SESSIONS_WATCH_SECONDS": "0.05"}):
             results = self.watched("watch 8 echo still building")
