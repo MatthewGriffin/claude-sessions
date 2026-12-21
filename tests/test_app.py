@@ -3113,6 +3113,34 @@ class LocalSessionTests(ToolHostMixin, unittest.TestCase):
         self.assertEqual(events[-1]["text"], "Done watching.")
         return [e["result"] for e in events if e["type"] == "tool"]
 
+    def test_a_long_output_is_searched_by_the_model(self):
+        self.addCleanup(shutil.rmtree, tools.OUTPUT_DIR, True)
+        command = f'"{sys.executable}" -c "print(\'filler\\n\' * 3000 + \'marmalade\\n\' + \'filler\\n\' * 3000)"'
+        session_id = self.start("run " + command)
+        asked = wait_for(lambda: (local.agent_state(session_id) or {}).get("asking"), 30)
+        if asked:
+            local.post(session_id, "allow", ask=asked["id"])
+        events = self.ended_with(session_id, "assistant")
+        (ran,) = [e["result"] for e in events if e["type"] == "tool"]
+        self.assertIn("saved as output 1", ran)
+        local.post(session_id, "message", text='call search_output {"reason": "r", "query": "marmalade"}')
+        events = self.ended_with(session_id, "assistant", turns=2)
+        found = [e for e in events if e["type"] == "tool"][-1]
+        self.assertEqual((found["name"], found["failed"]), ("search_output", False))
+        self.assertIn("marmalade", found["result"])
+
+    def test_a_model_may_search_its_output_in_plan_only(self):
+        before = set(local.all_sessions())
+        ok, message = app.start_session(self.monitor, {"provider": "local", "cwd": self.project, "model": self.model,
+                                                       "localMode": "read", "prompt": 'call search_output {"query": "marmalade"}'})
+        self.assertTrue(ok, message)
+        (session_id,) = set(local.all_sessions()) - before
+        self.sessions.append(session_id)
+        events = self.ended_with(session_id, "assistant")
+        self.assertEqual(local.meta(session_id)["mode"], "read")
+        (found,) = [e for e in events if e["type"] == "tool"]
+        self.assertEqual((found["failed"], found["result"]), (False, "Nothing stored matches that."))
+
     def test_waiting_for_a_change_is_not_looping(self):
         with mock.patch.dict(os.environ, {"CLAUDE_SESSIONS_WATCH_SECONDS": "0.05"}):
             results = self.watched("watch 8 echo still building")
@@ -3974,6 +4002,109 @@ def write_text(path, text):
         handle.write(text)
 
 
+class LongOutputTests(unittest.TestCase):
+    """Long results are stored, and only their ends and troubles stay in the conversation."""
+
+    LONG = "\n".join(["first line", *(f"step {n} fine" for n in range(2000)), "error: the flux capacitor is missing",
+                      *(f"step {n} fine" for n in range(2000)), "last line"])
+
+    def setUp(self):
+        self.addCleanup(shutil.rmtree, tools.OUTPUT_DIR, True)
+        self.addCleanup(shutil.rmtree, tools.FOLDER, True)
+        self.addCleanup(app.bullpen_local.remove, tools.CHOICES_FILE)
+
+    def test_the_digest_is_short_and_the_rest_can_be_found(self):
+        said = tools.digest_output("s1", "Bash", self.LONG)
+        self.assertLessEqual(len(said), tools.OUTPUT_SHOWN)
+        for part in ("first line", "last line", "2002: error: the flux capacitor is missing", "output 1"):
+            self.assertIn(part, said)
+        self.assertIn("flux capacitor", tools.search_output("s1", "capacitor"))
+        self.assertIn("flux capacitor", tools.search_output("s1", "apacit"))  # Part of a word.
+        self.assertTrue(tools.search_output("s1", output=1, line=2002).startswith("2002: error"))
+        self.assertIn("Nothing stored", tools.search_output("s1", "zebra"))
+        self.assertIn("Nothing stored", tools.search_output("s2", "capacitor"))  # Another session's is its own.
+        tools.delete_output("s1")
+        self.assertFalse(os.path.exists(tools.output_path("s1")))
+
+    def test_one_enormous_line_is_still_readable(self):
+        said = tools.digest_output("s1", "Bash", "x" * 50_000 + "needle")
+        self.assertLessEqual(len(said), tools.OUTPUT_SHOWN)
+        self.assertIn("needle", tools.search_output("s1", "needle"))
+
+    def test_claude_is_answered_in_the_shape_of_the_tool(self):
+        def answered(tool, response):
+            found = tools.claude_output("s1", {"tool_name": tool, "tool_response": response})
+            return found and found["hookSpecificOutput"]["updatedToolOutput"]
+        bash = answered("Bash", {"stdout": self.LONG, "stderr": "", "interrupted": False, "isImage": False})
+        self.assertEqual((sorted(bash), bash["interrupted"]), (["interrupted", "isImage", "stderr", "stdout"], False))
+        self.assertLess(len(bash["stdout"]), len(self.LONG))
+        grep = answered("Grep", {"mode": "content", "content": self.LONG, "filenames": []})
+        self.assertEqual(grep["mode"], "content")
+        self.assertEqual(answered("mcp__a__b", [{"type": "text", "text": self.LONG}])[0]["type"], "text")
+        self.assertIsNone(answered("Bash", {"stdout": "short", "stderr": ""}))
+        self.assertIsNone(answered("Read", {"type": "text", "file": {"content": self.LONG}}))
+        self.assertIsNone(answered("mcp__bullpen_output__search_output", [{"type": "text", "text": self.LONG}]))
+
+    def test_the_whole_of_what_claude_saved_is_kept_and_only_from_its_own_folder(self):
+        folder = os.path.join(tools.CLAUDE_DIR, "projects", "p", "s", "tool-results")
+        os.makedirs(folder, exist_ok=True)
+        self.addCleanup(shutil.rmtree, os.path.join(tools.CLAUDE_DIR, "projects", "p"), True)
+        saved = os.path.join(folder, "big.txt")
+        write_text(saved, "only in the file: marmalade")
+        outside = os.path.join(tempfile.mkdtemp(), "secret.txt")
+        write_text(outside, "only in the file: swordfish")
+        for path in (saved, outside):
+            tools.claude_output("s1", {"tool_name": "Bash", "tool_response": {"stdout": "preview", "persistedOutputPath": path}})
+        self.assertIn("marmalade", tools.search_output("s1", "marmalade"))
+        self.assertIn("Nothing stored", tools.search_output("s1", "swordfish"))
+
+    def test_copilot_is_only_touched_in_sessions_bullpen_knows(self):
+        payload = {"sessionId": "s1", "toolName": "bash", "toolResult": {"resultType": "success", "textResultForLlm": self.LONG}}
+        self.assertIsNone(tools.copilot_output(payload))
+        tools.remember("copilot", {}, "s1")
+        self.assertIn("output 1", tools.copilot_output(payload)["modifiedResult"]["textResultForLlm"])
+        self.assertIsNone(tools.copilot_output({**payload, "toolName": "view"}))
+        tools.remember("copilot", {tools.OUTPUT_KEY: False}, "s1")
+        self.assertIsNone(tools.copilot_output(payload))
+
+    def test_sessions_are_given_the_hook_and_the_server_unless_switched_off(self):
+        flags = dict(flag.split("=", 1) for flag in tools.claude_flags("s1", {}))
+        self.assertIn(tools.OUTPUT_SERVER, tools.read_json(flags["--mcp-config"])["mcpServers"])
+        hook = tools.read_json(flags["--settings"])["hooks"]["PostToolUse"][0]["hooks"][0]["command"]
+        self.assertIn("--output-hook claude s1", hook)
+        flags, _ = tools.copilot_flags("s2", {}, "")
+        self.assertIn(f"--allow-tool={tools.OUTPUT_SERVER}", flags)
+        self.assertTrue(os.path.exists(os.path.join(tools.COPILOT_DIR, "hooks", "bullpen-output.json")))
+        off = {tools.OUTPUT_KEY: False}
+        self.assertEqual((tools.claude_flags("s3", off), tools.copilot_flags("s3", off, "")[0]), ([], []))
+
+    def test_the_program_serves_the_search_and_answers_the_hook(self):
+        def run(arguments, said):
+            return subprocess.run([sys.executable, SOURCE, *arguments], input=said, capture_output=True, text=True,
+                                  timeout=30, check=True).stdout
+        response = {"stdout": self.LONG, "stderr": ""}
+        answer = json.loads(run(["--output-hook", "claude", "s1"], json.dumps({"tool_name": "Bash", "tool_response": response})))
+        self.assertIn("output 1", answer["hookSpecificOutput"]["updatedToolOutput"]["stdout"])
+        asked = [{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+                 {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                  "params": {"name": "search_output", "arguments": {"query": "capacitor"}}}]
+        lines = run(["--output-mcp", "s1"], "".join(json.dumps(m) + "\n" for m in asked)).splitlines()
+        self.assertIn("flux capacitor", json.loads(lines[1])["result"]["content"][0]["text"])
+        self.assertEqual(run(["--output-hook", "claude", "s1"], "not json"), "")
+
+    def test_a_local_model_s_long_command_output_can_be_searched(self):
+        local = app.bullpen_local
+        agent = local.Agent.__new__(local.Agent)
+        agent.__dict__.update(id="s1", about={})
+        command = f'"{sys.executable}" -c "print(\'marmalade\'); print(\'filler\\n\' * 5000)"'
+        result, failed = local.run_command(command, tempfile.gettempdir(), lambda: None, keep=agent.keeper("run_command"))
+        self.assertFalse(failed)
+        self.assertLessEqual(len(result), local.MAX_RESULT)
+        self.assertIn("marmalade", agent.search_output(json.dumps({"reason": "r", "query": "marmalade"}))["result"])
+        agent.about = {"tools": {tools.OUTPUT_KEY: False}}
+        self.assertIsNone(agent.keeper("run_command"))
+
+
 class ToolSettingsTests(unittest.TestCase):
     def setUp(self):
         self.addCleanup(shutil.rmtree, tools.FOLDER, True)
@@ -4004,6 +4135,7 @@ class ToolSettingsTests(unittest.TestCase):
         self.assertEqual(tools.mcp_servers()["calc"]["command"], sys.executable)
         self.assertEqual(tools.mcp_servers()["browser"], {"type": "stdio", "command": "npx", "args": ["b"]})
 
+    @mock.patch.object(app.bullpen_tools, "command", None)  # Without the server for long output.
     def test_claude_and_copilot_are_given_the_servers_and_what_is_off(self):
         self.assertEqual(tools.claude_flags("s1", {}), [])
         self.servers()
@@ -4920,6 +5052,7 @@ class CopilotHostedTests(unittest.TestCase):
         self.assertIn("Permission mode", app.start_session(app.Monitor(), {"provider": "copilot", "cwd": self.state, "prompt": "x", "mode": "acceptEdits"})[1])
 
     @unittest.skipUnless(shutil.which("copilot"), "needs copilot on the PATH")
+    @mock.patch.object(app.bullpen_tools, "command", None)  # Without the server for long output.
     def test_start_builds_copilots_command_line(self):
         (ok, message), sent = self.start(name="My & <work>|^%", mode="autopilot")
         self.assertFalse(ok)
@@ -5440,6 +5573,7 @@ class CopilotPreviousSessionTests(unittest.TestCase):
         app.set_remember(app.Monitor(), {"on": True})
         self.assertEqual(len(self.previous()), 1)
 
+    @mock.patch.object(app.bullpen_tools, "command", None)  # Without the server for long output.
     def test_resuming_starts_copilot_with_the_session_in_its_folder(self):
         sid = "11111111-1111-1111-1111-111111111111"
         self.session(sid)
@@ -8005,7 +8139,7 @@ class LocalPreviewTests(unittest.TestCase):
         agent = local.Agent.__new__(local.Agent)
         agent.__dict__.update(id="s", mode="all", folder=os.path.join(sessions, "s"), check_stop=lambda: None)
 
-        def run(command, root, check_stop, left=None, environment=None):
+        def run(command, root, check_stop, left=None, environment=None, keep=None):
             self.write(folder, "made.png")
             return "Saved: made.png", False
 

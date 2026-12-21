@@ -35,6 +35,7 @@ import secrets
 import select
 import shlex
 import shutil
+import sqlite3
 import signal
 import socket
 import subprocess
@@ -2771,10 +2772,11 @@ def command_environment(session_id, reason=""):
     return environment
 
 
-def run_command(command, folder, check_stop, left=None, environment=None):
+def run_command(command, folder, check_stop, left=None, environment=None, keep=None):
     """Run a command in the project folder. Returns (what to tell the model, failed).
 
     Output goes to a file, not a pipe, so something left running in the background can't hold this up.
+    keep: keep(text, room) stores long output and gives what to say instead of only its end.
     left: called with the process group's id when the command has finished but something it started is still running."""
     options = {"cwd": folder, "shell": True, "stdin": subprocess.DEVNULL, "stderr": subprocess.STDOUT}
     if environment is not None:
@@ -2807,7 +2809,7 @@ def run_command(command, folder, check_stop, left=None, environment=None):
             end(process)
             raise
         size = output.seek(0, os.SEEK_END)
-        output.seek(max(0, size - MAX_RESULT * 2))
+        output.seek(max(0, size - (bullpen_tools.OUTPUT_BYTES if keep else MAX_RESULT * 2)))
         text = output.read().decode("utf-8", "replace").replace("\r\n", "\n").strip()
     if left and not late and not WINDOWS:
         try:
@@ -2817,6 +2819,9 @@ def run_command(command, folder, check_stop, left=None, environment=None):
         else:
             left(process.pid)
     room = MAX_RESULT - 200
+    if len(text) > room and keep:
+        with contextlib.suppress(OSError, sqlite3.Error, ValueError):
+            text = keep(text, room)
     if len(text) > room:
         text = "(earlier output not shown)\n" + text[-room:]
     status = (f"Stopped after {COMMAND_SECONDS} seconds, as it hadn't finished." if late else f"Exit code {process.returncode}.")
@@ -2991,8 +2996,11 @@ REMEMBER_TOOL = tool("remember", "Keep one short fact for later sessions, such a
                                       "how to use a tool on this computer"))
 SKILL_TOOL = tool("use_skill", "Read one of the user's skills in full, before doing a task it is for.", ["skill"],
                   skill=("string", "The skill's name, as listed"))
+OUTPUT_TOOL = tool("search_output", "Search the long results that weren't shown in full. Give query, or output and line.",
+                   [], query=("string", "Words to find"), output=("integer", "The output's number"),
+                   line=("integer", "Line to read from"))
 ARGUMENTS = {t["function"]["name"]: t["function"]["parameters"]
-             for t in [*TOOLS, WEB_TOOL, SEARCH_TOOL, QUESTION_TOOL, REMEMBER_TOOL, SKILL_TOOL, *ACTION_TOOLS]}
+             for t in [*TOOLS, OUTPUT_TOOL, WEB_TOOL, SEARCH_TOOL, QUESTION_TOOL, REMEMBER_TOOL, SKILL_TOOL, *ACTION_TOOLS]}
 READING = tuple(t["function"]["name"] for t in TOOLS)
 # What a session may do, in the words Claude Code and Copilot use. "ask": every change and command needs approval.
 # "auto": so do they, unless the user's own message plainly asked for them. "edits": only commands do.
@@ -3598,6 +3606,7 @@ def files_folder(session_id):
 
 
 def delete(session_id):
+    bullpen_tools.delete_output(session_id)
     shutil.rmtree(files_folder(session_id), ignore_errors=True)
     shutil.rmtree(session_dir(session_id), ignore_errors=True)
 
@@ -4791,11 +4800,28 @@ class Agent:
                 found[name] = (skill["description"][:MAX_SKILL_LINE], skill["file"])
         return found
 
+    def keeper(self, source):
+        """keep(text, room) for long results, or None with compact_output switched off."""
+        if not self.switched_on("compact_output"):
+            return None
+        return lambda text, room: bullpen_tools.digest_output(self.id, source, text, room)
+
+    def search_output(self, raw):
+        arguments, wrong = read_arguments("search_output", raw)
+        if wrong:
+            return {"result": wrong, "failed": True}
+        try:
+            return {"result": bullpen_tools.search_output(self.id, room=MAX_RESULT - 200, **arguments), "failed": False}
+        except (OSError, sqlite3.Error, ValueError, TypeError) as exc:
+            return {"result": f"search_output failed: {exc}", "failed": True}
+
     def offered(self):
         planning = self.mode == "read"
         own = [*TOOLS, *([WEB_TOOL] if web_allowed() else []), QUESTION_TOOL,
                *([SEARCH_TOOL] if web_allowed() and search_url() else []), *([] if planning else [*ACTION_TOOLS, REMEMBER_TOOL])]
         own = [t for t in own if self.switched_on(t["function"]["name"])]
+        if self.switched_on("compact_output"):
+            own.append(OUTPUT_TOOL)
         outside = []
         for name, t in getattr(self, "external", {}).items():
             if t["free"] or not planning:
@@ -4828,7 +4854,8 @@ class Agent:
                     return {"result": "The user didn't allow it.", "failed": True}
         result, failed, files = self.toolbox.call(tool, arguments, self.check_stop)
         show = [] if can_see(self.about["model"]) else None
-        told = bullpen_tools.fit_result(result, files, files_folder(self.id), page_size(self.context_limit), show, MAX_PICTURES)
+        told = bullpen_tools.fit_result(result, files, files_folder(self.id), page_size(self.context_limit), show, MAX_PICTURES,
+                                        self.keeper(tool["real"]))
         return {"result": told, "failed": failed, **self.pictures_kept(show)}
 
     def pictures_kept(self, paths):
@@ -5068,11 +5095,18 @@ class Agent:
                 if isinstance(files, RemoteFiles):  # Run over there, with that computer's own folder and environment.
                     result, failed = files.run(command, self.check_stop)
                     return {"result": result + note, "failed": failed, "ran": True, "took": time.time() - began}
+                whole, keep = [], self.keeper("run_command")
+
+                def kept(text, room):
+                    whole.append(text)  # For the pictures it names: the digest leaves out its middle.
+                    return keep(text, room)
+
                 result, failed = run_command(command, files.root, self.check_stop, lambda group: append_event(
-                    self.id, "background", group=group, command=command[:300]), command_environment(self.id, reason))
+                    self.id, "background", group=group, command=command[:300]), command_environment(self.id, reason),
+                    keep and kept)
                 took = time.time() - began
                 # "previews", not "pictures": for the user only. The model opens one with read_file if it needs to see it.
-                made = self.pictures_kept(pictures_made(f"{command}\n{result}", files.root, began))
+                made = self.pictures_kept(pictures_made("\n".join([command, result, *whole]), files.root, began))
                 return {"result": result + note, "failed": failed, "ran": True, "took": took,
                         **({"previews": made["pictures"]} if made else {})}
             plan = files.plan_write if name == "write_file" else files.plan_edit
@@ -5472,6 +5506,8 @@ class Agent:
                         done = self.ask_user(call["arguments"])
                     elif call["name"] == "web_search":
                         done = self.web_search(call["arguments"])
+                    elif call["name"] == "search_output" and self.switched_on("compact_output"):
+                        done = self.search_output(call["arguments"])
                     elif call["name"] == "use_skill":
                         done = use_skill(call["arguments"], page_size(self.context_limit), self.session_skills())
                     elif call["name"] == "remember":

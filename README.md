@@ -76,6 +76,25 @@ Enter to send what you typed.
 **Questions and permission prompts:** the answers are buttons under the chat. The session's terminal is shown only
 when they can't be read, or what they answer isn't on the page; **Show terminal** brings it up anyway.
 
+## Long output is kept out of the context
+
+A long result from a command, a search or an MCP tool would take up room in a conversation for the rest of its
+life. Bullpen stores it instead and gives the model its first and last lines, the lines in between that mention
+errors or warnings, and a `search_output` tool to find or read the rest. It works for all three kinds of session
+and needs nothing installed. The idea comes from [context-mode](https://github.com/mksglu/context-mode); none of
+its code is used. Switch it off per session with **compact_output** under **Bullpen** in the session's tools.
+
+- **Claude Code and Copilot:** results over 10,000 characters are replaced by a hook after the tool has run, so
+  commands run, and are approved, as before. Claude Code is given the hook only for sessions Bullpen starts or
+  resumes. Copilot has no way to give one session a hook, so Bullpen writes `~/.copilot/hooks/bullpen-output.json`,
+  which leaves sessions Bullpen doesn't know alone.
+- **Local models:** command and MCP results too long to show are stored the same way.
+- **Left whole:** files the model reads. So are Claude Code's failed commands, which its hooks can't replace, and
+  commands run in another computer's folder.
+
+What's stored is in `~/.claude/monitor/output/`, readable only by you, and is deleted after 14 days without new
+output, or with a local session.
+
 ## GitHub Copilot CLI sessions
 
 Running `copilot` sessions are listed beside Claude's, each marked with a **Claude** or **Copilot** badge

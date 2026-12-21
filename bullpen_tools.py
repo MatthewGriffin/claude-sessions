@@ -21,8 +21,10 @@ import queue
 import re
 import secrets
 import shutil
+import sqlite3
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -616,9 +618,10 @@ def is_picture(path):
     return ending == ".webp" and start[:4] == b"RIFF" and start[8:] == b"WEBP"
 
 
-def fit_result(text, files, folder, limit, show=None, most=0):
+def fit_result(text, files, folder, limit, show=None, most=0, keep=None):
     """What to tell the model: the answer, where its files are, and where the rest is if it's too long.
-    show: a list to put the pictures in that the model is to be shown, at most `most`; None if it can't see."""
+    show: a list to put the pictures in that the model is to be shown, at most `most`; None if it can't see.
+    keep: keep(text, room) stores a long answer and gives what to say instead."""
     value, files = None, list(files)
     if text.lstrip().startswith(("{", "[")):
         with contextlib.suppress(ValueError, RecursionError):
@@ -654,6 +657,9 @@ def fit_result(text, files, folder, limit, show=None, most=0):
     listed = "Files it returned:\n" + "\n".join(notes) + "\n\n" if notes else ""
     if len(listed) + len(text) <= limit:
         return listed + text
+    if keep:
+        with contextlib.suppress(OSError, sqlite3.Error, ValueError):
+            return (listed + keep(text, max(1000, limit - len(listed))))[:limit]
     text = wrapped(text)
     try:
         path = save_new(folder, "result.txt", text.encode("utf-8", "replace"))
@@ -1052,6 +1058,304 @@ def list_tools(key, cwd):
             client.close()
 
 
+# ---------------------------------------------------------------- large output kept out of context
+
+# A long result of a command, a search or an outside tool would sit in the model's context for the rest of the
+# conversation. It is kept here instead, one database for each session, and the model is given its start, its end,
+# the lines that look like trouble, and search_output to find the rest. Claude Code and Copilot run a hook of ours
+# after a tool, which swaps the result; local models do it themselves.
+OUTPUT_DIR = os.path.join(BASE, "output")
+OUTPUT_KEY = "tool:compact_output"
+OUTPUT_SERVER = "bullpen_output"
+OUTPUT_OVER = 10_000  # Characters of a result before Claude Code's or Copilot's is replaced.
+OUTPUT_SHOWN = 4000  # And the most that takes its place, or that one search gives.
+OUTPUT_BYTES = 5 * 1024 * 1024  # The most of one result that is kept.
+OUTPUT_PIECE = 1000  # Characters of one searchable piece.
+OUTPUT_DAYS = 14  # A session's results are dropped this long after its last one.
+TROUBLE = re.compile(r"(?i)\b(?:errors?|failed|failures?|fatal|exception|traceback|panic|warning)\b")
+SESSION = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+command = None  # Both set by the app: command(*arguments) is the argument list that starts it again,
+hook_line = None  # and hook_line(*arguments) the same as one line for a hook. Without them there is nothing to add.
+
+
+def output_path(session_id):
+    if not SESSION.match(session_id or ""):
+        raise ValueError("not a session id")
+    return os.path.join(OUTPUT_DIR, session_id + ".db")
+
+
+def delete_output(session_id):
+    with contextlib.suppress(OSError, ValueError):
+        os.remove(output_path(session_id))
+
+
+@contextlib.contextmanager
+def output_database(session_id):
+    path = output_path(session_id)
+    os.makedirs(OUTPUT_DIR, mode=0o700, exist_ok=True)
+    if not os.path.exists(path):
+        for old in glob.glob(os.path.join(OUTPUT_DIR, "*.db")):
+            with contextlib.suppress(OSError):
+                if time.time() - os.path.getmtime(old) > OUTPUT_DAYS * 86400:
+                    os.remove(old)
+        os.close(os.open(path, os.O_CREAT, 0o600))  # Output can hold secrets.
+    database = sqlite3.connect(path, timeout=5)
+    try:
+        with database:  # Commits, or rolls back.
+            database.execute("create table if not exists outputs(id integer primary key, source text, text text)")
+            try:
+                database.execute("create virtual table if not exists pieces using fts5(body, output unindexed, "
+                                 "line unindexed, tokenize='porter unicode61')")
+            except sqlite3.OperationalError:  # An SQLite without full-text search: searched line by line instead.
+                database.execute("create table if not exists pieces(body text, output integer, line integer)")
+            yield database
+    finally:
+        database.close()
+
+
+def pieces_of(text):
+    """(first line's number, a few lines) through a text."""
+    piece, size, start = [], 0, 1
+    for number, line in enumerate(text.split("\n"), 1):
+        if piece and size + len(line) > OUTPUT_PIECE:
+            yield start, "\n".join(piece)
+            piece, size, start = [], 0, number
+        piece.append(line)
+        size += len(line) + 1
+    if piece:
+        yield start, "\n".join(piece)
+
+
+def keep_output(session_id, source, text):
+    """Store a result. Returns its number."""
+    with output_database(session_id) as database:
+        number = database.execute("insert into outputs(source, text) values(?, ?)", (source[:200], text)).lastrowid
+        database.executemany("insert into pieces(body, output, line) values(?, ?, ?)",
+                             ((body, number, line) for line, body in pieces_of(text)))
+    return number
+
+
+def digest_output(session_id, source, text, room=OUTPUT_SHOWN):
+    """What the model is given in place of a long result, after storing the whole of it. At most room characters."""
+    text = wrapped(text[:OUTPUT_BYTES].encode("utf-8", "replace").decode("utf-8"))
+    number = keep_output(session_id, source, text)
+    lines = text.split("\n")
+    head = (f"[Long output, not all shown, to keep the conversation small: {len(lines)} lines, {len(text)} characters, "
+            f"saved as output {number}. To see more, use search_output with query=\"words to find\", or with "
+            f"output={number} and line=N to read from a line. Don't run it again just to see the rest.]")
+    part = max(200, (room - len(head) - 120) // 5)
+
+    def cut(chosen, most, backwards=False):
+        kept, size = [], 0
+        for line in reversed(chosen) if backwards else chosen:
+            if size + len(line) + 1 > most:
+                if not kept:
+                    kept.append(line[-most:] if backwards else line[:most])
+                break
+            kept.append(line)
+            size += len(line) + 1
+        return "\n".join(reversed(kept) if backwards else kept)
+
+    first, last = cut(lines, part), cut(lines, part * 2, True)
+    between = range(first.count("\n") + 1, len(lines) - last.count("\n") - 1)
+    trouble = [f"{i + 1}: {lines[i][:200]}" for i in between if TROUBLE.search(lines[i])]
+    said = [head, "--- first lines ---", first]
+    if trouble:
+        said += [f"--- lines in between that mention errors or warnings ({len(trouble)}) ---", cut(trouble, part * 2)]
+    said += ["--- last lines ---", last]
+    return "\n".join(said)[:room]
+
+
+def search_output(session_id, query="", output=None, line=None, room=OUTPUT_SHOWN):
+    """What search_output answers: the pieces that match best, or one stored result from a line on."""
+    with output_database(session_id) as database:
+        if output is not None:
+            output = int(output)
+        if line is not None or (output is not None and not str(query or "").strip()):
+            if output is None:
+                output = database.execute("select max(id) from outputs").fetchone()[0]
+            row = database.execute("select text from outputs where id = ?", (output,)).fetchone()
+            if not row:
+                return f"There is no output {output}."
+            lines = row[0].split("\n")
+            start = min(max(int(line or 1), 1), len(lines))
+            said, size = [], 80
+            for number in range(start, len(lines) + 1):
+                shown = f"{number}: {lines[number - 1]}"
+                if size + len(shown) + 1 > room:
+                    break
+                said.append(shown)
+                size += len(shown) + 1
+            after = start + len(said)
+            more = f"\n(read on with line={after})" if after <= len(lines) else "\n(that is the end)"
+            return "\n".join(said or [f"{start}: {lines[start - 1][:room - 80]}"]) + more
+        words = re.findall(r"\w+", str(query or ""))[:12]
+        if not words:
+            return "Give a query (words to find), or output and line."
+        where, given = ("and output = ?", [output]) if output is not None else ("", [])
+        found = []
+        with contextlib.suppress(sqlite3.OperationalError):
+            found = database.execute(f"select output, line, body from pieces where pieces match ? {where} "
+                                     "order by bm25(pieces) limit 8",
+                                     [" OR ".join(f'"{w}"' for w in words), *given]).fetchall()
+        if not found:  # Part of a word, or no full-text search.
+            likes = " or ".join("body like ? escape '!'" for _ in words)
+            found = database.execute(f"select output, line, body from pieces where ({likes}) {where} limit 8",
+                                     [*("%" + w.replace("_", "!_") + "%" for w in words), *given]).fetchall()
+    said, size = [], 0
+    for number, first, body in found:
+        shown = f"--- output {number}, from line {first} ---\n{body}"
+        if size + len(shown) > room:
+            if not said:
+                said.append(shown[:room])
+            break
+        said.append(shown)
+        size += len(shown) + 1
+    return "\n".join(said) or "Nothing stored matches that."
+
+
+OUTPUT_ABOUT = ("Search the long command, search and tool results that were not shown in full. Give a query to find the "
+                "parts that mention some words, or output and line to read one result from that line.")
+OUTPUT_SCHEMA = {"type": "object", "properties": {
+    "query": {"type": "string", "description": "Words to find"},
+    "output": {"type": "integer", "description": "The output's number"},
+    "line": {"type": "integer", "description": "Line to read from"}}}
+
+
+def serve_output(session_id, source=None, sink=None):
+    """The MCP server, over stdio, that gives Claude Code and Copilot search_output."""
+    source, sink = source or sys.stdin.buffer, sink or sys.stdout.buffer
+    for raw in source:
+        try:
+            message = json.loads(raw)
+            method, number = message["method"], message.get("id")
+        except (ValueError, KeyError, TypeError, AttributeError):
+            continue
+        if number is None:
+            continue
+        answer = {"result": {}}
+        if method == "initialize":
+            asked = (message.get("params") or {}).get("protocolVersion")
+            answer = {"result": {"protocolVersion": asked or PROTOCOL, "capabilities": {"tools": {}},
+                                 "serverInfo": {"name": OUTPUT_SERVER, "version": "1"}}}
+        elif method == "tools/list":
+            answer = {"result": {"tools": [{"name": "search_output", "description": OUTPUT_ABOUT, "inputSchema": OUTPUT_SCHEMA,
+                                            "annotations": {"readOnlyHint": True}}]}}
+        elif method == "tools/call":
+            arguments = (message.get("params") or {}).get("arguments") or {}
+            try:
+                text, failed = search_output(session_id, **{k: v for k, v in arguments.items()
+                                                            if k in OUTPUT_SCHEMA["properties"]}), False
+            except (OSError, ValueError, TypeError, sqlite3.Error) as exc:
+                text, failed = f"search_output failed: {exc}", True
+            answer = {"result": {"content": [{"type": "text", "text": text}], "isError": failed}}
+        elif method != "ping":
+            answer = {"error": {"code": -32601, "message": "Unknown method"}}
+        sink.write((json.dumps({"jsonrpc": "2.0", "id": number, **answer}) + "\n").encode())
+        sink.flush()
+
+
+def saved_output(path, under, name):
+    """The whole of a result a program saved to a file of its own, or None. Only from where that program saves
+    them: the path is read out of text a tool could have written."""
+    path = os.path.realpath(path)
+    if not path.startswith(os.path.realpath(under) + os.sep) or not re.search(name, path.replace(os.sep, "/")):
+        return None
+    try:
+        with open(path, "rb") as handle:
+            return handle.read(OUTPUT_BYTES).decode("utf-8", "replace")
+    except OSError:
+        return None
+
+
+def claude_output(session_id, payload):
+    """A PostToolUse hook's answer for Claude Code, or None to leave the result as it is. The answer has to be in
+    the tool's own shape."""
+    tool, response = str(payload.get("tool_name", "")), payload.get("tool_response")
+    if tool.startswith(f"mcp__{OUTPUT_SERVER}__"):
+        return None
+    new = None
+    if tool in ("Bash", "PowerShell") and isinstance(response, dict) and not response.get("isImage"):
+        out, err = str(response.get("stdout") or ""), str(response.get("stderr") or "")
+        saved = response.get("persistedOutputPath")
+        if len(out) + len(err) > OUTPUT_OVER or saved:
+            whole = saved and saved_output(str(saved), os.path.join(CLAUDE_DIR, "projects"), "/tool-results/")
+            text = (whole or out) + (f"\n[stderr]\n{err}" if err else "")
+            new = {k: v for k, v in response.items() if k not in ("persistedOutputPath", "persistedOutputSize")}
+            new.update(stdout=digest_output(session_id, tool, text), stderr="")
+    elif tool == "Grep" and isinstance(response, dict):
+        content = response.get("content")
+        if isinstance(content, str) and len(content) > OUTPUT_OVER:
+            new = {**response, "content": digest_output(session_id, tool, content)}
+    elif tool.startswith("mcp__"):
+        if isinstance(response, str):
+            saved = re.match(r"Error: result \(.*?saved to (.+?\.\w+)\.\s", response, re.S)
+            text = saved and saved_output(saved[1], os.path.join(CLAUDE_DIR, "projects"), "/tool-results/")
+            if text or len(response) > OUTPUT_OVER:
+                new = digest_output(session_id, tool, text or response)
+        elif isinstance(response, list) and all(isinstance(b, dict) and b.get("type") == "text" for b in response):
+            text = "\n".join(str(b.get("text", "")) for b in response)
+            if len(text) > OUTPUT_OVER:
+                new = [{"type": "text", "text": digest_output(session_id, tool, text)}]
+    if new is None:
+        return None
+    return {"hookSpecificOutput": {"hookEventName": "PostToolUse", "updatedToolOutput": new}}
+
+
+# Copilot's tools whose results the model has to have whole: files it is about to change, instructions, its own helpers.
+COPILOT_WHOLE = {"view", "str_replace_editor", "create", "edit", "apply_patch", "skill", "task", "read_agent",
+                 "ask_user", "sql", "web_fetch"}
+
+
+def copilot_output(payload):
+    """A postToolUse hook's answer for Copilot, or None. Its hook runs for every Copilot session on the computer, so
+    only those Bullpen knows, with this switched on, are touched."""
+    session_id, tool = str(payload.get("sessionId", "")), str(payload.get("toolName", ""))
+    sessions = (read_json(CHOICES_FILE) or {}).get("sessions") or {}
+    if session_id not in sessions or not read_choices(sessions[session_id]).get(OUTPUT_KEY, True):
+        return None
+    result = payload.get("toolResult")
+    if tool in COPILOT_WHOLE or tool.startswith(OUTPUT_SERVER) or not isinstance(result, dict):
+        return None
+    text = result.get("textResultForLlm")
+    if result.get("resultType") != "success" or not isinstance(text, str):
+        return None
+    saved = re.match(r"Output too large to read at once \(.*?\)\. Saved to: (.+?)\n", text)
+    whole = saved and saved_output(saved[1], tempfile.gettempdir(), r"copilot-tool-output")
+    if not whole and len(text) <= OUTPUT_OVER:
+        return None
+    return {"modifiedResult": {"resultType": "success", "textResultForLlm": digest_output(session_id, tool, whole or text)}}
+
+
+def run_output_hook(provider, session_id=""):
+    """Handle one tool result from stdin. Anything unexpected leaves the result as it was."""
+    try:
+        payload = json.loads(sys.stdin.buffer.read().decode("utf-8", "replace"))
+        answer = claude_output(session_id, payload) if provider == "claude" else copilot_output(payload)
+        if answer:
+            print(json.dumps(answer))
+    except (OSError, ValueError, TypeError, AttributeError, KeyError, sqlite3.Error):
+        pass
+    return 0
+
+
+def output_server_config(session_id):
+    started = command("--output-mcp", session_id)
+    return {"type": "stdio", "command": started[0], "args": started[1:]}
+
+
+def write_copilot_hook():
+    """The hook file Copilot reads for all its sessions, naming this copy of the app."""
+    line = hook_line("--output-hook", "copilot")
+    hook = {"type": "command", "timeoutSec": 20,
+            # Sessions started elsewhere don't even start the app.
+            "bash": f'[ -z "$BULLPEN_COPILOT" ] || {line}', "powershell": "if ($env:BULLPEN_COPILOT) { & " + line + " }"}
+    path = os.path.join(COPILOT_DIR, "hooks", "bullpen-output.json")
+    wanted = {"version": 1, "hooks": {"postToolUse": [hook]}}
+    if read_json(path) != wanted:
+        write_json(path, wanted)
+
+
 # ---------------------------------------------------------------- what's switched on
 
 def read_choices(value):
@@ -1109,7 +1413,9 @@ def catalog(provider, cwd, choices, report=None):
     else:
         names = [n for n in (report or {}).get("tools", []) if isinstance(n, str) and not n.startswith("mcp__")]
         builtins = [item("tool:" + name, name) for name in sorted(names or CLAUDE_BUILTINS)]
-    groups = [{"title": "Built-in tools", "items": builtins}]
+    groups = [{"title": "Built-in tools", "items": builtins},
+              {"title": "Bullpen", "items": [item(OUTPUT_KEY, "compact_output",
+                  "Keep long command, search and tool results out of the context, searchable")]}]
     def sign_in_state(config):
         """"in" or "out" for a server Bullpen would sign in to itself; Claude Code and Copilot do their own."""
         if not local or not config.get("url") or any(k.lower() == "authorization" for k in config.get("headers", {})):
@@ -1177,20 +1483,28 @@ def claude_flags(session_id, choices):
         oauth = {k: v for k, v in config.pop("oauth", {}).items() if k in ("clientId", "callbackPort")}
         if oauth:
             config["oauth"] = oauth
+    compact = bool(command and hook_line) and choices.get(OUTPUT_KEY, True)
+    if compact:
+        servers[OUTPUT_SERVER] = output_server_config(session_id)
+        flags.append(f"--allowedTools=mcp__{OUTPUT_SERVER}__search_output")
     if servers:
         path = os.path.join(FOLDER, session_id + ".mcp.json")
         write_json(path, {"mcpServers": servers})
         flags.append("--mcp-config=" + path)
     gone, tools = off_names(choices, "mcp")
-    denied = [name for name in off_names(choices, "tool")[0] if TOOL_NAME.match(name)]
+    denied = [name for name in off_names(choices, "tool")[0] if TOOL_NAME.match(name) and name != "compact_output"]
     denied += ["mcp__" + safe(name) for name in gone]  # Bullpen's too: Claude Code may have its own of the same name.
     denied += [f"mcp__{safe(server)}__{tool}" for server, tool in tools if TOOL_NAME.match(tool)]
     if denied:
         flags.append("--disallowedTools=" + ",".join(denied))
     skills = off_names(choices, "skill")[0]
-    if skills:
+    settings = {"skillOverrides": {name: "off" for name in skills}} if skills else {}
+    if compact:
+        hook = {"type": "command", "command": hook_line("--output-hook", "claude", session_id), "timeout": 20}
+        settings["hooks"] = {"PostToolUse": [{"matcher": "Bash|PowerShell|Grep|mcp__.*", "hooks": [hook]}]}
+    if settings:
         path = os.path.join(FOLDER, session_id + ".settings.json")
-        write_json(path, {"skillOverrides": {name: "off" for name in skills}})
+        write_json(path, settings)
         flags.append("--settings=" + path)
     return flags
 
@@ -1202,6 +1516,15 @@ def copilot_flags(session_id, choices, cwd):
     servers = {name: {**{k: v for k, v in config.items() if k != "oauth"}, "type": "local" if config["type"] == "stdio" else config["type"], "tools": ["*"],
                       **({"args": config.get("args", [])} if config["type"] == "stdio" else {})}
                for name, config in ours.items() if choices.get("mcp:" + name, True)}
+    if command and hook_line and choices.get(OUTPUT_KEY, True):
+        try:
+            write_copilot_hook()
+        except OSError:
+            pass  # Without the hook there is nothing to search, so no server either.
+        else:
+            config = output_server_config(session_id)
+            servers[OUTPUT_SERVER] = {**config, "type": "local", "tools": ["*"]}
+            flags.append(f"--allow-tool={OUTPUT_SERVER}")
     if servers:
         path = os.path.join(FOLDER, session_id + ".copilot-mcp.json")
         write_json(path, {"mcpServers": servers})
@@ -1211,7 +1534,7 @@ def copilot_flags(session_id, choices, cwd):
     for name in gone:
         if (name not in ours or name in theirs) and NAME.match(name):  # One copied from Copilot is still in its own list.
             flags += ["--disable-mcp-server", name]
-    excluded = off_names(choices, "tool")[0] + [f"{server}-{tool}" for server, tool in tools]
+    excluded = [n for n in off_names(choices, "tool")[0] if n != "compact_output"] + [f"{server}-{tool}" for server, tool in tools]
     # Copilot has no switch for one extension for one session, so its tools are hidden one by one.
     whole, single = off_names(choices, "ext")
     excluded += [tool for _, tool in single]

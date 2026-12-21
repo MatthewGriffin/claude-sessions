@@ -383,6 +383,8 @@ def own_command(*arguments):
 
 
 bullpen_local.command = own_command
+bullpen_tools.command = own_command
+bullpen_tools.hook_line = lambda *arguments: own_command_line(*arguments)  # Defined further down.
 
 
 def own_files():
@@ -7122,6 +7124,8 @@ def new_terminal(session_id, cwd, command):
             others = os.environ.get("COPILOT_CUSTOM_INSTRUCTIONS_DIRS")
             extra = ["-e", "COPILOT_CUSTOM_INSTRUCTIONS_DIRS=" + (others + "," if others else "") + folder]
     helper = askpass_helper()
+    if command[:1] == ["copilot"]:
+        extra += ["-e", "BULLPEN_COPILOT=1"]  # Tells the hook for long output that this session is one of ours.
     if helper:
         extra += ["-e", "SUDO_ASKPASS=" + helper, "-e", "BULLPEN_SESSION=" + session_id]
         if command[:1] != ["claude"]:  # One left over in tmux's environment would name another session in the box.
@@ -7292,6 +7296,8 @@ class HostedTerminal:
         self.answers_queries = "copilot" in os.path.basename(program).lower()  # Claude Code doesn't wait on these.
         # WT_SESSION is how a program on Windows knows its terminal draws "❯" and the like; without it Claude Code falls back to ">".
         environment = {**os.environ, "WT_SESSION": os.environ.get("WT_SESSION") or str(uuid.uuid4())}
+        if self.answers_queries:  # Copilot: tells the hook for long output that this session is one of ours.
+            environment["BULLPEN_COPILOT"] = "1"
         self.process = PtyProcess.spawn([program, *command[1:]], cwd=cwd, env=environment, dimensions=(TERM_ROWS, TERM_COLUMNS))
         threading.Thread(target=self.read_output, daemon=True).start()
 
@@ -19300,6 +19306,8 @@ def main():
     parser.add_argument("--wait-for-port", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--hook", action="store_true", help="handle a Claude Code hook event from stdin")
     parser.add_argument("--context", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--output-hook", nargs="+", metavar="ARG", help=argparse.SUPPRESS)
+    parser.add_argument("--output-mcp", metavar="ID", help=argparse.SUPPRESS)
     parser.add_argument("--emulator-guard", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--trim-skills", action="store_true", help="switch off the skills a Claude Code session can't use, and show which")
     parser.add_argument("--preview", action="store_true", help="for a session: save a picture of each preview beside its chat")
@@ -19321,6 +19329,11 @@ def main():
         return run_hook()
     if args.context:
         return run_context_hook()
+    if args.output_hook:
+        return bullpen_tools.run_output_hook(*args.output_hook[:2])
+    if args.output_mcp:
+        bullpen_tools.serve_output(args.output_mcp)
+        return 0
     if args.emulator_guard:
         return run_emulator_guard()
     if args.trim_skills:
