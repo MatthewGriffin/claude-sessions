@@ -4231,7 +4231,7 @@ class LongOutputTests(unittest.TestCase):
         flags = dict(flag.split("=", 1) for flag in tools.claude_flags("s1", {}))
         self.assertIn(tools.OUTPUT_SERVER, tools.read_json(flags["--mcp-config"])["mcpServers"])
         hook = tools.read_json(flags["--settings"])["hooks"]["PostToolUse"][0]["hooks"][0]["command"]
-        self.assertIn("--output-hook claude s1", hook)
+        self.assertIn("--output-hook claude s1", hook.replace('"', ""))  # Windows quotes each part.
         flags, _ = tools.copilot_flags("s2", {}, "")
         self.assertIn(f"--allow-tool={tools.OUTPUT_SERVER}", flags)
         self.assertTrue(os.path.exists(os.path.join(tools.COPILOT_DIR, "hooks", "bullpen-output.json")))
