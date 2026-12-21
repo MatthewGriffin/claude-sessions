@@ -194,6 +194,286 @@ def import_mcp(source):
     return done, f"Added {', '.join(added)}." if done else message
 
 
+# ---------------------------------------------------------------- plugins
+# From Anthropic's official marketplace. Claude Code and Copilot install them with their own commands. Copilot refuses
+# the whole list over entries it can't read, so it is given Bullpen's copy without them. Local models have no program
+# to do it for them: their copy of a plugin is fetched here, and they get its skills, and nothing else of it.
+PLUGINS_DIR = os.path.join(BASE, "plugins")
+MARKET_DIR = os.path.join(PLUGINS_DIR, "market")
+LOCAL_PLUGINS_DIR = os.path.join(PLUGINS_DIR, "local")
+LOCAL_PLUGINS_FILE = os.path.join(PLUGINS_DIR, "local.json")
+MARKET_URL = "https://github.com/anthropics/claude-plugins-official"
+MARKET_NAME = "claude-plugins-official"
+COPY_NAME = "bullpen-official"  # The copy's own name, so that it can't be taken for the real one.
+PLUGIN_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$")
+PLUGIN_ACTIONS = ("install", "uninstall", "enable", "disable")
+GIT_SOURCES = ("url", "git-subdir", "github")
+job = {}  # What is being installed or set up: {"busy", "message", "failed"}. One at a time.
+job_lock = threading.Lock()
+
+
+def run_program(arguments, seconds=300, cwd=None, env=None):
+    """A command's output, or a ToolError saying what it said went wrong. Nobody is there to answer a question."""
+    program = shutil.which(arguments[0])
+    if not program:
+        raise ToolError(f"{arguments[0]} isn't installed, or isn't on your PATH.")
+    try:
+        done = subprocess.run([program, *arguments[1:]], capture_output=True, stdin=subprocess.DEVNULL, timeout=seconds,
+                              cwd=cwd, env=env, creationflags=0x08000000 if WINDOWS else 0)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ToolError(str(exc)) from None
+    out, errors = (s.decode("utf-8", "replace") for s in (done.stdout, done.stderr))
+    if done.returncode:
+        raise ToolError((errors.strip() or out.strip() or f"{arguments[0]} failed.")[-600:])
+    return out
+
+
+def start_job(label, work):
+    """Run work() on a thread of its own. Returns (started, message); the page asks how it went."""
+    with job_lock:
+        if job.get("busy"):
+            return False, f"Still busy: {job['busy']}."
+        job.clear()
+        job.update(busy=label, message="", failed=False)
+
+    def run():
+        try:
+            job.update(message=work(), busy="")
+        except Exception as exc:  # Whatever it is, the page mustn't be left waiting.
+            job.update(message=str(exc) or type(exc).__name__, failed=True, busy="")
+
+    threading.Thread(target=run, daemon=True).start()
+    return True, f"{label}…"
+
+
+def inside_folder(path, folder):
+    path, folder = os.path.realpath(path), os.path.realpath(folder)
+    return path == folder or path.startswith(folder + os.sep)
+
+
+def refresh_market():
+    """Fetch the official list afresh, less what can't be offered."""
+    os.makedirs(PLUGINS_DIR, mode=0o700, exist_ok=True)
+    fresh = tempfile.mkdtemp(prefix="market-", dir=PLUGINS_DIR)
+    try:
+        run_program(["git", "-c", "core.symlinks=false", "clone", "--quiet", "--depth", "1", MARKET_URL, fresh])
+        path = os.path.join(fresh, ".claude-plugin", "marketplace.json")
+        listed = read_json(path)
+        if not listed or not isinstance(listed.get("plugins"), list):
+            raise ToolError("The marketplace's list couldn't be read.")
+        # "command" sources run whatever the list says in order to install, so they are left out.
+        listed["plugins"] = [p for p in listed["plugins"] if isinstance(p, dict) and PLUGIN_NAME.match(str(p.get("name")))
+                             and (isinstance(p.get("source"), str) or (p.get("source") or {}).get("source") in GIT_SOURCES)]
+        listed["name"] = COPY_NAME
+        write_json(path, listed)
+        shutil.rmtree(MARKET_DIR, ignore_errors=True)
+        os.replace(fresh, MARKET_DIR)
+    finally:
+        shutil.rmtree(fresh, ignore_errors=True)
+    return f"{len(listed['plugins'])} plugins listed."
+
+
+def market_plugins():
+    """{name: entry} of Bullpen's copy of the list, or {} before it has been fetched."""
+    listed = read_json(os.path.join(MARKET_DIR, ".claude-plugin", "marketplace.json")) or {}
+    return {p["name"]: p for p in listed.get("plugins", []) if isinstance(p, dict) and PLUGIN_NAME.match(str(p.get("name")))}
+
+
+def claude_plugins():
+    """{name: enabled} of those Claude Code has from the official marketplace."""
+    if not shutil.which("claude"):
+        return {}
+    try:
+        listed = json.loads(run_program(["claude", "plugin", "list", "--json"], 60))
+        return {str(p["id"]).partition("@")[0]: bool(p.get("enabled")) for p in listed
+                if str(p.get("id", "")).endswith("@" + MARKET_NAME)}
+    except (ToolError, ValueError, TypeError, AttributeError):
+        return {}
+
+
+def copilot_file(name):
+    """One of Copilot's JSON files, whose whole lines of // comments are no part of it."""
+    try:
+        with open(os.path.join(COPILOT_DIR, name), encoding="utf-8-sig") as handle:
+            value = json.loads(re.sub(r"(?m)^\s*//.*$", "", handle.read()))
+    except (OSError, ValueError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def copilot_plugins():
+    """{name: enabled} of those Copilot has from Bullpen's copy. Read from its files: its own listing calls ones never
+    installed "disabled" too."""
+    end = "@" + COPY_NAME
+    switched = copilot_file("settings.json").get("enabledPlugins") or {}
+    found = {p["name"]: bool(p.get("enabled")) for p in copilot_file("config.json").get("installedPlugins") or []
+             if isinstance(p, dict) and p.get("marketplace") == COPY_NAME and p.get("name")}
+    for key, on in switched.items():
+        if key.endswith(end) and (on or key[:-len(end)] in found):
+            found[key[:-len(end)]] = bool(on)
+    return found
+
+
+def local_plugins():
+    """{name: {"enabled", "folders"}} of those fetched for local models."""
+    found = read_json(LOCAL_PLUGINS_FILE) or {}
+    return {n: v for n, v in found.items() if PLUGIN_NAME.match(n) and isinstance(v, dict)}
+
+
+def local_skill_folders():
+    """The skills folders of the plugins switched on for local models."""
+    for name, plugin in sorted(local_plugins().items()):
+        if plugin.get("enabled"):
+            for folder in plugin.get("folders") or []:
+                yield os.path.join(LOCAL_PLUGINS_DIR, name, folder)
+
+
+def no_links(folder, names):
+    return [n for n in names if n == ".git" or os.path.islink(os.path.join(folder, n))]  # A link could point anywhere.
+
+
+def fetch_local_plugin(name, entry):
+    source = entry["source"]
+    with tempfile.TemporaryDirectory(prefix="bullpen-plugin-") as scratch:
+        if isinstance(source, str):
+            root, path = MARKET_DIR, source
+        else:
+            url = str(source.get("url") or ("https://github.com/" + str(source.get("repo", ""))))
+            wanted = str(source.get("sha") or source.get("ref") or "HEAD")
+            if not url.startswith("https://") or wanted.startswith("-"):
+                raise ToolError("It isn't somewhere Bullpen will fetch from.")
+            git = ["git", "-C", scratch, "-c", "core.symlinks=false"]
+            run_program([*git, "init", "--quiet"])
+            run_program([*git, "fetch", "--quiet", "--depth", "1", url, wanted])
+            run_program([*git, "checkout", "--quiet", "FETCH_HEAD"])
+            root, path = scratch, str(source.get("path") or "")
+        origin = os.path.join(root, path)
+        if not inside_folder(origin, root) or not os.path.isdir(origin):
+            raise ToolError("Its folder isn't where the list says.")
+        target = os.path.join(LOCAL_PLUGINS_DIR, name)
+        shutil.rmtree(target, ignore_errors=True)
+        shutil.copytree(origin, target, ignore=no_links)
+    folders = ["skills"]
+    folders += [os.path.dirname(os.path.normpath(str(s))) or "." for s in entry.get("skills") or []]
+    folders = [f for f in dict.fromkeys(folders) if inside_folder(os.path.join(target, f), target)
+               and glob.glob(os.path.join(glob.escape(os.path.join(target, f)), "*", "SKILL.md"))]
+    if not folders:
+        shutil.rmtree(target, ignore_errors=True)
+        raise ToolError("It has no skills, which are the only part of a plugin local models can use.")
+    return folders
+
+
+def local_plugin(action, name, entry):
+    found = local_plugins()
+    if action == "install":
+        found[name] = {"enabled": True, "folders": fetch_local_plugin(name, entry)}
+    elif name not in found:
+        raise ToolError("Local models don't have it.")
+    elif action == "uninstall":
+        del found[name]
+        shutil.rmtree(os.path.join(LOCAL_PLUGINS_DIR, name), ignore_errors=True)
+    else:
+        found[name]["enabled"] = action == "enable"
+    write_json(LOCAL_PLUGINS_FILE, found)
+
+
+def change_plugin(program, action, name):
+    """Install, remove or switch one plugin. Returns what to say about it."""
+    entry = market_plugins().get(name)
+    if program not in ("claude", "copilot", "local") or action not in PLUGIN_ACTIONS or not entry:
+        raise ToolError("Invalid request.")
+    note = ""
+    if program == "local":
+        local_plugin(action, name, entry)
+    elif program == "claude":
+        if action == "install":
+            known = json.loads(run_program(["claude", "plugin", "marketplace", "list", "--json"], 60))
+            if not any(m.get("name") == MARKET_NAME for m in known):
+                run_program(["claude", "plugin", "marketplace", "add", "anthropics/claude-plugins-official"])
+        run_program(["claude", "plugin", action, f"{name}@{MARKET_NAME}"])
+    else:
+        if action == "install" and COPY_NAME not in run_program(["copilot", "plugin", "marketplace", "list"], 60):
+            run_program(["copilot", "plugin", "marketplace", "add", MARKET_DIR])
+            note = f" Copilot now lists Bullpen's copy of the marketplace, as {COPY_NAME}."
+        run_program(["copilot", "plugin", action, f"{name}@{COPY_NAME}"])
+    done = {"install": "Installed", "uninstall": "Removed", "enable": "Switched on", "disable": "Switched off"}[action]
+    who = {"claude": "Claude Code", "copilot": "Copilot", "local": "local models"}[program]
+    return f"{done} {name} for {who}. Sessions started from now on see the change.{note}"
+
+
+def plugin_state():
+    """Everything the Plugins tab shows."""
+    have = {"claude": claude_plugins(), "copilot": copilot_plugins(),
+            "local": {n: bool(v.get("enabled")) for n, v in local_plugins().items()}}
+    return {"programs": {"claude": bool(shutil.which("claude")), "copilot": bool(shutil.which("copilot")), "local": True},
+            "plugins": [{"name": name, "description": str(entry.get("description", ""))[:600],
+                         "category": str(entry.get("category", "")),
+                         **{program: found.get(name) for program, found in have.items()}}
+                        for name, entry in sorted(market_plugins().items())],
+            "job": dict(job), "graphify": graphify_state()}
+
+
+# ---------------------------------------------------------------- graphify
+# An optional code map (github.com/Graphify-Labs/graphify), built for one project at a time and asked through its own
+# MCP server, which reads the graph of whichever folder a session is in. Its "install" command is never run: that
+# adds hooks which steer a model's reading and searching.
+GRAPHIFY_SECONDS = 900
+
+
+def graphify_program(name):
+    """Where uv put one of graphify's programs, or "" if it isn't installed."""
+    if not shutil.which("uv"):
+        return ""
+    try:
+        folder = run_program(["uv", "tool", "dir", "--bin"], 30).strip()
+    except ToolError:
+        return ""
+    path = os.path.join(folder, name + (".exe" if WINDOWS else ""))
+    return path if os.path.isfile(path) else ""
+
+
+def graphify_state():
+    return {"uv": bool(shutil.which("uv")), "installed": bool(graphify_program("graphify")), "listed": "graphify" in mcp_servers()}
+
+
+def setup_graphify(folder):
+    """Install graphify if need be, build the graph of a project, and add its server to Bullpen's list."""
+    if not os.path.isabs(folder) or not os.path.isdir(folder):
+        raise ToolError(f"Not an existing folder: {folder or '(empty)'}")
+    if not graphify_program("graphify"):
+        # It needs Python below 3.15; uv fetches one if this computer's is newer.
+        run_program(["uv", "tool", "install", "--python", "3.14", "graphifyy[mcp]"], GRAPHIFY_SECONDS)
+    program, server = graphify_program("graphify"), graphify_program("graphify-mcp")
+    if not program or not server:
+        raise ToolError("graphify was installed, but its programs aren't where uv says.")
+    quiet = {**os.environ, "GRAPHIFY_BACKEND": "none", "GRAPHIFY_QUERY_LOG_DISABLE": "1"}  # Code only: nothing is sent.
+    run_program([program, "extract", folder, "--code-only"], GRAPHIFY_SECONDS, cwd=folder, env=quiet)
+    exclude_from_git(folder, "graphify-out/")
+    servers = (read_json(MCP_FILE) or {}).get("mcpServers") or {}
+    if "graphify" not in servers:
+        done, message = save_mcp(json.dumps({"mcpServers": {**servers, "graphify": {
+            "command": server, "env": {"GRAPHIFY_QUERY_LOG_DISABLE": "1"}}}}))
+        if not done:
+            raise ToolError(message)
+    return ("The graph is built. New Claude and Copilot sessions in that folder have graphify's tools; for a local model, "
+            "switch graphify on under its Tools. Build again after big changes.")
+
+
+def exclude_from_git(folder, line):
+    """Keep a folder out of a repository's changes, without changing a file the project tracks."""
+    try:
+        path = os.path.join(folder, run_program(["git", "-C", folder, "rev-parse", "--git-path", "info/exclude"], 30).strip())
+        with contextlib.suppress(FileNotFoundError):
+            with open(path, encoding="utf-8", errors="replace") as handle:
+                if line in handle.read().split():
+                    return
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "a", encoding="utf-8") as handle:
+            handle.write(f"\n{line}\n")
+    except (ToolError, OSError):
+        pass  # Not a repository.
+
+
 # ---------------------------------------------------------------- skills and extensions
 
 def front_matter(text):
@@ -221,6 +501,7 @@ def skill_folders(cwd):
     for folder in (os.path.join(CLAUDE_DIR, "skills"), *glob.glob(os.path.join(glob.escape(CLAUDE_DIR), "skills", "synced", "*")),
                    os.path.join(COPILOT_DIR, "skills"), os.path.join(home, ".agents", "skills")):
         yield folder, False
+    yield from ((folder, False) for folder in local_skill_folders())
 
 
 # In the skills Bullpen writes itself, until the user takes the line out to keep their own changes.
@@ -243,7 +524,8 @@ def find_skills(cwd=""):
                 found[name] = {"name": name, "description": " ".join(fields.get("description", "").split())[:300],
                                "file": path, "folder": os.path.dirname(path), "project": project,
                                "local": fields.get("bullpen-local") != "skip",
-                               "own": folder in (SKILLS_DIR, OLD_SKILLS_DIR),
+                               "own": folder in (SKILLS_DIR, OLD_SKILLS_DIR) or inside_folder(folder, LOCAL_PLUGINS_DIR),
+                               "plugin": inside_folder(folder, LOCAL_PLUGINS_DIR),  # Fetched for local models only.
                                # Written or added here, not synced from an account or installed by Bullpen.
                                "custom": os.path.basename(os.path.dirname(folder)) != "synced"
                                          and not any(mark in text for mark in SHIPPED_SKILL_MARKS)}
@@ -1431,7 +1713,7 @@ def catalog(provider, cwd, choices, report=None):
         groups.append({"title": "Custom: your extensions", "items": [
             item("ext:" + ("./" if e["project"] else "") + name, name + (" (this project)" if e["project"] else ""),
                  e["file"], default=not local, tools=True) for name, e in sorted(find_extensions(cwd).items())]})
-    skills = find_skills(cwd)
+    skills = {name: skill for name, skill in find_skills(cwd).items() if local or not skill["plugin"]}
     switches = []  # (whether the user's own, the switch)
     if provider == "claude":
         listed = [n for n in (report or {}).get("skills", []) if isinstance(n, str)]

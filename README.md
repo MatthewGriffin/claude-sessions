@@ -95,6 +95,21 @@ its code is used. Switch it off per session with **compact_output** under **Bull
 What's stored is in `~/.claude/monitor/output/`, readable only by you, and is deleted after 14 days without new
 output, or with a local session.
 
+## Plugins and a code map
+
+**Settings → Plugins** lists Anthropic's [official plugins](https://github.com/anthropics/claude-plugins-official) and
+installs, switches off or removes them for Claude Code, Copilot and local models. It needs git. A plugin applies to
+every session started afterwards, not to one session. A plugin's code runs as you, so only install ones you trust.
+
+- **Claude Code and Copilot** install with their own `plugin` commands. Copilot can't read one kind of entry in the
+  official list, so it's given Bullpen's copy without those, listed as `bullpen-official`.
+- **Local models** get an installed plugin's skills only: not its hooks, subagents, commands or MCP servers.
+
+The same tab can build a [graphify](https://github.com/Graphify-Labs/graphify) map of a project's code, which models
+ask through its MCP server instead of reading many files. It needs [uv](https://docs.astral.sh/uv/), installs graphify
+on first use, parses code on your computer only, writes `graphify-out/` in the project and keeps that out of git.
+Local models have it off until you switch `graphify` on under the session's tools.
+
 ## A reviewer for local models
 
 `/reviewer claude`, `/reviewer copilot` or `/reviewer local` has a second model check every local session's

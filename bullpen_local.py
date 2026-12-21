@@ -2756,9 +2756,10 @@ def add_memory(fact, path):
 
 
 def find_skills():
-    """The user's skills as {name: (description, path)}: each folder of their skills folders with a SKILL.md."""
+    """The user's skills as {name: (description, path)}: each folder of their skills folders with a SKILL.md, and of
+    the plugins switched on for local models."""
     found = {}
-    for path in (path for folder in (SKILLS_DIR, OLD_SKILLS_DIR)
+    for path in (path for folder in (SKILLS_DIR, OLD_SKILLS_DIR, *bullpen_tools.local_skill_folders())
                  for path in sorted(glob.glob(os.path.join(glob.escape(folder), "*", "SKILL.md")))):
         name = os.path.basename(os.path.dirname(path))
         if name in found or len(found) >= MAX_SKILLS:

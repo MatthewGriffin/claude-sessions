@@ -4091,6 +4091,77 @@ def write_text(path, text):
         handle.write(text)
 
 
+class PluginTests(unittest.TestCase):
+    """The official plugins, with the programs that install them stood in for: nothing is fetched."""
+
+    def setUp(self):
+        self.addCleanup(shutil.rmtree, tools.PLUGINS_DIR, True)
+        self.addCleanup(app.bullpen_local.remove, tools.MCP_FILE)
+        self.addCleanup(tools.job.clear)
+        for name, extra in (("notes", "skills"), ("bare", "commands")):
+            folder = os.path.join(tools.MARKET_DIR, "plugins", name, extra, "jotting")
+            os.makedirs(folder)
+            write_text(os.path.join(folder, "SKILL.md"), "---\nname: jotting\ndescription: Keep notes\n---\nJot.\n")
+        tools.write_json(os.path.join(tools.MARKET_DIR, ".claude-plugin", "marketplace.json"), {"plugins": [
+            {"name": name, "description": "About " + name, "source": "./plugins/" + name} for name in ("notes", "bare")]})
+
+    def test_a_local_model_gets_an_installed_plugin_s_skills_while_it_is_on(self):
+        tools.change_plugin("local", "install", "notes")
+        self.assertIn("jotting", app.bullpen_local.find_skills())
+        self.assertTrue(tools.find_skills()["jotting"]["own"])
+        claude = tools.catalog("claude", "", {}, {"skills": []})
+        self.assertNotIn("skill:jotting", [i["key"] for g in claude for i in g["items"]])
+        tools.change_plugin("local", "disable", "notes")
+        self.assertNotIn("jotting", app.bullpen_local.find_skills())
+        tools.change_plugin("local", "uninstall", "notes")
+        self.assertEqual(tools.local_plugins(), {})
+
+    def test_a_plugin_with_no_skills_is_of_no_use_to_a_local_model(self):
+        with self.assertRaisesRegex(tools.ToolError, "no skills"):
+            tools.change_plugin("local", "install", "bare")
+        self.assertEqual(tools.local_plugins(), {})
+
+    def test_only_listed_plugins_and_known_actions_are_run(self):
+        with mock.patch.object(tools, "run_program", side_effect=AssertionError("ran")):
+            for program, action, name in (("claude", "install", "--help"), ("claude", "purge", "notes"), ("sh", "install", "notes")):
+                with self.assertRaises(tools.ToolError):
+                    tools.change_plugin(program, action, name)
+
+    def test_copilot_is_given_the_copy_of_the_list_the_first_time(self):
+        ran = []
+        with mock.patch.object(tools, "run_program", lambda arguments, *a, **k: ran.append(arguments) or ""):
+            said = tools.change_plugin("copilot", "install", "notes")
+        self.assertEqual(ran[1:], [["copilot", "plugin", "marketplace", "add", tools.MARKET_DIR],
+                                   ["copilot", "plugin", "install", "notes@bullpen-official"]])
+        self.assertIn("bullpen-official", said)
+
+    def test_copilot_s_state_is_read_from_its_files(self):
+        config, settings = (os.path.join(tools.COPILOT_DIR, n) for n in ("config.json", "settings.json"))
+        for path in (config, settings):
+            self.addCleanup(app.bullpen_local.remove, path)
+        write_text(config, '// Managed automatically.\n{"installedPlugins": [{"name": "notes", "marketplace": "bullpen-official", "enabled": false}]}')
+        write_text(settings, json.dumps({"enabledPlugins": {"bare@bullpen-official": True, "gone@bullpen-official": False,
+                                                            "other@elsewhere": True}}))
+        self.assertEqual(tools.copilot_plugins(), {"notes": False, "bare": True})
+
+    def test_graphify_is_built_offline_and_listed_once(self):
+        project = tempfile.mkdtemp(prefix="graph-project-")
+        self.addCleanup(shutil.rmtree, project, True)
+        ran = []
+
+        def run(arguments, *a, **k):
+            ran.append((arguments, k.get("env")))
+            return ".git/info/exclude\n" if arguments[0] == "git" else ""
+        with mock.patch.object(tools, "run_program", run), mock.patch.object(tools, "graphify_program", lambda name: "/x/" + name):
+            tools.setup_graphify(project)
+            tools.setup_graphify(project)
+        extract = next(a for a in ran if "extract" in a[0])
+        self.assertEqual((extract[0][-1], extract[1]["GRAPHIFY_BACKEND"]), ("--code-only", "none"))
+        self.assertEqual(tools.mcp_servers()["graphify"]["command"], "/x/graphify-mcp")
+        with open(os.path.join(project, ".git", "info", "exclude")) as handle:
+            self.assertEqual(handle.read().split(), ["graphify-out/"])
+
+
 class LongOutputTests(unittest.TestCase):
     """Long results are stored, and only their ends and troubles stay in the conversation."""
 
