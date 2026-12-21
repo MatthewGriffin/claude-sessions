@@ -873,6 +873,28 @@ class NewSessionModelTests(unittest.TestCase):
         self.assertIn("--model=sonnet", self.given[-1][1])
         self.assertEqual(self.given[-1][1][:2], ["claude", "--resume"])
 
+    def test_ending_a_session_keeps_it_to_resume(self):
+        self.start(model="sonnet")
+        session_id = self.given[0][0]
+        before = app.read_known()["sessions"][session_id]
+        session = {"tmux": session_id}
+        with mock.patch.object(app, "local_session", lambda *a: None), mock.patch.object(app, "hosted_session", lambda *a: session), \
+                mock.patch.object(app, "kill_terminal", lambda tmux: True):
+            self.assertTrue(app.end_session(self.monitor, {"id": session_id})[0])
+        self.assertEqual(app.read_known()["sessions"][session_id], before)
+
+    def test_one_no_longer_remembered_is_resumed_from_its_transcript(self):
+        session_id = "22222222-2222-2222-2222-222222222222"
+        config = tempfile.mkdtemp(dir=CONFIG)
+        os.makedirs(os.path.join(config, "projects", "p"))
+        with open(os.path.join(config, "projects", "p", session_id + ".jsonl"), "w") as handle:
+            handle.write(json.dumps({"type": "user", "entrypoint": "cli", "cwd": CONFIG}) + "\n")
+        with mock.patch.object(app, "CONFIG_DIR", config):
+            self.assertTrue(app.resume_session(self.monitor, {"id": session_id})[0])
+            self.assertFalse(app.resume_session(self.monitor, {"id": "33333333-3333-3333-3333-333333333333"})[0])
+        self.assertEqual(self.given[-1][1][:3], ["claude", "--resume", session_id])
+        self.assertIn("--permission-mode=manual", self.given[-1][1])
+
     def test_model_picked_with_slash_model(self):
         self.assertEqual([app.model_alias(n) for n in ("Opus 5.5", "Sonnet 5.5 (1M context)", "Default (recommended)", "Opus Plan Mode", "Something new")],
                          ["opus", "sonnet[1m]", "", "opusplan", None])
@@ -3376,6 +3398,15 @@ class LocalSessionTests(ToolHostMixin, unittest.TestCase):
         events = self.ended_with(session_id, "assistant", turns=2)
         self.assertEqual(events[-1]["text"], "It says: Exit code 0.\nran")
 
+    def test_a_prompt_says_which_parts_were_not_allowed(self):
+        allowed = ["grep", "head"]
+        because = lambda command: local.asking_because(command, allowed)
+        self.assertEqual(because("grep a f | head; sed -n 1p f; python3 -V; sed p g"), ["sed", "python3"])
+        self.assertEqual(because("grep a f > out"), ["grep writing to a file"])
+        self.assertEqual(because("grep a f | head"), [])
+        self.assertIn("can't be checked", because("grep $(cat x) f")[0])
+        self.assertEqual(local.asking_because("sed p f", []), [])  # Nothing allowed yet, so nothing to explain.
+
     def test_a_command_can_be_allowed_for_the_session_one_part_at_a_time(self):
         parts = lambda c: [(t, k) for t, k in local.command_parts(c)]
         self.assertEqual(parts("ls -la && git status | grep x"), [("ls -la", "ls"), ("git status", "git status"), ("grep x", "grep")])
@@ -4028,11 +4059,12 @@ class ToolSettingsTests(unittest.TestCase):
                    "---\nname: greet\ndescription: >\n  Say hello\n  nicely.\n---\nSay hello.\n")
         groups = {g["title"]: {i["key"]: i for i in g["items"]} for g in tools.catalog("local", self.project, {})}
         self.assertTrue(all(i["on"] for i in groups["Built-in tools"].values()))
-        self.assertFalse(any(i["on"] for i in groups["Bullpen\u2019s MCP servers"].values()))
-        self.assertEqual((groups["Skills"]["skill:./greet"]["on"], groups["Skills"]["skill:./greet"]["about"]), (False, "Say hello nicely."))
+        self.assertFalse(any(i["on"] for i in groups["Custom: your MCP servers"].values()))
+        self.assertEqual((groups["Custom: your skills"]["skill:./greet"]["on"], groups["Custom: your skills"]["skill:./greet"]["about"]), (False, "Say hello nicely."))
         claude = {g["title"]: g["items"] for g in tools.catalog("claude", self.project, {}, {"tools": ["Read", "mcp__a__b"], "skills": ["x"]})}
         self.assertEqual([i["label"] for i in claude["Built-in tools"]], ["Read"])
-        self.assertEqual([(i["label"], i["on"]) for i in claude["Skills"]], [("greet", True), ("x", True)])
+        self.assertEqual([(i["label"], i["on"]) for i in claude["Custom: your skills"]], [("greet", True)])
+        self.assertEqual([(i["label"], i["on"]) for i in claude["Skills"]], [("x", True)])
 
     def test_a_servers_tools_are_listed(self):
         self.servers()
@@ -5445,7 +5477,7 @@ class CopilotPreviousSessionTests(unittest.TestCase):
     def test_ended_on_purpose_then_running_again(self):
         sid = "11111111-1111-1111-1111-111111111111"
         self.session(sid)
-        app.forget_session(app.Monitor(), {"id": sid})  # What ending a session does.
+        app.forget_session(app.Monitor(), {"id": sid})  # Forget, on the list.
         self.assertEqual(self.previous(), [])
         self.assertEqual(self.previous(live=[sid]), [])  # While it runs it isn't listed either...
         self.assertEqual(len(self.previous()), 1)  # ...but if it is lost after that, it is offered.
@@ -9519,6 +9551,33 @@ class SummaryTests(unittest.TestCase):
                 mock.patch.object(local, "append_event", lambda i, kind, **f: events.append({"type": kind, **f})):
             agent.compact()
         return events[-1]["text"], local.conversation(events)[-1]["content"]
+
+    def test_notes_are_written_in_the_conversation_itself_while_it_fits(self):
+        local = app.bullpen_local
+        system = {"role": "system", "content": "instructions"}
+        long = "x" * 20000 + " the-id-is-4471"
+        for refused, cut, expected in ((False, False, "In place."), (True, False, "From a copy."), (False, True, "From a copy.")):
+            events = [{"type": "user", "text": long}]
+            asked = []
+
+            def ask(messages, **options):
+                asked.append(messages)
+                if len(asked) == 1:
+                    if refused:
+                        raise local.Full("the request exceeds the available context size")
+                    agent.cut = cut
+                    return "In place.", [], {}
+                agent.cut = False
+                return "From a copy.", [], {}
+
+            agent = local.Agent.__new__(local.Agent)
+            agent.__dict__.update(id="c", context=24000, context_limit=32000, system_message=system, ask=ask)
+            with mock.patch.object(local, "read_events", lambda path: events), \
+                    mock.patch.object(local, "append_event", lambda i, kind, **f: events.append({"type": kind, **f})):
+                agent.compact()
+            self.assertEqual(events[-1]["log"], [expected])
+            self.assertEqual((asked[0][0], asked[0][-1]["content"]), (system, local.NOTES_NOW))
+            self.assertIn("the-id-is-4471", asked[0][1]["content"])  # Nothing cut from what it is asked about.
 
     def test_a_tool_call_written_as_text_is_not_taken_as_notes(self):
         notes, _ = self.compact([self.CALL, "Asked for: better story."])

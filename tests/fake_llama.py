@@ -62,6 +62,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
         asked = [m["content"] for m in request["messages"] if m["role"] == "user"][-1]
         if isinstance(asked, str):  # Without Bullpen's note on the paths in it.
             asked = asked.split("\n\n(Note from Bullpen: these paths")[0]
+        if asked.startswith("(Note from Bullpen, not from the user: this conversation is nearly"):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            self.send({"content": "notes taken in place"})
+            return self.finish("stop")
         if "tools" not in request:  # Asked for notes on a long conversation.
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")

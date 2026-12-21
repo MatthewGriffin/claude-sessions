@@ -145,7 +145,7 @@ tier), any model GitHub lists for the CLI, or an id you type; and an effort leve
 in the session and pick it there, as GitHub documents no way to ask for it when starting.
 
 **Search past conversations** with the box by **Previous sessions**: it looks through what was said in Claude,
-Copilot and local sessions on this computer (not tools' output), newest first. Results in that list can be resumed.
+Copilot and local sessions on this computer (not tools' output), newest first. Each result has a **Resume** button, even for a session no longer in the list.
 
 **A task in its own worktree:** tick **In its own git worktree** in New session, and the session works on a new branch
 `bullpen/<name>` in a folder beside the project, so two sessions don't overwrite each other. Bullpen never removes
@@ -292,7 +292,9 @@ limit may need a larger context.
 
 **Commands** change a running session. Type `/` in the reply box for the list: `/permissions`, `/plan`,
 `/allow-all`, `/model`, `/rename`, `/compact`, `/clear` and `/help`. Permissions can be changed while it's working;
-the model, `/compact` and `/clear` wait until it's idle.
+the model, `/compact` and `/clear` wait until it's idle. When a conversation nears the context limit (three quarters
+full), the model writes progress notes while all of it is still in view, and carries on from them and its last few
+steps. If there's no room left to ask, Bullpen summarises a shortened copy instead.
 
 - **Project instructions:** if the session's folder has an `AGENTS.md` (or else a `CLAUDE.md`), the model is given
   it (up to 4,000 characters). It can't allow anything you'd be asked about, and the model changing it is always
@@ -424,6 +426,9 @@ until the app next starts.
 **Tools** in the New session window, and in a session's header, switches tools on or off for that session: built-in
 tools, MCP servers (and, for Bullpen's own, each of their tools), skills and Copilot extensions. What you start a
 session with is offered again next time, except for a project's own skills and extensions.
+
+What you added yourself is listed first, under **Custom**: your MCP servers, extensions and skills. Skills synced from your
+account, built into the program, or written by Bullpen are listed apart, under **Skills**.
 
 **Edit MCP servers…** there keeps one list that Claude Code, Copilot and local models are all given, in the same
 JSON as Claude Code's and Copilot's own, and can copy theirs in. It's kept in `~/.claude/monitor/mcp.json`, and

@@ -1451,6 +1451,7 @@ class Monitor:
                      "choices": [clean(c) for c in asking.get("choices") or []], "diff": edit_diff(asking.get("change")),
                      "ago": int(time.time() - asking["at"]), "ask": asking["id"],
                      "detail": history_text(asking["detail"], 6000),
+                     "because": [clean(name) for name in asking.get("because") or []],
                      "parts": [{"key": clean(p["key"])[:80], "text": clean(p["text"])[:300]} for p in asking.get("parts") or []]} if asking else None
         if not attention and not busy and transcript.done_at:
             attention = {"kind": "done", "message": transcript.text[:MAX_TEXT], "at": transcript.done_at,
@@ -5512,8 +5513,10 @@ def command_choices(session):
     attention = session.get("attention")
     if session["provider"] == "local" or not attention or attention.get("kind") != "permission" or not attention.get("command"):
         return
-    every, offers = bullpen_local.command_offers(attention["command"], bullpen_local.trusted_commands(session["id"]))
-    session["attention"] = {**attention, "parts": offers, "trusted": every}
+    trusted = bullpen_local.trusted_commands(session["id"])
+    every, offers = bullpen_local.command_offers(attention["command"], trusted)
+    because = [clean(name) for name in bullpen_local.asking_because(attention["command"], trusted)]
+    session["attention"] = {**attention, "parts": offers, "trusted": every, "because": because}
 
 
 auto_approved = {}  # Session id -> the prompt that was approved for it without asking.
@@ -9530,8 +9533,26 @@ def resume_command(session_id, entry):
     return command
 
 
+def recorded_entry(session_id):
+    """What resume needs for a Claude session that is no longer remembered, from its own transcript, or None."""
+    for path in glob.glob(os.path.join(CONFIG_DIR, "projects", "*", glob.escape(session_id) + ".jsonl")):
+        if is_run_by_program(transcript_entrypoint(path)):
+            continue
+        with contextlib.suppress(OSError):
+            with open(path, encoding="utf-8", errors="replace") as handle:
+                for line in handle:
+                    with contextlib.suppress(ValueError, AttributeError):
+                        cwd = json.loads(line).get("cwd")
+                        if isinstance(cwd, str) and cwd:
+                            if scratchpad_owner(cwd):
+                                break
+                            return {"cwd": cwd}
+    return None
+
+
 def resume_session(monitor, request):
-    """Bring back a remembered session, in the permission mode it had."""
+    """Bring back a remembered session, in the permission mode it had. One that was forgotten, or found by searching
+    past conversations, comes back asking before it acts."""
     session_id = str(request.get("id", ""))
     if SESSION_ID.match(session_id) and bullpen_local.meta(session_id):
         return resume_local_session(monitor, session_id)
@@ -9539,8 +9560,10 @@ def resume_session(monitor, request):
         entry = read_known()["sessions"].get(session_id)
     if not entry and SESSION_ID.match(session_id) and os.path.isfile(os.path.join(COPILOT_STATE_DIR, session_id, "workspace.yaml")):
         return resume_copilot_session(monitor, request)
+    if not entry and SESSION_ID.match(session_id):
+        entry = recorded_entry(session_id)
     if not entry or not SESSION_ID.match(session_id):
-        return False, "That session is no longer remembered."
+        return False, "That session can't be resumed: its conversation wasn't found."
     if monitor.current(session_id):
         return False, "That session is already running."
     cwd = entry.get("cwd", "")
@@ -11661,9 +11684,8 @@ def end_session(monitor, request):
         return False, NOT_HOSTED
     if not kill_terminal(session["tmux"]):
         return False, "Could not end the session."
-    # Ending it was deliberate, so it isn't offered again as if it had been interrupted.
-    forget_session(monitor, request)
-    return True, "Ended."
+    # Its remembered entry stays, so it is offered under Previous sessions. Forget there takes it off.
+    return True, "Ended. You can resume it from Previous sessions."
 
 
 def end_started(monitor, request):
@@ -14151,8 +14173,8 @@ $('pastForm').addEventListener('submit',async e=>{
   const who=el('b','',text);provBadge(el('span','prov',who),p);who.append(' '+((known&&known.name)||p.title||p.id.slice(0,8)));
   el('small','',text,(p.cwd||'')+' \u00b7 '+ageText(p.seen));
   el('small','',text,'\u2026'+p.snippet+'\u2026');
-  if(known){const go=el('button','primary',row,'Resume');go.type='button';go.addEventListener('click',()=>runPrevious(()=>resumeSession(p.id)))}
-  else el('small','',text,'Session id: '+p.id);
+  if(!known)el('small','',text,'Session id: '+p.id);
+  const go=el('button','primary',row,'Resume');go.type='button';go.addEventListener('click',()=>runPrevious(()=>resumeSession(p.id)));
   return row;
  });
  if(!rows.length)rows.push(el('small','',null,'Nothing found.'));
@@ -15319,6 +15341,7 @@ function localFoot(s){
   el('div','askline',$('keys'),asking.message+'?');
   if(asking.diff)diffLines(el('div','diff askdetail',$('keys')),asking.diff);
   else showCommand($('keys'),asking.detail);
+  showBecause(asking.because);
   const choices=(asking.parts||[]).length>0;
   const trust=trustControls(asking.parts||[],keys=>act('key',{id:histSession,action:'allow',ask:asking.ask,trust:keys}));
   if(choices)trust();else keyButton('Allow','primary',{action:'allow',ask:asking.ask});
@@ -15334,6 +15357,10 @@ function localFoot(s){
   undo.title='Shows what would change before anything does';
   undo.addEventListener('click',()=>showUndo(histSession,s.undo.label));
  }
+}
+// Which parts of a command aren't among those allowed for the session.
+function showBecause(names){
+ if(names&&names.length)el('p','note',$('keys'),'Asking because of: '+names.join(', '));
 }
 // What undoing would do, line by line, before it's done: red lines are taken out and green ones put back.
 async function showUndo(id,label){
@@ -15428,7 +15455,7 @@ function updateFoot(s){
  syncDraft(s);
  $('replyNote').textContent=s.hosted?'':s.job?'Started outside this app. To reply, use Open in terminal.':s.inBackground?'This session is running in the background of another one in the same terminal. Switch to it there to reply.':s.provider==='copilot'?'A GitHub Copilot session started in its own terminal, so it is read-only here. Reply there, or use Move into app.':'Started in its own terminal. Reply there.';
  const want=!s.hosted?'':waiting&&options.length?'menu:'+a.at+':'+JSON.stringify(options):permission?'perm:'+a.at:waiting?'wait':s.status==='busy'?'busy':'';
- const shown=(permission?want+'|'+a.at+'|'+(a.message||'')+'|'+(a.diff?1:0)+'|'+(a.detail||'').length:want)+(plan?'|plan:'+plan.length:'')+
+ const shown=(permission?want+'|'+a.at+'|'+(a.message||'')+'|'+(a.diff?1:0)+'|'+(a.detail||'').length+'|'+(a.because||[]).join():want)+(plan?'|plan:'+plan.length:'')+
   (plan||onPage?'|terminal:'+(planTerminal===a.at):'')+(asked?'|'+asked.question:'');
  if(shown===keysFor)return;
  keysFor=shown;$('keys').replaceChildren();
@@ -15436,6 +15463,7 @@ function updateFoot(s){
   el('div','askline',$('keys'),(s.hosted?'Asking permission: ':'Asking permission in its own terminal: ')+(a.message||''));
   if(a.diff)diffLines(el('div','diff askdetail',$('keys')),a.diff);
   else if(a.detail&&a.detail!==a.message)showCommand($('keys'),a.detail);
+  showBecause(a.because);
  }
  const terminalButton=()=>{
   const t=el('button','',$('keys'),planTerminal===a.at?'Hide terminal':'Show terminal');t.type='button';

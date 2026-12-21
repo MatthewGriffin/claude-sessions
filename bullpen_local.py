@@ -3122,6 +3122,25 @@ def command_offers(command, trusted):
     return every, list({key: {"key": key, "text": text[:300]} for text, key in left if key}.values())
 
 
+def asking_because(command, trusted):
+    """The parts of a command that have it asked about, to show by the question, when something is allowed already:
+    without that it looks as if what was allowed is being ignored."""
+    if not trusted:
+        return []
+    parts = command_parts(command)
+    if not parts:
+        return ["a line that can't be checked part by part, such as one with $( ) or brackets"]
+    names = []
+    for text, key in parts:
+        if key and key in trusted:
+            continue
+        program = (text.split() or [""])[0]
+        if not key and program in trusted:
+            program += " writing to a file"
+        names.append(key or program[:80])
+    return list(dict.fromkeys(names))[:10]
+
+
 def untrusted_parts(command, trusted):
     """(parts, all_allowed): the parts of a command that were not allowed for the session, and whether none are left."""
     parts = command_parts(command)
@@ -3907,6 +3926,12 @@ user set), Decided, Found out (exact names, numbers, ids, file paths and line nu
 again), Done, Tried that failed, Left to do. Be exact and brief. Write the notes only, in plain words. You are not \
 carrying on the work now: you have no tools, so do not call or write out any."""
 NOTES_TOKENS = 3000  # The most one addition to the log may take, whatever the user allows a reply.
+# Asked on the end of the conversation itself, while all of it is still in front of the model.
+NOTES_NOW = """(Note from Bullpen, not from the user: this conversation is nearly as long as it can be, and is about to \
+be replaced by your notes and your last few tool results. Write your progress notes now, as your whole reply: don't call \
+a tool or carry on with the work. Use these headings, leaving out any with nothing new: Asked for (and any limits the \
+user set), Decided, Found out (exact names, numbers, ids, file paths and line numbers, so they never have to be looked \
+up again), Done, Tried that failed, Left to do. Don't repeat what notes above already hold: they are kept.)"""
 SUMMARY_AGAIN = ("That was not notes. Do not continue the work and do not write a tool call. Write plain sentences under these "
                  "headings: Asked for, Done, Found out, Left to do.")
 TEXT_CALL = re.compile(r"<tool_call>.*?(?:</tool_call>|$)|<function=.*?(?:</function>|$)", re.S)
@@ -4509,12 +4534,36 @@ class Agent:
             return None
         return notes_from(reply)  # "" if there's nothing, as when it put its whole answer in its thinking.
 
-    def compact(self, keep=True):
+    system_message = None  # The instructions as last sent in a turn.
+
+    def notes_in_place(self, messages):
+        """The model's notes, asked for on the end of the conversation as it stands: it sees every word, and has
+        already read all but the question. "" if there's no room to ask, or what came back isn't notes."""
+        room = self.context_limit - self.context - 300
+        if not self.system_message or room < 600:
+            return ""
+        marks = self.sent_marks
+        self.cut = False
+        try:
+            # The same tools as before, though none is run: without them it would read the conversation again.
+            reply, calls = self.ask([self.system_message, *messages, {"role": "user", "content": NOTES_NOW}], shown_live=False,
+                                    limits={"max_tokens": min(NOTES_TOKENS, room),
+                                            "chat_template_kwargs": {"enable_thinking": False}})[:2]
+        except (Full, ModelError):  # Too long to ask after all, or cut off asking for a tool.
+            return ""
+        finally:
+            self.sent_marks, self.partial = marks, []
+        notes = "" if self.cut else notes_from(reply)
+        return "" if calls and len(notes) < 400 else notes  # A remark before a tool request is not notes.
+
+    def compact(self, keep=True, in_place=True):
         """Make room: add what has happened to the session's log, and carry on from the log and the latest exchanges.
-        keep: False when even that was too much, to start again from the log alone."""
+        keep: False when even that was too much, to start again from the log alone.
+        in_place: whether there may be room to have the notes written in the conversation itself."""
         events = read_events(events_path(self.id))
         log = session_log(events)
         messages = conversation(events)
+        whole = messages  # As the model has it, for notes written in place.
         if log and messages and str(messages[0].get("content", "")).startswith(NOTES_MARK):
             messages = messages[1:]  # Already in the log, and given to the model whole.
         # Characters, at about 3.5 a token: a share of the context for the log and another for what is kept word for word.
@@ -4524,9 +4573,11 @@ class Agent:
         happened = transcript_text(messages, room - len(so_far), each=max(1500, min(8000, room // 8)))
         asked = [{"role": "system", "content": SUMMARY_PROMPT},
                  {"role": "user", "content": f"The log so far:\n{so_far}\n\nWhat happened since:\n{happened}"}]
-        self.doing, self.tries, self.thought = "summarising the conversation", [], []
+        self.doing, self.tries, self.thought = "writing progress notes", [], []
         try:
-            text = self.write_notes(asked)
+            text = self.notes_in_place(whole) if keep and in_place else ""
+            self.doing, self.thought = "summarising the conversation", []
+            text = text or self.write_notes(asked)
             if text == "":  # It wrote nothing, or not notes: once more, told how.
                 text = self.write_notes([*asked, {"role": "user", "content": SUMMARY_AGAIN}])
             if text == "":  # What it thought, if that is long enough to be a digest, says more than Bullpen's own list.
@@ -4932,8 +4983,9 @@ class Agent:
     def allowed(self, line, detail, change=None, parts=()):
         """Wait for the user to allow or refuse something. The model is given up meanwhile, for other sessions to use.
         parts: the commands in a line that the user may choose to allow for the rest of the session, as {"key", "text"}."""
+        because = asking_because(detail, trusted_commands(self.id)) if line == "Run a command" else []
         self.asking = {"id": secrets.token_hex(8), "line": line[:300], "detail": detail[:6000], "at": time.time(),
-                       **({"parts": list(parts)[:20]} if parts else {}),
+                       **({"parts": list(parts)[:20]} if parts else {}), **({"because": because} if because else {}),
                        **({"change": {**change, "structuredPatch": [{**h, "lines": h["lines"][:300]}
                                                                    for h in change["structuredPatch"][:20]]}} if change else {})}
         wanting, self.wanting_since = self.wanting_since, 0
@@ -5268,6 +5320,12 @@ class Agent:
             while round_number < rounds:
                 round_number += 1
                 self.share_out()
+                # In the instructions, so it stays in view through summaries. Read each round: it can change meanwhile.
+                for item in take_inbox(self.id, only=("set",)):
+                    self.apply(item)
+                goal = self.about.get("goal")
+                system["content"] = base_system + (f"\n\nThe user's goal for this session, to keep in view: {goal}" if goal else "")
+                self.system_message = system
                 if self.context and self.context >= self.context_limit * 0.75:
                     if pictures_worth_dropping(read_events(events_path(self.id)), self.context_limit):
                         # Pictures go first: what the model took from them is in its replies.
@@ -5284,11 +5342,6 @@ class Agent:
                         if summaries > MAX_COMPACTIONS:
                             raise ModelError("The conversation filled up and was summarised too many times for one message, so it "
                                              "was stopped. Try a narrower request.")
-                # In the instructions, so it stays in view through summaries. Read each round: it can change meanwhile.
-                for item in take_inbox(self.id, only=("set",)):
-                    self.apply(item)
-                goal = self.about.get("goal")
-                system["content"] = base_system + (f"\n\nThe user's goal for this session, to keep in view: {goal}" if goal else "")
                 try:
                     messages = [system, *conversation(read_events(events_path(self.id)))]
                     if emptied:
@@ -5326,7 +5379,7 @@ class Agent:
                         size = self.context or len(json.dumps(messages)) // 4
                         # A short conversation has nothing to give up, so it waits; a second failure summarises anyway.
                         if size >= self.context_limit // 2 or squeezed > 1:
-                            self.compact()
+                            self.compact(in_place=False)  # A longer request would have even less room.
                             asked.clear()
                             said.clear()
                             got.clear()
