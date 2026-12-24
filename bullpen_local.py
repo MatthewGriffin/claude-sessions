@@ -4635,12 +4635,14 @@ class Agent:
         return notes_from(reply)  # "" if there's nothing, as when it put its whole answer in its thinking.
 
     system_message = None  # The instructions as last sent in a turn.
+    notes_miss = ""  # Why notes weren't written in the conversation itself, kept with the summary. "" if they were.
 
     def notes_in_place(self, messages):
         """The model's notes, asked for on the end of the conversation as it stands: it sees every word, and has
         already read all but the question. "" if there's no room to ask, or what came back isn't notes."""
         room = self.context_limit - self.context - 300
         if not self.system_message or room < 600:
+            self.notes_miss = f"not asked: room for {room} tokens" if self.system_message else "not asked: no turn yet"
             return ""
         marks = self.sent_marks
         self.cut = False
@@ -4649,12 +4651,19 @@ class Agent:
             reply, calls = self.ask([self.system_message, *messages, {"role": "user", "content": NOTES_NOW}], shown_live=False,
                                     limits={"max_tokens": min(NOTES_TOKENS, room),
                                             "chat_template_kwargs": {"enable_thinking": False}})[:2]
-        except (Full, ModelError):  # Too long to ask after all, or cut off asking for a tool.
+        except (Full, ModelError) as error:  # Too long to ask after all, or cut off asking for a tool.
+            self.notes_miss = f"{type(error).__name__}: {error}"[:300]
             return ""
         finally:
             self.sent_marks, self.partial = marks, []
         notes = "" if self.cut else notes_from(reply)
-        return "" if calls and len(notes) < 400 else notes  # A remark before a tool request is not notes.
+        if calls and len(notes) < 400:  # A remark before a tool request is not notes.
+            notes = ""
+        if not notes:
+            why = "cut off at the reply limit" if self.cut else "called a tool" if calls else "replied with no notes"
+            self.notes_miss = (f"{why}: {len(reply)} characters of reply, {len(''.join(getattr(self, 'thought', ())))} of "
+                               f"thinking, {len(calls)} tool calls, limit {min(NOTES_TOKENS, room)} tokens")
+        return notes
 
     def compact(self, keep=True, in_place=True):
         """Make room: add what has happened to the session's log, and carry on from the log and the latest exchanges.
@@ -4674,6 +4683,7 @@ class Agent:
         asked = [{"role": "system", "content": SUMMARY_PROMPT},
                  {"role": "user", "content": f"The log so far:\n{so_far}\n\nWhat happened since:\n{happened}"}]
         self.doing, self.tries, self.thought = "writing progress notes", [], []
+        self.notes_miss = "" if keep and in_place else "not asked: the request didn't fit"
         try:
             text = self.notes_in_place(whole) if keep and in_place else ""
             self.doing, self.thought = "summarising the conversation", []
@@ -4694,6 +4704,7 @@ class Agent:
             with open(write_file, "w", encoding="utf-8") as handle:
                 handle.write("\n\n---\n\n".join(log) + "\n")
         append_event(self.id, "summary", text="\n\n".join(log) + done_so_far(events) + read_so_far(events), log=log, tries=self.tries,
+                     notes_miss=self.notes_miss,
                      tail=latest_exchanges(messages, share) if keep else [])
         self.context = 0
 

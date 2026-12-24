@@ -9885,7 +9885,8 @@ class SummaryTests(unittest.TestCase):
         local = app.bullpen_local
         system = {"role": "system", "content": "instructions"}
         long = "x" * 20000 + " the-id-is-4471"
-        for refused, cut, expected in ((False, False, "In place."), (True, False, "From a copy."), (False, True, "From a copy.")):
+        for refused, cut, expected, why in ((False, False, "In place.", ""), (True, False, "From a copy.", "Full: the request"),
+                                            (False, True, "From a copy.", "cut off at the reply limit")):
             events = [{"type": "user", "text": long}]
             asked = []
 
@@ -9905,6 +9906,7 @@ class SummaryTests(unittest.TestCase):
                     mock.patch.object(local, "append_event", lambda i, kind, **f: events.append({"type": kind, **f})):
                 agent.compact()
             self.assertEqual(events[-1]["log"], [expected])
+            self.assertEqual(events[-1]["notes_miss"][:len(why) or None], why)
             self.assertEqual((asked[0][0], asked[0][-1]["content"]), (system, local.NOTES_NOW))
             self.assertIn("the-id-is-4471", asked[0][1]["content"])  # Nothing cut from what it is asked about.
 
