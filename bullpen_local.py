@@ -4221,6 +4221,27 @@ def pictures_seen(events):
     return any(m.get("pictures") for m in messages[:max(0, replied)])
 
 
+KEPT_RESULTS = 4  # The latest tool results, which are never cleared.
+CLEARED_OVER = 600  # Characters: a shorter result isn't worth a pointer to it.
+CLEARED_SHARE = 0.1  # Of the context. Less to gain than this isn't worth reading the whole conversation again for.
+SAVED_AS = re.compile(r"saved as output (\d+)\b")
+
+
+def old_results(messages):
+    """[(call id, tool, result)] of the tool results old and long enough to clear. The user's answers stay."""
+    names = {call["id"]: call["function"]["name"] for m in messages for call in m.get("tool_calls") or []}
+    results = [m for m in messages if m["role"] == "tool"][:-KEPT_RESULTS]
+    return [(m["tool_call_id"], names.get(m["tool_call_id"], "tool"), m["content"]) for m in results
+            if len(m["content"]) > CLEARED_OVER and names.get(m["tool_call_id"]) != "ask_user"]
+
+
+def cleared_note(name, text, number):
+    again = "use_skill" if name == "use_skill" else f"search_output with output={number} and line=1"
+    first = next((line.strip() for line in text.split("\n") if line.strip()), "")[:150]
+    return (f"[An old {name} result of {len(text)} characters was cleared to save room. It began: {first}\n"
+            f"If you need it again, call {again}.]")
+
+
 def conversation(events, working=False):
     """The messages to give the model, rebuilt from a session's record. working: it is part way through, so a tool
     with no result yet is still running."""
@@ -4269,6 +4290,11 @@ def conversation(events, working=False):
                 for path in message.pop("pictures", []):
                     message["content"] += (f"\n(A picture is no longer kept in view, to save room: {path}. Go by what you said "
                                            "about it; ask the user to attach it again if you need to look.)")
+        elif kind == "trim":  # Old results, replaced by a pointer to where each is kept.
+            cleared = event.get("results") or {}
+            for message in messages:
+                if message["role"] == "tool" and message["tool_call_id"] in cleared:
+                    message["content"] = cleared[message["tool_call_id"]]
         elif kind == "clear":
             messages.clear()
             shown.clear()
@@ -4949,6 +4975,24 @@ class Agent:
         append_event(self.id, "reviewer", by=reviewer_name(chosen) if chosen else "", text=found[0], verdict=found[1],
                      why=why, again=again)
 
+    def clear_old_results(self):
+        """Make room without summarising: store old tool results and leave pointers. Returns whether it was worth doing."""
+        if not self.switched_on("compact_output"):
+            return False
+        found = old_results(conversation(read_events(events_path(self.id)), working=True))
+        if sum(len(text) for _, _, text in found) < self.context_limit * 4 * CLEARED_SHARE:  # About four characters a token.
+            return False
+        cleared = {}
+        try:
+            for call_id, name, text in found:
+                saved = SAVED_AS.search(text[:600])  # Already stored whole, when it arrived shortened.
+                number = int(saved[1]) if saved else bullpen_tools.keep_output(self.id, name, text)
+                cleared[call_id] = cleared_note(name, text, number)
+        except (OSError, sqlite3.Error, ValueError):
+            return False
+        append_event(self.id, "trim", results=cleared)
+        return True
+
     def offered(self):
         planning = self.mode == "read"
         own = [*TOOLS, *([WEB_TOOL] if web_allowed() else []), QUESTION_TOOL,
@@ -4990,8 +5034,9 @@ class Agent:
                     return {"result": "The user didn't allow it.", "failed": True}
         result, failed, files = self.toolbox.call(tool, arguments, self.check_stop)
         show = [] if can_see(self.about["model"]) else None
-        told = bullpen_tools.fit_result(result, files, files_folder(self.id), page_size(self.context_limit), show, MAX_PICTURES,
-                                        self.keeper(tool["real"]))
+        keep = self.keeper(tool["real"])
+        limit = MAX_RESULT if keep else page_size(self.context_limit)  # As short as a command's, where the rest is kept.
+        told = bullpen_tools.fit_result(result, files, files_folder(self.id), limit, show, MAX_PICTURES, keep)
         return {"result": told, "failed": failed, **self.pictures_kept(show)}
 
     def pictures_kept(self, paths):
@@ -5502,6 +5547,12 @@ class Agent:
                         # Pictures go first: what the model took from them is in its replies.
                         append_event(self.id, "unpicture")
                         self.context = 0
+                    elif self.clear_old_results():
+                        self.context = 0
+                        asked.clear()  # What was cleared may reasonably be asked for again.
+                        said.clear()
+                        got.clear()
+                        repeats = 0
                     else:
                         self.compact()
                         summaries += 1

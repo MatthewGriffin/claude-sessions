@@ -4252,6 +4252,41 @@ class LongOutputTests(unittest.TestCase):
         self.assertIn("flux capacitor", json.loads(lines[1])["result"]["content"][0]["text"])
         self.assertEqual(run(["--output-hook", "claude", "s1"], "not json"), "")
 
+    def test_old_results_are_cleared_to_pointers_that_can_be_followed(self):
+        local = app.bullpen_local
+        session = "trim-test"
+        self.addCleanup(shutil.rmtree, local.session_dir(session), True)
+        local.private_folder(local.session_dir(session))
+        for n in range(7):
+            name = "ask_user" if n == 0 else "read_file"
+            local.append_event(session, "assistant", text="", calls=[{"id": f"c{n}", "name": name, "arguments": "{}"}])
+            local.append_event(session, "tool", id=f"c{n}", name=name, result=f"file number {n}\n" + "x" * 3000)
+        agent = local.Agent.__new__(local.Agent)
+        agent.__dict__.update(id=session, about={}, context_limit=4000)
+        self.assertTrue(agent.clear_old_results())
+        results = [m["content"] for m in local.conversation(local.read_events(local.events_path(session))) if m["role"] == "tool"]
+        self.assertEqual([len(r) > 3000 for r in results], [True, False, False, True, True, True, True])
+        self.assertIn("output=1", results[1])
+        self.assertIn("file number 1", tools.search_output(session, output=1, line=1))
+        self.assertFalse(agent.clear_old_results())  # Nothing more worth clearing.
+
+    def test_clearing_is_left_alone_when_it_would_gain_little_or_is_off(self):
+        local = app.bullpen_local
+        agent = local.Agent.__new__(local.Agent)
+        agent.__dict__.update(id="trim-none", about={}, context_limit=100_000)
+        self.assertFalse(agent.clear_old_results())
+        agent.about = {"tools": {tools.OUTPUT_KEY: False}}
+        self.assertFalse(agent.clear_old_results())
+
+    def test_an_outside_tool_s_long_answer_is_cut_as_short_as_a_command_s(self):
+        local = app.bullpen_local
+        agent = local.Agent.__new__(local.Agent)
+        agent.__dict__.update(id="s1", about={"model": "none.gguf"}, mode="all", context_limit=96_000, check_stop=lambda: None,
+                              toolbox=mock.Mock(call=mock.Mock(return_value=("word\n" * 1500, False, []))))
+        told = agent.use_outside({"free": True, "real": "search", "schema": {}}, "{}")["result"]
+        self.assertLessEqual(len(told), local.MAX_RESULT)
+        self.assertIn("saved as output 1", told)
+
     def test_a_local_model_s_long_command_output_can_be_searched(self):
         local = app.bullpen_local
         agent = local.Agent.__new__(local.Agent)

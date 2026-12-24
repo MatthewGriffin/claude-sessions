@@ -6376,6 +6376,10 @@ class LocalHistoryReader(HistoryReader):
             then = "\n\nSent back to the model." if event.get("again") else ""
             self.add({"role": "system", "text": history_text(
                 f"Reviewer: {event.get('by', '')}\n\n{event.get('text', '')}{then}", HISTORY_TEXT)})
+        elif kind == "trim":
+            count = len(event.get("results") or {})
+            self._add_note(f"Cleared {count} old tool result{'' if count == 1 else 's'} from the context, to save room. "
+                           "The model can still look them up.")
         elif kind == "empty":
             if str(event.get("thinking", "")).strip():
                 self.add({"role": "thinking", "text": history_text(event["thinking"], HISTORY_TEXT)})

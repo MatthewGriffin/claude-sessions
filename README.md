@@ -88,8 +88,10 @@ its code is used. Switch it off per session with **compact_output** under **Bull
   commands run, and are approved, as before. Claude Code is given the hook only for sessions Bullpen starts or
   resumes. Copilot has no way to give one session a hook, so Bullpen writes `~/.copilot/hooks/bullpen-output.json`,
   which leaves sessions Bullpen doesn't know alone.
-- **Local models:** command and MCP results too long to show are stored the same way.
-- **Left whole:** files the model reads. So are Claude Code's failed commands, which its hooks can't replace, and
+- **Local models:** command and MCP results over about 6,000 characters are stored the same way. When a session's
+  context is about three quarters full, older tool results of every kind, file reads too, are cleared to a pointer
+  the model can follow, keeping the latest four. The chat is summarised only if that wouldn't free enough.
+- **Left whole when they arrive:** files the model reads. So are Claude Code's failed commands, which its hooks can't replace, and
   commands run in another computer's folder.
 
 What's stored is in `~/.claude/monitor/output/`, readable only by you, and is deleted after 14 days without new
