@@ -58,6 +58,7 @@ os.environ["CLAUDE_CONFIG_DIR"] = CONFIG
 os.environ["CLAUDE_SESSIONS_SKILLS_DIR"] = tempfile.mkdtemp(prefix="skills-test-")  # Never the real ~/.agents/skills.
 os.environ["CLAUDE_SESSIONS_NO_TRAY"] = "1"  # No icons on the real desktop from tests.
 os.environ["CLAUDE_SESSIONS_NO_TITLES"] = "1"  # No title is ever asked of a real model from tests.
+os.environ["CLAUDE_SESSIONS_NO_AUTOREVIEW"] = "1"  # Nor a review.
 os.environ["CLAUDE_SESSIONS_NO_MENU"] = "1"  # Setup runs in tests must leave the real applications menu alone.
 os.environ["COPILOT_HOME"] = tempfile.mkdtemp(prefix="copilot-sessions-test-")  # So no test sees the real Copilot sessions.
 os.environ["CLAUDE_SESSIONS_TMUX_SOCKET"] = "claude-sessions-test-" + secrets.token_hex(4)
@@ -3065,6 +3066,8 @@ class LocalSessionTests(ToolHostMixin, unittest.TestCase):
         patch = mock.patch.dict(os.environ, {"CLAUDE_SESSIONS_LLAMA_SERVER_COMMAND": server})
         patch.start()
         self.addCleanup(patch.stop)
+        local.save_reviewer("off")  # On unless chosen otherwise, and most of these aren't about it.
+        self.addCleanup(local.save_reviewer, "")
         self.monitor = app.Monitor()
         self.sessions = []
         self.addCleanup(self.stop_everything)
@@ -3224,11 +3227,29 @@ class LocalSessionTests(ToolHostMixin, unittest.TestCase):
         results = self.watched("poll 30 echo nothing new")
         self.assertTrue([r for r in results if "a reviewer was asked" in r])
 
-    def test_there_is_no_reviewer_until_one_is_chosen(self):
+    def test_a_reviewer_turned_off_is_not_asked_or_offered(self):
         agent = local.Agent.__new__(local.Agent)
         agent.__dict__.update(id="s", about={}, mode="all")
         self.assertIsNone(agent.consult())
         self.assertNotIn("ask_reviewer", [t["function"]["name"] for t in agent.offered()])
+
+    def test_a_session_s_reviewer_is_its_own_provider_unless_chosen(self):
+        local.save_reviewer("")
+        self.assertEqual(local.reviewer("one", "claude"), {"by": "claude", "model": ""})
+        self.assertEqual(local.reviewer("one"), {"by": "local", "model": ""})
+        local.save_reviewer("off")
+        local.save_reviewer("copilot", session_id="one")
+        self.assertEqual(local.reviewer("one", "claude")["by"], "copilot")
+        self.assertIsNone(local.reviewer("two", "claude"))
+        local.move_reviewers([("one", "three")])
+        self.assertEqual(local.reviewer("three")["by"], "copilot")
+        self.assertIsNone(local.reviewer("one"))
+
+    def test_a_local_session_s_reviews_are_listed_in_its_reviews_tab(self):
+        self.reviewing()
+        session_id, _ = self.reviewed_write()
+        first = app.local_reviews(session_id)[0]
+        self.assertEqual((first["auto"], first["given"], first["state"], first["verdict"]), (True, True, "done", "fail"))
 
     def test_waiting_for_a_change_is_not_looping(self):
         with mock.patch.dict(os.environ, {"CLAUDE_SESSIONS_WATCH_SECONDS": "0.05"}):
@@ -4598,6 +4619,104 @@ class LocalBundleTests(unittest.TestCase):
                 "print(a.bullpen_local.TOOLS[0]['function']['name'], len(a.own_files()))")
         done = subprocess.run([sys.executable, "-W", "ignore", "-c", code, copy], cwd=folder, capture_output=True, text=True)
         self.assertEqual(done.stdout.split(), ["list_files", "1"], done.stderr)
+
+
+class AutoReviewTests(unittest.TestCase):
+    def setUp(self):
+        self.project = tempfile.mkdtemp(prefix="auto-review-")
+        self.addCleanup(shutil.rmtree, self.project, True)
+        self.path = os.path.join(self.project, "transcript.jsonl")
+        self.addCleanup(local.save_reviewer, "")
+        for path in (app.reviews_file(), app.auto_reviewed_file()):
+            self.addCleanup(lambda p=path: os.path.exists(p) and os.remove(p))
+
+    def write_turn(self, at):
+        stamp = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(at)) + ".000Z"
+        changed = os.path.join(self.project, "a.py")
+        entries = [{"type": "user", "timestamp": stamp, "uuid": "u1", "message": {"role": "user", "content": "add a.py"}},
+                   {"type": "assistant", "timestamp": stamp, "uuid": "a1", "message": {"role": "assistant", "content": [
+                       {"type": "tool_use", "id": "t", "name": "Write", "input": {"file_path": changed, "content": "x = 1\n"}}]}},
+                   {"type": "user", "timestamp": stamp, "uuid": "u2",
+                    "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t", "content": "ok"}]},
+                    "toolUseResult": {"type": "create", "filePath": changed, "content": "x = 1\n", "structuredPatch": []}}]
+        with open(self.path, "w") as handle:
+            handle.write("".join(json.dumps(e) + "\n" for e in entries))
+        with open(changed, "w") as handle:
+            handle.write("x = 1\n")
+        os.utime(self.path, (time.time() - 60, time.time() - 60))
+
+    def sweep(self, since, answered=True):
+        session = {"id": "auto-s", "provider": "claude", "status": "idle", "cwd": self.project,
+                   "attention": {"kind": "done", "at": time.time() - 30} if answered else None}
+        monitor = mock.Mock(lock=threading.Lock(), transcripts={"auto-s": mock.Mock(path=self.path, provider="claude")})
+        monitor.snapshot.return_value = {"error": "", "sessions": [session]}
+        app.auto_review_sweep(monitor, since, {})
+
+    def test_new_changes_are_reviewed_once_by_a_stronger_model_of_the_same_provider(self):
+        asked = []
+        self.write_turn(time.time() - 100)
+        with mock.patch.object(local, "ask_program", lambda by, model, *_: asked.append((by, model)) or "Verdict: OK"):
+            self.sweep(time.time() - 1000)
+            review = wait_for(lambda: next((r for r in app.session_reviews("auto-s") if r["state"] == "done"), None), 10)
+            self.sweep(time.time() - 1000)  # As after a restart: it has been looked at.
+        self.assertEqual(asked, [("claude", "fable")])
+        self.assertEqual((review["auto"], review["verdict"]), (True, "pass"))
+        self.assertEqual(len(app.session_reviews("auto-s")), 1)
+
+    def test_a_session_that_is_idle_but_has_not_answered_is_left_until_it_has(self):
+        self.write_turn(time.time() - 100)
+        with mock.patch.object(local, "ask_program", lambda *_: "Verdict: OK"):
+            self.sweep(time.time() - 1000, answered=False)
+            self.assertEqual(app.session_reviews("auto-s"), [])
+            self.sweep(time.time() - 1000)
+            self.assertTrue(wait_for(lambda: [r for r in app.session_reviews("auto-s") if r["state"] == "done"], 10))
+
+    def test_claude_falls_back_to_the_next_model_but_not_after_waiting_too_long(self):
+        asked = []
+
+        def ask(by, model, *_):
+            asked.append(model)
+            raise local.ModelError("no such model" if model else local.TOOK_TOO_LONG)
+
+        with mock.patch.object(local, "ask_program", ask):
+            self.assertRaises(local.ModelError, local.ask_provider, "claude", "", "x", lambda: None)
+        self.assertEqual(asked, ["fable", "opus", ""])
+        asked.clear()
+
+        def slow(by, model, *_):
+            asked.append(model)
+            raise local.ModelError(local.TOOK_TOO_LONG)
+
+        with mock.patch.object(local, "ask_program", slow):
+            self.assertRaises(local.ModelError, local.ask_provider, "claude", "", "x", lambda: None)
+        self.assertEqual(asked, ["fable"])
+
+    def test_a_review_you_ask_for_sees_what_the_session_did_even_with_no_changes(self):
+        self.write_turn(time.time() - 100)
+        session = {"id": "auto-s", "provider": "claude", "status": "busy", "cwd": self.project}
+        monitor = mock.Mock(lock=threading.Lock(), transcripts={"auto-s": mock.Mock(path=self.path, provider="claude")},
+                            cached={"sessions": [session]})
+        sent = []
+        with mock.patch.object(app, "review_work", lambda *a: ("", [], "There are no changes to review.", None, "")), \
+                mock.patch.object(app, "run_reviewer", lambda i, review, command, text: sent.append(text)), \
+                mock.patch.object(app.shutil, "which", lambda name: name):
+            ok, message = app.start_review(monitor, {"id": "auto-s", "reviewer": "claude", "model": "opus", "effort": ""})
+            self.assertTrue(ok, message)
+            self.assertTrue(wait_for(lambda: sent, 10))
+        app.reviews_running.clear()
+        self.assertIn("add a.py", sent[0])
+        self.assertIn("(No changes to show.)", sent[0])
+
+    def test_nothing_from_before_the_app_started_is_reviewed(self):
+        self.write_turn(time.time() - 100)
+        self.sweep(time.time() - 10)
+        self.assertEqual(app.session_reviews("auto-s"), [])
+
+    def test_an_automatic_review_does_not_supersede_one_you_asked_for(self):
+        app.save_review("auto-s", {"id": "mine", "reviewer": "claude", "state": "done", "text": "", "at": 1})
+        app.save_review("auto-s", {"id": "its", "auto": True, "reviewer": "claude", "state": "done", "text": "", "at": 2})
+        mine, its = app.session_reviews("auto-s")
+        self.assertTrue(app.is_latest("auto-s", mine) and app.is_latest("auto-s", its))
 
 
 if __name__ == "__main__":
@@ -8002,6 +8121,10 @@ class CopilotQuestionTests(unittest.TestCase):
 
 class LocalTestRunTests(unittest.TestCase):
     """/tests: after changes the command is run, and failures go back to the model a limited number of times."""
+
+    def setUp(self):
+        app.bullpen_local.save_reviewer("off")  # What is counted here is the model's own tries.
+        self.addCleanup(app.bullpen_local.save_reviewer, "")
 
     def turn(self, results, mode="all"):
         local = app.bullpen_local

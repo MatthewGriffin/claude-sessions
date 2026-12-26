@@ -112,17 +112,26 @@ ask through its MCP server instead of reading many files. It needs [uv](https://
 on first use, parses code on your computer only, writes `graphify-out/` in the project and keeps that out of git.
 Local models have it off until you switch `graphify` on under the session's tools.
 
-## A reviewer for local models
+## Automatic reviews
 
-`/reviewer claude`, `/reviewer copilot` or `/reviewer local` has a second model check every local session's
-work; `/reviewer off` stops. It is asked when the model calls `ask_reviewer`, when the model is stuck (the same error
-again and again, a repeated request, going round in circles), and after it has changed files, before its answer
-stands. A problem found then goes back to the model, at most twice for a message, and five questions in all.
+A second model instance checks a session's work. Unless you choose otherwise it is **another session of the same
+provider**: a Claude session is reviewed by Claude (Fable, else Opus, else your usual model), a Copilot session
+by Copilot's default model, and a local session by its own model with a fresh view. **This is on by default, and Claude
+and Copilot reviews count against your usage.**
 
-It is off until you choose one. Claude and Copilot are sent the conversation and the changed lines, and it counts
-against your usage. `local` asks the session's own model with a fresh view, which sends nothing out but catches less.
-It uses the model already loaded, and llama.cpp keeps the session's cached reading while the review runs, so there is
-no reload. `/reviewer local NAME` can name a model shared by another computer.
+Change it for every session under **Settings**, *Who reviews changes automatically*, or for one session at the top of
+its **Reviews** tab: the same provider, Claude, Copilot, a local model, or off. In a local session `/reviewer` does the
+same, and `/reviewer claude MODEL` names a model. Every automatic review is listed in the **Reviews** tab.
+
+- **Claude and Copilot sessions** are reviewed once they finish and have changed files with their edit tools, while
+  Bullpen is running. The reviewer is sent the request, the answer and the changed lines. Nothing goes back to the
+  session unless you press **Send to this session**.
+- **Local sessions** are checked when the model calls `ask_reviewer`, when the model is stuck (the same error again and
+  again, a repeated request, going round in circles), and after it has changed files, before its answer stands. A
+  problem found then goes back to the model, at most twice for a message, and five questions in all.
+
+A local reviewer of a local session uses the model already loaded, and llama.cpp keeps the session's cached reading
+while the review runs, so there is no reload. `/reviewer local NAME` can name a model shared by another computer.
 The reviewer has no tools: it judges from the record. Changes made by commands, not by the file tools, don't start a
 review on their own.
 
@@ -221,13 +230,15 @@ feedback not yet sent.
 
 **Second opinion:** **Review** on an open session has Claude, Copilot or a local model look over that folder's
 changes, as a pull request would show them: everything committed on the branch since it left the main branch, and
-what isn't committed yet (on the main branch itself, what isn't pushed). You see which files would be sent first. The reviewer also gets the names in the project's top
+what isn't committed yet (on the main branch itself, what isn't pushed). It is also given the session's conversation and
+tool use, including the start of what tools returned, to judge what the model is doing: so a review can be started with
+no files changed, or while the session is still working. You see which files would be sent first. The reviewer also gets the names in the project's top
 folder, how git treats each (tracked, untracked or ignored) and the `.gitignore`, but no other file's contents. In a folder
 that isn't in git, the review covers what that session changed with its edit tools, over the whole session, each file
 compared with how it was before (where that can't be worked out, its edits are listed as made, and it says so). Only
 files inside the session's folder, not hidden ones, are sent; what shell commands changed isn't tracked, and no commands
 can be run on the copy. The **Files changed** tab lists the whole session there too. Claude and Copilot reviews send them off the computer and
-use your allowance; nothing is changed, and nothing runs unless you press it. You pick the model (and Claude's effort
+use your allowance; nothing is changed. Apart from the automatic reviews above, none runs unless you press it. You pick the model (and Claude's effort
 level), or which local model. Reviews are listed in the session's **Reviews** tab, where **Send to this session** passes
 one back for it to work on, after you confirm. Every reviewer reads the
 project itself, and may run only the build and test commands listed in the Review window (remembered per project).

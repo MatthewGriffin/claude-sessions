@@ -1688,8 +1688,11 @@ def save_web(on):
 # ---------------------------------------------------------------- the reviewer
 
 # A second model that looks over a local model's work: when the model asks, when it is stuck, and before changes it
-# made are called done. Off until the user chooses one with /reviewer, as Claude and Copilot are sent the conversation.
+# made are called done. Unless the user chooses otherwise, it is another session of the session's own provider.
 REVIEWERS = {"claude": "Claude", "copilot": "GitHub Copilot", "local": "a local model"}
+REVIEW_CHOICES = ("same", *REVIEWERS, "off")
+STRONG_CLAUDE = ("fable", "opus")  # Tried in turn for Claude unless a model is named, then its usual one.
+TOOK_TOO_LONG = "It took too long."
 REVIEW_ROOM = {"claude": 60_000, "copilot": 20_000}  # Characters of the record sent. A local model's follows its context.
 MAX_CONSULTS = 5  # For one message.
 MAX_FINAL_REVIEWS = 2  # Times a finished answer can be sent back, for one message.
@@ -1704,27 +1707,68 @@ REVIEW_BRIEF = ("You are checking the work of another AI model, a small one that
 ask_program = None  # Set by the app: ask_program(by, model, text, check_stop) asks Claude or Copilot.
 
 
-def reviewer():
-    """{"by", "model"} of the chosen reviewer, or None."""
-    chosen = (read_json(SETTINGS_FILE, {}) or {}).get("reviewer")
-    if not isinstance(chosen, dict) or chosen.get("by") not in REVIEWERS:
-        return None
-    return {"by": chosen["by"], "model": str(chosen.get("model") or "")}
-
-
-def save_reviewer(by, model=""):
+def reviewer_choice(session_id=""):
+    """{"by", "model"} as chosen for this session, or else for every session. "by" may be "same" or "off"."""
     saved = read_json(SETTINGS_FILE, {}) or {}
-    saved.pop("reviewer", None)
-    if by:
-        saved["reviewer"] = {"by": by, "model": model}
+    own = saved.get("session_reviewers")
+    for chosen in ((own.get(session_id) if isinstance(own, dict) else None), saved.get("reviewer")):
+        if isinstance(chosen, dict) and chosen.get("by") in REVIEW_CHOICES:
+            return {"by": chosen["by"], "model": str(chosen.get("model") or "")}
+    return {"by": "same", "model": ""}
+
+
+def reviewer(session_id="", provider="local"):
+    """{"by", "model"} of who reviews this session, or None. "same" is another session of the session's own provider."""
+    chosen = reviewer_choice(session_id)
+    if chosen["by"] == "off":
+        return None
+    return {"by": provider, "model": ""} if chosen["by"] == "same" else chosen
+
+
+def save_reviewer(by, model="", session_id=""):
+    """Choose a session's reviewer, or without one the default for all. "" takes the choice away again."""
+    saved = read_json(SETTINGS_FILE, {}) or {}
+    own = saved.get("session_reviewers")
+    own = own if isinstance(own, dict) else {}
+    if session_id:
+        own.pop(session_id, None)
+        if by:
+            own[session_id] = {"by": by, "model": model}
+        saved["session_reviewers"] = dict(list(own.items())[-500:])
+    else:
+        saved.pop("reviewer", None)
+        if by:
+            saved["reviewer"] = {"by": by, "model": model}
     private_folder(BASE)
     write_json(SETTINGS_FILE, saved)
+
+
+def move_reviewers(changes):
+    """A session given a new id, as by /clear, keeps its choice of reviewer."""
+    for old, new in changes:
+        chosen = ((read_json(SETTINGS_FILE, {}) or {}).get("session_reviewers") or {}).get(old)
+        if chosen:
+            save_reviewer(chosen["by"], chosen["model"], new)
+            save_reviewer("", session_id=old)
 
 
 def reviewer_name(chosen):
     if chosen["by"] == "local":
         return model_label(chosen["model"]) if chosen["model"] else "the same model, looking afresh"
     return REVIEWERS[chosen["by"]] + (f" ({chosen['model']})" if chosen["model"] else "")
+
+
+def ask_provider(by, model, text, check_stop):
+    """Claude's or Copilot's review. With no model named Claude is asked for its most capable one that can be had."""
+    if not ask_program:
+        raise ModelError(f"{REVIEWERS[by]} can't be asked from here.")
+    for strong in STRONG_CLAUDE if by == "claude" and not model else ():
+        try:
+            return ask_program(by, strong, text, check_stop)
+        except ModelError as exc:
+            if str(exc) == TOOK_TOO_LONG:  # Another model would only be waited for as long again.
+                raise
+    return ask_program(by, model, text, check_stop)
 
 
 def changes_made(events):
@@ -4923,7 +4967,7 @@ class Agent:
     def consult(self, latest=""):
         """Ask the reviewer about the work so far. Returns (what to show, verdict: "ok", "problem" or ""), or None if
         there's no reviewer or it has been asked enough. latest: a result not yet in the record."""
-        chosen = reviewer()
+        chosen = reviewer(self.id)
         if not chosen or not self.switched_on("ask_reviewer") or self.consults >= MAX_CONSULTS:
             return None
         self.consults += 1
@@ -4948,9 +4992,7 @@ class Agent:
                 model = chosen["model"] if chosen["model"].startswith(REMOTE) else self.about["model"]
                 answer = self.ask_local(model, text)
             else:
-                if not ask_program:
-                    raise ModelError(f"{REVIEWERS[by]} can't be asked from here.")
-                answer = ask_program(by, chosen["model"], f"{REVIEW_BRIEF}\n\n{text}", self.check_stop)
+                answer = ask_provider(by, chosen["model"], f"{REVIEW_BRIEF}\n\n{text}", self.check_stop)
         except ModelError as exc:
             self.consults = MAX_CONSULTS  # Not again for this message.
             self.consult_failed = True
@@ -4982,7 +5024,7 @@ class Agent:
 
     def reviewed(self, found, why, again=False):
         """Note in the chat what the reviewer said."""
-        chosen = reviewer()
+        chosen = reviewer(self.id)
         append_event(self.id, "reviewer", by=reviewer_name(chosen) if chosen else "", text=found[0], verdict=found[1],
                      why=why, again=again)
 
@@ -5011,7 +5053,7 @@ class Agent:
         own = [t for t in own if self.switched_on(t["function"]["name"])]
         if self.switched_on("compact_output"):
             own.append(OUTPUT_TOOL)
-        if self.switched_on("ask_reviewer") and reviewer():
+        if self.switched_on("ask_reviewer") and reviewer(self.id):
             own.append(REVIEWER_TOOL)
         outside = []
         for name, t in getattr(self, "external", {}).items():
@@ -5720,8 +5762,10 @@ class Agent:
                         done = self.search_output(call["arguments"])
                     elif call["name"] == "ask_reviewer":
                         found = self.consult()
+                        if found:
+                            self.reviewed(found, "asked")
                         done = ({"result": found[0], "failed": self.consult_failed} if found else
-                                {"result": "The reviewer can't be asked again for this message: carry on yourself." if reviewer()
+                                {"result": "The reviewer can't be asked again for this message: carry on yourself." if reviewer(self.id)
                                  else "No reviewer is set.", "failed": True})
                     elif call["name"] == "use_skill":
                         done = use_skill(call["arguments"], page_size(self.context_limit), self.session_skills())
