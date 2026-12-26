@@ -8601,7 +8601,9 @@ bullpen_local.ask_program = ask_reviewer_program
 
 
 def listed_session(monitor, session_id):
-    return next((s for s in (monitor.cached or {}).get("sessions", []) if s.get("id") == session_id), None)
+    # The list is dropped after a change such as a saved setting: it is read again then, not taken to be empty.
+    listed = monitor.cached or monitor.snapshot()
+    return next((s for s in listed.get("sessions", []) if s.get("id") == session_id), None)
 
 
 def takes_any_argument(program):
@@ -8732,11 +8734,19 @@ def shown_reviews(monitor, session_id):
     found = [{**r, "answered": has_answered(session, r["sent"])} if r.get("sent") else r for r in session_reviews(session_id)]
     if session and session.get("provider") == "local":
         found = sorted(found + local_reviews(session_id), key=lambda r: r["at"])
+        agent = bullpen_local.agent_state(session_id) or {}
+        chosen = bullpen_local.reviewer(session_id)
+        if agent.get("state") == "asking the reviewer" and chosen:
+            since = agent.get("reviewingSince") or time.time()
+            found.append({"id": "auto-running", "auto": True, "given": True, "reviewer": "local", "model": "", "effort": "",
+                          "label": bullpen_local.reviewer_name(chosen), "state": "running", "stage": "Reviewing", "text": "",
+                          "at": since, "seconds": max(0, int(time.time() - since))})
     return {"reviews": found, "choice": bullpen_local.reviewer_choice(session_id)["by"]}
 
 
 def run_auto_review(session_id, review, chosen, text):
     by, model = chosen["by"], chosen["model"]
+    note_review(review["id"], "Waiting for a reply")
     try:
         if by == "local":
             if not model:
@@ -8754,8 +8764,11 @@ def run_auto_review(session_id, review, chosen, text):
     except Exception as exc:  # Whatever goes wrong, the review mustn't be left looking as if it's running.
         review.update(state="failed", text=f"It couldn't be done: {exc}")
     review["took"] = max(0, int(time.time() - review["at"]))
+    for key in ("stage", "seconds", "steps"):
+        review.pop(key, None)
     save_review(session_id, review)
     reviews_running.discard(review["id"])
+    review_progress.pop(review["id"], None)
 
 
 def auto_review_sweep(monitor, since, readers):
@@ -14575,6 +14588,8 @@ $('reviewGo').addEventListener('click',async()=>{
 // The Reviews tab: each review of the session open, newest first. Nothing reaches the session unless its button is pressed.
 async function loadReviews(){
  const id=histSession;
+ // The list is only redrawn when a review changes, so how long ago each was is kept up here.
+ for(const a of $('reviewsBox').querySelectorAll('.rvage'))a.textContent=ageText(+a.dataset.at);
  if(!id||Date.now()-reviewsAt<2500&&reviewsSig.startsWith(id))return;
  reviewsAt=Date.now();
  let list,choice;
@@ -14604,9 +14619,11 @@ async function loadReviews(){
   const head=el('summary','',row);
   if(r.verdict)el('span','verdict '+r.verdict,head,r.verdict==='pass'?'\u2713 Pass':'\u2717 Fail');
   el('b','',head,r.auto?'Automatic \u00b7 '+r.label:[REVIEW_BY[r.reviewer],r.reviewer==='local'?r.model.split(/[\\/]/).pop():r.model,r.effort].filter(Boolean).join(' \u00b7 '));
-  el('div','note state',head,(r.state==='running'?'Reviewing\u2026':r.state==='done'?'Finished':'Failed')+(r.took!==undefined?' in '+spanText(r.took):'')+' \u00b7 '+ageText(r.at)+(r.reply?' \u00b7 answers your reply':r.follows?' \u00b7 checks the earlier review':''));
+  const state=el('div','note state',head,(r.state==='running'?'Reviewing\u2026':r.state==='done'?'Finished':'Failed')+(r.took!==undefined?' in '+spanText(r.took):'')+' \u00b7 ');
+  el('span','rvage',state,ageText(r.at)).dataset.at=r.at;
+  if(r.reply||r.follows)state.append(r.reply?' \u00b7 answers your reply':' \u00b7 checks the earlier review');
   if(r.reply){const sent=el('details','',row);el('summary','',sent,'The reply it was sent');formatted(el('div','',sent),r.reply)}
-  if(r.state==='running'||r.steps&&r.steps.length){
+  if(r.state==='running'&&!r.auto||r.steps&&r.steps.length){
    // Open while it runs, to be watched; folded away once there's an answer to read.
    const log=el('details','rvlog',row);log.open=r.state==='running';
    el('summary','',log);el('div','rvsteps',log);showSteps(log,r);
@@ -14617,7 +14634,7 @@ async function loadReviews(){
   if(r.look)el('div','note',row,'Could read a copy of the project'+(r.commands&&r.commands.length?' and run: '+r.commands.join('; '):''));
   // One step at a time: only what comes next is offered.
   const current=r.id===(r.auto?latestAuto:latest);
-  if(r.given){el('div','note',row,'Given to the model as it worked.');return row}
+  if(r.given){if(r.state!=='running')el('div','note',row,'Given to the model as it worked.');return row}
   if(r.state==='done')el('div','note step',row,!current?'Superseded by a newer review.'
    :r.sent?(r.auto?'Sent to the session.':'Sent to the session. Next: send its reply back to the reviewer.'):'Next: send this review to the session.');
   if(r.state==='done'&&current&&!r.sent){
@@ -14664,6 +14681,8 @@ async function loadReviews(){
  lockReviewButtons();
  layoutPreview();
 }
+// An idle session brings no updates of its own, so ages and new reviews are looked for on a timer.
+setInterval(()=>{if(histSession)loadReviews()},3000);
 // A sent review's reply can only go back once the session has finished answering it.
 function showAnswered(r){
  const row=[...$('reviewsBox').children].find(d=>d.dataset.id===r.id);

@@ -4481,7 +4481,8 @@ class Agent:
     def beat(self):
         write_json(os.path.join(self.folder, "agent.json"), {
             "beat": time.time(), "pid": os.getpid(), "started": self.started, "state": self.state,
-            "context": self.context, "contextLimit": self.context_limit, "mode": self.mode, "asking": self.asking, "build": BUILD})
+            "context": self.context, "contextLimit": self.context_limit, "mode": self.mode, "asking": self.asking, "build": BUILD,
+            "reviewingSince": getattr(self, "reviewing_since", 0)})
         lease = os.path.join(LEASES, self.id + ".json")
         if self.wanting_since and not self.about["model"].startswith(REMOTE):  # Another computer loads that one.
             write_json(lease, {"beat": time.time(), "model": self.about["model"], "busy": True, "since": self.wanting_since})
@@ -4985,6 +4986,7 @@ class Agent:
             if latest:
                 said.append(f"The latest result:\n{latest[-3000:]}")
             text = "\n\n".join(said)
+            self.reviewing_since = time.time()
             self.set_state("asking the reviewer")
             if by == "local":
                 # The session's own model, already loaded, unless another computer's was named. Never another file

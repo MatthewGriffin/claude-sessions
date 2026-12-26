@@ -4707,6 +4707,11 @@ class AutoReviewTests(unittest.TestCase):
         self.assertIn("add a.py", sent[0])
         self.assertIn("(No changes to show.)", sent[0])
 
+    def test_a_session_is_still_found_just_after_the_list_is_dropped(self):
+        monitor = mock.Mock(cached=None)
+        monitor.snapshot.return_value = {"sessions": [{"id": "auto-s"}]}
+        self.assertEqual(app.listed_session(monitor, "auto-s"), {"id": "auto-s"})
+
     def test_nothing_from_before_the_app_started_is_reviewed(self):
         self.write_turn(time.time() - 100)
         self.sweep(time.time() - 10)
