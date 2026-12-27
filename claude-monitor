@@ -1995,12 +1995,15 @@ def android_processes():
             args = read_proc(pid, "cmdline").decode(errors="replace").split("\0")
             # Inherited by everything a session starts, and unlike the parent process it
             # survives the emulator being backgrounded and re-parented.
-            starter, starter_pid = b"", None
+            starter, local, starter_pid = b"", b"", None
             for variable in read_proc(pid, "environ").split(b"\0"):
                 if variable.startswith(b"CLAUDE_CODE_SESSION_ID="):
                     starter = variable.split(b"=", 1)[1]
+                elif variable.startswith(b"BULLPEN_SESSION="):  # A local model's command has this one instead.
+                    local = variable.split(b"=", 1)[1]
                 elif variable.startswith(b"CLAUDE_PID=") and variable[11:].isdigit():
                     starter_pid = int(variable[11:])
+            starter = starter or local
             emulators.append({
                 "pid": pid,
                 "exe": exe,
@@ -6305,6 +6308,9 @@ class LocalTranscript:
                 line = clean(bullpen_local.describe_call(call["name"], call["arguments"]))
                 self.pending[call["id"]] = line
                 self.actions.append(line)
+                if call["name"] == "run_command":
+                    with contextlib.suppress(ValueError, TypeError, KeyError):
+                        note_device_use(self.device_uses, json.loads(call["arguments"])["command"], None, event.get("at") or 0)
             self.context = event.get("context") or self.context
             self.context_limit = event.get("contextLimit") or self.context_limit
         elif kind == "tool":
@@ -12978,6 +12984,21 @@ def emulator_problem(command):
     return None
 
 
+def emulator_block(command):
+    """What to say instead of running a command that would crash a headless emulator, or None."""
+    problem = emulator_problem(command)
+    if problem is None:
+        return None
+    named = problem != "default"
+    return EMULATOR_ADVICE.format(
+        using=f"`-gpu {problem}`" if named else "its default renderer",
+        replace=f"Replace the `-gpu {problem}` already in the command.\n" if named else "")
+
+
+if not WINDOWS:  # As with the hook. Local sessions have no hooks, so they ask directly.
+    bullpen_local.command_guard = emulator_block
+
+
 def run_emulator_guard():
     """PreToolUse hook for Bash commands that mention the emulator: blocks a headless launch that would
     crash, with what to run instead. Anything else, or anything unexpected, is left to run as it was."""
@@ -12985,13 +13006,9 @@ def run_emulator_guard():
         payload = json.load(sys.stdin)
         if payload.get("tool_name") != "Bash":
             return 0
-        problem = emulator_problem(str((payload.get("tool_input") or {}).get("command", "")))
-        if problem is None:
+        reason = emulator_block(str((payload.get("tool_input") or {}).get("command", "")))
+        if reason is None:
             return 0
-        named = problem != "default"
-        reason = EMULATOR_ADVICE.format(
-            using=f"`-gpu {problem}`" if named else "its default renderer",
-            replace=f"Replace the `-gpu {problem}` already in the command.\n" if named else "")
         print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
                                                   "permissionDecisionReason": reason}}))
     except (OSError, ValueError, TypeError, AttributeError):

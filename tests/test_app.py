@@ -2417,6 +2417,77 @@ class EmulatorGuardTests(unittest.TestCase):
         self.assertEqual((guards[0]["if"], groups[0]["matcher"]), ("Bash(*emulator*)", "Bash"))
 
 
+class LocalEmulatorLinkTests(unittest.TestCase):
+    """A local session's emulator is linked to it, so its screen shows beside that chat."""
+
+    def test_its_commands_note_the_emulator_they_name(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "events.jsonl")
+            calls = [{"id": "1", "name": "run_command", "arguments": json.dumps({"command": "adb -s emulator-5556 devices"})},
+                     {"id": "2", "name": "run_command", "arguments": "{cut off"}]
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write(json.dumps({"type": "assistant", "at": 50.0, "text": "", "calls": calls}) + "\n")
+            transcript = app.LocalTranscript("s", path)
+            transcript.poll()
+        self.assertEqual(transcript.device_uses, {"emulator-5556": 50.0})
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "emulators are found through /proc")
+    def test_the_session_that_started_it_is_read_from_either_variable(self):
+        for environ, starter in ((b"BULLPEN_SESSION=local", "local"),
+                                 (b"BULLPEN_SESSION=other\0CLAUDE_CODE_SESSION_ID=claude", "claude"),
+                                 (b"CLAUDE_CODE_SESSION_ID=claude\0BULLPEN_SESSION=other", "claude")):
+            files = {"comm": b"qemu-system-x86\n", "cmdline": b"qemu\0-avd\0Phone\0", "environ": environ}
+            with mock.patch.object(app.os, "listdir", return_value=["7"]), \
+                    mock.patch.object(app.os, "readlink", return_value="/sdk/emulator/qemu/x/qemu-system-x86_64"), \
+                    mock.patch.object(app, "read_proc", side_effect=lambda pid, name: files.get(name, b"")), \
+                    mock.patch.object(app, "emulator_port", return_value=5554), \
+                    mock.patch.object(app, "process_start_time", return_value=1.0):
+                emulators, _ = app.android_processes()
+            self.assertEqual(emulators[0]["starter"], starter, environ)
+
+
+class RunawayTests(unittest.TestCase):
+    """Replies that are getting nowhere are told from real ones."""
+
+    def test_commands(self):
+        local = app.bullpen_local
+        note = "# Let me try: maybe the cipher is something else entirely\n"
+        self.assertIn("repeating", local.rambling(note * 8))
+        self.assertIn("comments", local.rambling("".join(f"# {n}\n" for n in range(8))))
+        self.assertIn("comments", local.rambling("".join(f"# {n}\n# more\nls\n" for n in range(8))))
+        self.assertIn("characters", local.rambling("x " * 5000))
+        for fine in ("ls -la", "#!/bin/sh\n# one\nls\n", "cat > a.py <<'EOF'\n" + "# why\n" * 2 + "".join(f"# {n}\n" for n in range(30)) + "EOF\n",
+                     'python3 -c "\n' + "".join(f"# step {n}\n" for n in range(12)) + 'print(1)\n"\n',
+                     "for i in 1 2; do\n  echo $((i << 2))\ndone\n"):
+            self.assertEqual(local.rambling(fine), "", fine)
+
+    def test_a_command_still_arriving_is_read(self):
+        local = app.bullpen_local
+        self.assertEqual(local.command_so_far('{"reason": "r", "command": "echo \\"a\\"\\nls\\'), 'echo "a"\nls')
+        self.assertEqual(local.command_so_far('{"reason": "r", "comm'), "")
+
+    def test_lines_split_between_pieces_are_counted(self):
+        seen = app.bullpen_local.Repeats()
+        line = "the same long line of thinking, over and over again\n"
+        text = line * 8
+        self.assertEqual([seen.feed(text[n:n + 7]) for n in range(0, len(text), 7)].count(True), 1)
+
+    def test_code_that_reuses_a_line_is_not_a_loop(self):
+        line = "    modifier = Modifier.fillMaxWidth().padding(16.dp),\n"
+        code = "".join(f"{line}    Text(text = supplement.name{n}, style = typography.title)\n" for n in range(40))
+        self.assertFalse(app.bullpen_local.Repeats().feed(code))
+        round_and_round = "".join(f"# Let me try another way of doing the same thing, number {n}\n" for n in range(10))
+        self.assertTrue(app.bullpen_local.Repeats().feed(round_and_round * 12))
+
+    @unittest.skipIf(sys.platform == "win32", "the guard is not used on Windows")
+    def test_local_sessions_have_the_emulator_guard(self):
+        guard = app.bullpen_local.command_guard
+        self.assertIn("swangle_indirect", guard("emulator -avd X -no-window -gpu swiftshader_indirect"))
+        self.assertIsNone(guard("emulator -avd X -no-window -gpu host"))
+        self.assertIsNotNone(guard("/sdk/emulator/emulator -avd Medium_Phone -no-window -no-audio -gpu swiftshader_indirect &\n"
+                                   'sleep 3\necho "emulator starting..."'))
+
+
 class SkillTrimmingTests(unittest.TestCase):
     """Skills a CLI session can't use are switched off, and back on when that changes, without touching the user's own."""
 
@@ -3384,6 +3455,25 @@ class LocalSessionTests(ToolHostMixin, unittest.TestCase):
         if os.path.exists(log):
             with open(log) as handle:
                 self.assertNotIn("the tools", handle.read())
+
+    def test_a_command_full_of_comments_is_cut_off_and_asked_for_again(self):
+        events = self.ended_with(self.start("ramble"), "assistant")
+        notes = [e["message"] for e in events if e["type"] == "error"]
+        self.assertEqual(len(notes), 1, events)
+        self.assertIn("comments", notes[0])
+        self.assertNotIn("# thought", json.dumps(events))
+        self.assertEqual(events[-1]["text"], "Done.")
+
+    def test_a_file_that_goes_round_and_round_is_not_written(self):
+        events = self.ended_with(self.start("scribble"), "assistant")
+        self.assertIn("tool request kept repeating", [e["message"] for e in events if e["type"] == "error"][0])
+        self.assertEqual(events[-1]["text"], "Stopped there.")
+        self.assertFalse(os.path.exists(os.path.join(self.project, "scribble.txt")))
+
+    def test_a_model_that_goes_on_rambling_is_stopped(self):
+        events = self.ended_with(self.start("ramble on"), "error", 3)
+        self.assertIn("three times running", events[-1]["message"])
+        self.assertFalse([e for e in events if e["type"] == "tool"])
 
     def test_running_out_again_summarises_the_conversation_first(self):
         with mock.patch.dict(os.environ, {"CLAUDE_SESSIONS_CROWDED_WAIT": "0.1"}):

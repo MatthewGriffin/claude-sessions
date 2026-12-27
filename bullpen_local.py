@@ -19,6 +19,7 @@ The user can also switch on, for a session, tools from bullpen_tools.py: other s
 extensions.
 """
 import base64
+import collections
 import contextlib
 import difflib
 import glob
@@ -3081,8 +3082,10 @@ EDIT_TOOLS = [
 EDIT_TOOLS[1]["function"]["parameters"]["properties"]["edits"]["items"] = {
     "type": "object", "properties": {"old_text": {"type": "string"}, "new_text": {"type": "string"}},
     "required": ["old_text", "new_text"], "additionalProperties": False}
-COMMAND_TOOL = tool("run_command", "Run a command in the project folder and get its output.", ["command"],
-                    command=("string", "The command line"))
+COMMAND_TOOL = tool("run_command", "Run a command in the project folder and get its output. Give only the command: think "
+                    "before calling, not inside it, with no comments or reasoning in the command line, and say why in "
+                    "reason, in one sentence. A long script goes in a file with write_file first.", ["command"],
+                    command=("string", "The command line, and nothing else"))
 ACTION_TOOLS = [*EDIT_TOOLS, COMMAND_TOOL]
 WEB_TOOL = tool("fetch_url", "Open a web page and read its text.", ["url"], url=("string", "Whole address, starting https://"),
                 start=("integer", "Character to start at, to read on through a long page"))
@@ -4441,12 +4444,110 @@ class ModelError(Exception):
     pass
 
 
+class Runaway(ModelError):
+    """A reply cut off while being written, because it was getting nowhere. Nothing in it is run or kept."""
+
+
+# What cuts a reply off as it streams: one long line written this often, a command this long, a command with this many
+# comment lines running, or one more than half comments once it has this many lines.
+LINE_CHARS, LINE_TIMES = 40, 8
+LINE_WINDOW = 120  # The long lines looked back over. Real work has mostly different ones, however often one recurs.
+RUNAWAY_COMMAND_CHARS = 8000
+COMMENT_RUN, COMMENT_SHARE_LINES = 8, 20
+HEREDOC = re.compile(r"""(?<!<)<<-?(?!<)[ \t]*\\?["']?([A-Za-z_]\w*)""")
+QUOTING = re.compile(r"""\\.|"|'|(?<=\s)#.*""")  # What decides whether a line ends inside quotes.
+COMMAND_START = re.compile(r'"command"\s*:\s*"((?:[^"\\]|\\.)*)', re.S)
+
+
+class Repeats:
+    """Counts the long lines of one stream of text, fed a piece at a time."""
+
+    def __init__(self):
+        self.rest, self.lines, self.seen = "", collections.deque(), collections.Counter()
+
+    def feed(self, piece):
+        """True once a line has come LINE_TIMES times among the last long lines, and most of those are repeats."""
+        *lines, self.rest = (self.rest + piece).split("\n")
+        for line in lines:
+            line = line.strip()
+            if len(line) >= LINE_CHARS:
+                self.lines.append(line)
+                self.seen[line] += 1
+                if len(self.lines) > LINE_WINDOW:
+                    old = self.lines.popleft()
+                    self.seen[old] -= 1
+                    if not self.seen[old]:
+                        del self.seen[old]
+                if self.seen[line] >= LINE_TIMES and len(self.seen) * 2 < len(self.lines):
+                    return True
+        return False
+
+
+class JsonRepeats(Repeats):
+    """The same for a tool request as it arrives: JSON, where a new line is written as a backslash and an n."""
+
+    held = ""
+
+    def feed(self, piece):
+        text = self.held + piece
+        cut = len(text) - (len(text) - len(text.rstrip("\\"))) % 2  # Half an escape waits for the rest.
+        self.held = text[cut:]
+        return super().feed(re.sub(r"\\(.)", lambda m: "\n" if m[1] == "n" else m[1], text[:cut]))
+
+
+def command_so_far(arguments):
+    """The command in a run_command request that may still be arriving."""
+    found = COMMAND_START.search(arguments)
+    if not found:
+        return ""
+    with contextlib.suppress(ValueError):
+        return json.loads('"' + re.sub(r"\\u[0-9a-fA-F]{0,3}$", "", found[1]) + '"', strict=False)
+    return ""
+
+
+def rambling(command):
+    """Why a command, whole or part written, is no longer one, or "". Lines in a here-document or a quoted script are
+    that file's or program's, so their comments don't count."""
+    if len(command) > RUNAWAY_COMMAND_CHARS:
+        return f"a command ran past {RUNAWAY_COMMAND_CHARS} characters"
+    if Repeats().feed(command):
+        return "a command kept repeating one line"
+    until, quote, run, comments, total = "", "", 0, 0, 0
+    for line in command.split("\n")[:-1]:  # The last may not be finished.
+        line = line.strip()
+        if until:
+            until = "" if line == until else until
+            continue
+        if not line:
+            continue
+        if not quote and line.startswith("#") and not line.startswith("#!"):
+            run, comments, total = run + 1, comments + 1, total + 1
+        else:
+            inside = quote
+            for token in (found[0] for found in QUOTING.finditer(line)):
+                if not quote and token in ("'", '"'):
+                    quote = token
+                elif quote == token or quote == "'" and token == "\\'":  # Nothing is escaped in single quotes.
+                    quote = ""
+            if inside:
+                continue
+            run, total = 0, total + 1
+            opened = HEREDOC.search(line)
+            until = opened[1] if opened else ""
+        if run >= COMMENT_RUN or total >= COMMENT_SHARE_LINES and comments * 2 > total:
+            return "a command was being filled with comments instead of a command"
+    return ""
+
+
 class Lost(ModelError):
     """Another computer's reply never arrived, or stopped arriving. cut: it had started."""
 
     def __init__(self, message, host, cut):
         super().__init__(message)
         self.host, self.cut = host, cut
+
+
+command_guard = None  # Set by claude-monitor: why a command mustn't run on this computer, or None.
 
 
 class Agent:
@@ -4839,6 +4940,10 @@ class Agent:
                     raise crowded()
                 raise refusal(response.status, problem, away)
             done, replying, started = False, False, True
+            # Only replies of the conversation itself are watched, not notes, names or summaries.
+            watch = (Repeats(), Repeats()) if shown_live and limits is None else None
+            checked = {}  # Tool request -> how long it was when last looked at.
+            asked_lines = collections.defaultdict(JsonRepeats)  # Tool request -> its lines.
             for line in iter(response.readline, b""):
                 self.check_stop()
                 if line.startswith(b"error:"):  # How some of llama.cpp's versions report a failure part way.
@@ -4885,6 +4990,18 @@ class Agent:
                         function = part.get("function") or {}
                         call["name"] += function.get("name") or ""
                         call["arguments"] += function.get("arguments") or ""
+                        index = part.get("index", 0)
+                        if watch and call["name"] != "run_command" and asked_lines[index].feed(function.get("arguments") or ""):
+                            raise Runaway("a tool request kept repeating one line")
+                        if watch and call["name"] == "run_command":
+                            if len(call["arguments"]) - checked.get(index, 0) >= 200:
+                                checked[index] = len(call["arguments"])
+                                why_cut = rambling(command_so_far(call["arguments"]))
+                                if why_cut:
+                                    raise Runaway(why_cut)
+                    if watch and any(seen.feed(delta.get(key) or "") for seen, key in
+                                     zip(watch, ("reasoning_content", "content"))):
+                        raise Runaway("the reply kept repeating one line")
                 if (shown_live or self.doing) and time.time() - shown > 0.5:
                     view = live_view(reading, thought, text, calls) if shown_live else summary_view(reading, thought, text)
                     if view:
@@ -5323,6 +5440,12 @@ class Agent:
                     return {"result": "There's no command to run.", "failed": True}
                 if len(command) > 4000:
                     return {"result": "That command is too long to show for approval. Put it in a script file.", "failed": True}
+                if command_guard and not isinstance(files, RemoteFiles):
+                    blocked = None
+                    with contextlib.suppress(Exception):  # A check that can't read a command must not stop it.
+                        blocked = command_guard(command)
+                    if blocked:
+                        return {"result": blocked, "failed": True}
                 note = ""
                 if self.mode != "all":
                     every, offers = command_offers(command, trusted_commands(self.id))
@@ -5573,6 +5696,7 @@ class Agent:
         said, got = {}, {}  # A remark before a call, and a result -> how often it has come since a file last changed.
         circled = False
         looked = 0  # Rounds of tools since a Fresh start, while self.carrying.
+        ran_away, runaway = 0, ""  # Replies cut off in a row, and why the last one was.
         emptied = False  # Whether the last reply held nothing, so it's being asked once more.
         untested, changed_tests, test_runs = False, set(), 0
         most = rounds = tool_rounds()
@@ -5633,8 +5757,22 @@ class Agent:
                     if emptied:
                         messages.append({"role": "user", "content": "(Note from Bullpen: your last reply held no answer and no tool "
                                          "request. Either call a tool now, outside your thinking, or give your answer.)"})
+                    if runaway:
+                        messages.append({"role": "user", "content": f"(Note from Bullpen: your last reply was cut off and nothing "
+                                         f"in it was run, because {runaway}. " +
+                                         ("Your tools are off for this reply. Tell the user briefly where you are stuck.)"
+                                          if ran_away >= 2 else
+                                          "Don't write it again. Think briefly, then send only a short command with its "
+                                          "reason, or answer the user.)")})
                     stuck = circled or repeats >= MAX_REPEATS
-                    if stuck or self.carrying and looked >= CARRY_STOP_ROUNDS:
+                    if ran_away >= 2:
+                        self.note_context(messages, True, memory, skill_names)
+                        text, calls, usage = self.ask(messages)
+                        if calls and not text:
+                            text, _, usage = self.ask(messages, tools=False)
+                        calls = []
+                        text = text or "I kept getting stuck writing the same thing, and couldn't finish."
+                    elif stuck or self.carrying and looked >= CARRY_STOP_ROUNDS:
                         messages.append({"role": "user", "content": "(Note from Bullpen: you kept repeating a request that had been "
                                          "refused, or kept meeting the same error, so your tools are off for this reply and any request for one is ignored. "
                                          "Say what you found, what didn't work, and what the user could do.)" if stuck and not circled else
@@ -5654,6 +5792,16 @@ class Agent:
                     else:
                         self.note_context(messages, True, memory, skill_names)
                         text, calls, usage = self.ask(messages)
+                except Runaway as cut:
+                    self.partial = []  # The junk stays out of the chat, so the model can't copy it.
+                    remove(os.path.join(self.folder, "live.json"))
+                    ran_away, runaway = ran_away + 1, str(cut)
+                    if ran_away > 2:
+                        raise ModelError(f"The model's reply was cut off three times running ({runaway}), so it was stopped. "
+                                         "A new chat, or a narrower request, may help.")
+                    append_event(self.id, "error", message=f"Cut the reply off: {runaway}. Nothing in it was run. Asking again.")
+                    rounds = max(rounds, round_number + 1)
+                    continue
                 except Full as full:
                     if full.crowded:
                         squeezed += 1
@@ -5689,6 +5837,7 @@ class Agent:
                     continue
                 self.partial = []
                 squeezed = 0
+                ran_away, runaway = 0, ""
                 self.context = int(usage.get("prompt_tokens", 0)) + int(usage.get("completion_tokens", 0)) or self.context
                 remove(os.path.join(self.folder, "live.json"))
                 self.measured(prompt=int(usage.get("prompt_tokens", 0)), reply=int(usage.get("completion_tokens", 0)))

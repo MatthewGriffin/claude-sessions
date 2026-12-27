@@ -81,6 +81,26 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             self.send({"content": "notes taken"})
             return self.finish("stop")
+        if any(m.get("content") in ("ramble", "ramble on") for m in request["messages"]):
+            always = any(m.get("content") == "ramble on" for m in request["messages"])
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            if asked.startswith("(Note from Bullpen: your last reply was cut off") and not always:
+                return self.call("read_file", {"path": "settings.py"})
+            if last["role"] == "tool":
+                self.send({"content": "Done."})
+                return self.finish("stop")
+            return self.call_in_pieces("run_command", {"command": "".join(f"# thought {n}\n" for n in range(60))})
+        if any(m.get("content") == "scribble" for m in request["messages"]):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            if asked.startswith("(Note from Bullpen: your last reply was cut off"):
+                self.send({"content": "Stopped there."})
+                return self.finish("stop")
+            return self.call_in_pieces("write_file", {"path": "scribble.txt",
+                                                      "content": "the same long line of a file, over and over again\n" * 40})
         if asked == "full" or asked.endswith("working on:\nfull") or (asked == "long"):
             return self.refuse(400, '{"error":"the request exceeds the available context size"}')
         self.send_response(200)
@@ -166,6 +186,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
         piece = {"choices": [{"delta": delta, "finish_reason": finish}]}
         self.wfile.write(f"data: {json.dumps(piece)}\n\n".encode())
         self.wfile.flush()
+
+    def call_in_pieces(self, name, args):
+        text = json.dumps(args)
+        self.send({"tool_calls": [{"index": 0, "id": f"c{time.time_ns()}", "function": {"name": name, "arguments": ""}}]})
+        try:
+            for start in range(0, len(text), 50):
+                self.send({"tool_calls": [{"index": 0, "function": {"arguments": text[start:start + 50]}}]})
+            self.finish("tool_calls")
+        except OSError:
+            pass  # Cut off by the other end.
 
     def call(self, name, args):
         text = json.dumps(args)

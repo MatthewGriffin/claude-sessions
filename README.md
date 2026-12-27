@@ -401,6 +401,11 @@ steps. If there's no room left to ask, Bullpen summarises a shortened copy inste
   report success), the model is told after 3, and loses its tools after 5. Changing a file starts the count again.
 - **Loops:** a model that goes on repeating a request after being refused three times loses its tools for that reply,
   and has to answer with what it has.
+- **Runaway replies:** a reply is cut off while it is still being written if it goes round the same long lines (one of them 8 times, and most of the recent ones repeats), or a command
+  turns into comments (8 lines running, or more than half once it has 20) or passes 8,000 characters. Nothing in it is
+  run or kept. The model is told why and asked again; after two in a row its tools are off, and a third ends the reply.
+- **Emulator:** a local session's command that would start a headless emulator with a renderer that crashes is blocked,
+  with what to run instead, as for Claude Code. Its emulator shows beside its chat.
 - **Watching for changes:** making the same check again isn't a loop if the model says it is waiting (Bullpen then
   pauses 10 seconds before the next check, and longer each time, up to a minute), or if the command sleeps for 5 seconds
   or more (`sleep 30`). A command that is only slow, or whose output had been changing, is refused after giving the same
