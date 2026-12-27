@@ -4278,7 +4278,7 @@ class LongOutputTests(unittest.TestCase):
         session = "trim-test"
         self.addCleanup(shutil.rmtree, local.session_dir(session), True)
         local.private_folder(local.session_dir(session))
-        for n in range(7):
+        for n in range(8):
             name = "ask_user" if n == 0 else "read_file"
             local.append_event(session, "assistant", text="", calls=[{"id": f"c{n}", "name": name, "arguments": "{}"}])
             local.append_event(session, "tool", id=f"c{n}", name=name, result=f"file number {n}\n" + "x" * 3000)
@@ -4286,10 +4286,26 @@ class LongOutputTests(unittest.TestCase):
         agent.__dict__.update(id=session, about={}, context_limit=4000)
         self.assertTrue(agent.clear_old_results())
         results = [m["content"] for m in local.conversation(local.read_events(local.events_path(session))) if m["role"] == "tool"]
-        self.assertEqual([len(r) > 3000 for r in results], [True, False, False, True, True, True, True])
+        self.assertEqual([len(r) > 3000 for r in results], [True, False, False, False, True, True, True, True])
         self.assertIn("output=1", results[1])
         self.assertIn("file number 1", tools.search_output(session, output=1, line=1))
         self.assertFalse(agent.clear_old_results())  # Nothing more worth clearing.
+        trim = [e for e in local.read_events(local.events_path(session)) if e["type"] == "trim"][-1]
+        self.assertGreaterEqual(trim["share"], 33)
+        self.assertGreater(trim["saved"], 1000)
+
+    def test_clearing_that_would_free_only_a_small_part_is_not_worth_reading_it_all_again(self):
+        local = app.bullpen_local
+        session = "trim-small"
+        self.addCleanup(shutil.rmtree, local.session_dir(session), True)
+        local.private_folder(local.session_dir(session))
+        for n in range(8):
+            local.append_event(session, "assistant", text="", calls=[{"id": f"c{n}", "name": "read_file", "arguments": "{}"}])
+            local.append_event(session, "tool", id=f"c{n}", name="read_file", result="x" * 3000)
+        agent = local.Agent.__new__(local.Agent)
+        agent.__dict__.update(id=session, about={}, context_limit=4000)
+        self.assertFalse(agent.clear_old_results(overhead=60_000))  # Four of them: 12,000 characters of 84,000.
+        self.assertNotIn("trim", [e["type"] for e in local.read_events(local.events_path(session))])
 
     def test_clearing_is_left_alone_when_it_would_gain_little_or_is_off(self):
         local = app.bullpen_local

@@ -6411,7 +6411,9 @@ class LocalHistoryReader(HistoryReader):
                 f"Reviewer: {event.get('by', '')}\n\n{event.get('text', '')}{then}", HISTORY_TEXT)})
         elif kind == "trim":
             count = len(event.get("results") or {})
-            self._add_note(f"Cleared {count} old tool result{'' if count == 1 else 's'} from the context, to save room. "
+            saved = event.get("saved")  # Not in records from before it was counted.
+            freed = f", freeing about {saved:,} tokens ({event.get('share', 0)}% of what was in use)" if saved else ", to save room"
+            self._add_note(f"Cleared {count} old tool result{'' if count == 1 else 's'} from the context{freed}. "
                            "The model can still look them up.")
         elif kind == "empty":
             if str(event.get("thinking", "")).strip():

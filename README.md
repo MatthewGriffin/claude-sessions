@@ -90,7 +90,8 @@ its code is used. Switch it off per session with **compact_output** under **Bull
   which leaves sessions Bullpen doesn't know alone.
 - **Local models:** command and MCP results over about 6,000 characters are stored the same way. When a session's
   context is about three quarters full, older tool results of every kind, file reads too, are cleared to a pointer
-  the model can follow, keeping the latest four. The chat is summarised only if that wouldn't free enough.
+  the model can follow, keeping the latest four. As that makes the model read the whole conversation again, it is only
+  done when it frees at least a third of what's in use (the chat says how much); otherwise the chat is summarised.
 - **Left whole when they arrive:** files the model reads. So are Claude Code's failed commands, which its hooks can't replace, and
   commands run in another computer's folder.
 

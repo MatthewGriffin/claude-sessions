@@ -4267,7 +4267,7 @@ def pictures_seen(events):
 
 KEPT_RESULTS = 4  # The latest tool results, which are never cleared.
 CLEARED_OVER = 600  # Characters: a shorter result isn't worth a pointer to it.
-CLEARED_SHARE = 0.1  # Of the context. Less to gain than this isn't worth reading the whole conversation again for.
+CLEARED_SHARE = 1 / 3  # Of what's in use. Less to gain than this isn't worth reading the whole conversation again for.
 SAVED_AS = re.compile(r"saved as output (\d+)\b")
 
 
@@ -5030,14 +5030,18 @@ class Agent:
         append_event(self.id, "reviewer", by=reviewer_name(chosen) if chosen else "", text=found[0], verdict=found[1],
                      why=why, again=again)
 
-    def clear_old_results(self):
+    def clear_old_results(self, overhead=0):
         """Make room without summarising: store old tool results and leave pointers. Returns whether it was worth doing."""
         if not self.switched_on("compact_output"):
             return False
-        found = old_results(conversation(read_events(events_path(self.id)), working=True))
-        if sum(len(text) for _, _, text in found) < self.context_limit * 4 * CLEARED_SHARE:  # About four characters a token.
-            return False
+        messages = conversation(read_events(events_path(self.id)), working=True)
+        found = old_results(messages)
         cleared = {}
+        # overhead: characters sent besides the conversation, the instructions and the tools.
+        total = overhead + sum(len(str(m.get("content") or "")) + sum(len(c["function"]["arguments"]) for c in
+                                                                      m.get("tool_calls") or []) for m in messages)
+        if sum(len(text) for _, _, text in found) < total * CLEARED_SHARE:  # Before storing any of them.
+            return False
         try:
             for call_id, name, text in found:
                 saved = SAVED_AS.search(text[:600])  # Already stored whole, when it arrived shortened.
@@ -5045,7 +5049,12 @@ class Agent:
                 cleared[call_id] = cleared_note(name, text, number)
         except (OSError, sqlite3.Error, ValueError):
             return False
-        append_event(self.id, "trim", results=cleared)
+        share = sum(len(text) - len(cleared[call_id]) for call_id, _, text in found) / max(1, total)
+        if share < CLEARED_SHARE:
+            return False
+        # The model's own count of what's in use, or about four characters a token before there is one.
+        used = getattr(self, "context", 0) or total // 4
+        append_event(self.id, "trim", results=cleared, saved=round(used * share), share=round(share * 100))
         return True
 
     def offered(self):
@@ -5602,7 +5611,7 @@ class Agent:
                         # Pictures go first: what the model took from them is in its replies.
                         append_event(self.id, "unpicture")
                         self.context = 0
-                    elif self.clear_old_results():
+                    elif self.clear_old_results(len(system["content"]) + len(json.dumps(self.offered()))):
                         self.context = 0
                         asked.clear()  # What was cleared may reasonably be asked for again.
                         said.clear()
