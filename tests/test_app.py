@@ -7287,6 +7287,40 @@ class AppLifetimeTests(unittest.TestCase):
         self.assertIsNone(app.active_tray)
 
 
+class DefaultBrowserTests(unittest.TestCase):
+    """Without a Chromium browser the page opens in the system's own."""
+
+    def test_the_page_is_opened_in_the_default_browser_with_nothing_to_wait_for(self):
+        with mock.patch.object(app.webbrowser, "open", return_value=True) as opened:
+            self.assertEqual(app.open_app_window(app.DEFAULT_BROWSER, "http://127.0.0.1:1/?t=a"), 0)
+            self.assertIsNone(app.attach_window(app.DEFAULT_BROWSER, "http://127.0.0.1:1/?t=b"))
+        self.assertEqual(opened.call_count, 2)
+        with mock.patch.object(app, "attached_browser_pid", None):
+            self.assertEqual(app.wait_for_window(), 0)
+
+    @unittest.skipIf(WINDOWS, "looks for browsers on PATH")
+    def test_it_is_used_when_no_chromium_browser_is_found(self):
+        with mock.patch.object(app.shutil, "which", lambda name: None):
+            self.assertEqual(app.app_browser(), app.DEFAULT_BROWSER)
+
+
+@unittest.skipIf(WINDOWS, "Linux graphics drivers")
+class NouveauTests(unittest.TestCase):
+    def cards(self, *drivers):
+        drm = tempfile.mkdtemp(dir=CONFIG)
+        for n, driver in enumerate(drivers):
+            os.makedirs(os.path.join(drm, "drivers", driver), exist_ok=True)
+            os.makedirs(os.path.join(drm, f"card{n}", "device"))
+            os.symlink(os.path.join(drm, "drivers", driver), os.path.join(drm, f"card{n}", "device", "driver"))
+        os.makedirs(os.path.join(drm, "card0-DP-1"), exist_ok=True)
+        return drm
+
+    def test_the_window_does_without_the_gpu_only_when_nouveau_is_all_there_is(self):
+        for drivers, found in ((("nouveau",), True), (("nouveau", "nouveau"), True), (("i915", "nouveau"), False),
+                               (("amdgpu",), False), ((), False)):
+            self.assertEqual(app.only_nouveau(self.cards(*drivers)), found, drivers)
+
+
 class PreviousSessionPagingTests(unittest.TestCase):
     """Every earlier Copilot session is listed, and the page shows them ten at a time."""
 

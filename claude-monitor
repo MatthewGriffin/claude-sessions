@@ -17867,8 +17867,12 @@ poll();
 PAGE = PAGE.replace("/*PRINT_SUMMARY*/", PRINT_TEXT_JS, 1)
 
 
+DEFAULT_BROWSER = ([], "")  # No command and no profile: the page opens in the system's own browser, as a tab.
+
+
 def app_browser():
-    """Command and profile folder for a Chromium-family browser, or None if there isn't one."""
+    """Command and profile folder for a Chromium-family browser, which can show the app in a window of its own, or
+    DEFAULT_BROWSER if there isn't one."""
     if WINDOWS:
         roots = [os.environ.get(v) for v in ("PROGRAMFILES(X86)", "PROGRAMFILES", "LOCALAPPDATA")]
         for relative in (r"Microsoft\Edge\Application\msedge.exe", r"Google\Chrome\Application\chrome.exe",
@@ -17877,7 +17881,7 @@ def app_browser():
                 if os.path.isfile(os.path.join(root, relative)):
                     return [os.path.join(root, relative)], os.path.join(MONITOR_DIR, "app-profile")
         found = shutil.which("msedge") or shutil.which("chrome")
-        return ([found], os.path.join(MONITOR_DIR, "app-profile")) if found else None
+        return ([found], os.path.join(MONITOR_DIR, "app-profile")) if found else DEFAULT_BROWSER
     for name in ("chromium-browser", "chromium", "google-chrome-stable", "google-chrome", "brave-browser"):
         if shutil.which(name):
             return [name], os.path.join(MONITOR_DIR, "app-profile")
@@ -17885,7 +17889,7 @@ def app_browser():
     if shutil.which("flatpak") and subprocess.run(["flatpak", "info", flatpak], capture_output=True).returncode == 0:
         # A sandboxed browser can only write inside its own data folder.
         return ["flatpak", "run", flatpak], os.path.expanduser(f"~/.var/app/{flatpak}/data/claude-sessions-profile")
-    return None
+    return DEFAULT_BROWSER
 
 
 KWIN_RULE_ID = "b0117e9e-0000-0000-0000-000000000001"
@@ -17922,19 +17926,45 @@ def ensure_kde_window_rule():
         pass
 
 
+def only_nouveau(drm="/sys/class/drm"):
+    """Whether every graphics card is driven by nouveau. A Chromium window on it can draw once and then ignore clicks
+    and resizing (seen on a Quadro K2000 under KDE Wayland), and works with GPU acceleration off."""
+    drivers = set()
+    with contextlib.suppress(OSError):
+        for name in os.listdir(drm):
+            if re.fullmatch(r"card\d+", name):  # Not card0-DP-1 and the like, which are its sockets.
+                drivers.add(os.path.basename(os.path.realpath(os.path.join(drm, name, "device", "driver"))))
+    return drivers == {"nouveau"}
+
+
 def start_app_window(browser, url):
+    """The window's process, or None where the default browser was asked to show the page."""
     command, profile = browser
+    if not command:
+        if not webbrowser.open(url):
+            desktop_notify("Bullpen can't open", "No web browser could be started.", True)
+            print(f"Bullpen: open {url}", file=sys.stderr, flush=True)
+        return None
     if command[:1] == ["flatpak"]:
         ensure_kde_window_rule()
     return subprocess.Popen(command + [
         f"--app={url}", f"--user-data-dir={profile}", f"--class={APP_CLASS}",
         "--no-first-run", "--no-default-browser-check", "--password-store=basic",
+        *(["--disable-gpu"] if not WINDOWS and only_nouveau() else []),
     ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 def open_app_window(browser, url):
-    """Open the app window and block until it closes. Returns the browser's exit code."""
-    return start_app_window(browser, url).wait()
+    """Open the app window and block until it closes. Returns the browser's exit code. A tab in the default browser
+    isn't waited for."""
+    window = start_app_window(browser, url)
+    return window.wait() if window else 0
+
+
+def attach_window(browser, url):
+    """Open the app window and give its process id, if it has a process of its own."""
+    window = start_app_window(browser, url)
+    return window.pid if window else None
 
 
 TRAY_TITLE = APP_NAME
@@ -18362,6 +18392,8 @@ def stop_tray():
 
 def wait_for_window():
     """Block until the app window closes. After a restart it's still this process's child, by id."""
+    if not attached_browser_pid:
+        return 0  # A tab in the default browser: there is only the page's calls to go by.
     if WINDOWS:
         # After a restart the window isn't this process's child, so wait on it by its id.
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -18409,13 +18441,7 @@ def wait_while_page_open(handover=None, idle=None):
 
 
 def run_app(monitor, port, browser_pid=None, fixed_port=False, background=False):
-    browser = app_browser()
-    if not browser:
-        desktop_notify("Bullpen can't open", "It needs Chromium, Chrome or Brave installed.", True)
-        if WINDOWS:
-            message_box("Bullpen", "It needs Microsoft Edge, Chrome or Brave installed.")
-        return 1
-    return run_web(monitor, port, False, browser, browser_pid, fixed_port, background)
+    return run_web(monitor, port, False, app_browser(), browser_pid, fixed_port, background)
 
 
 class WebServer(http.server.ThreadingHTTPServer):
@@ -18823,7 +18849,8 @@ def run_web(monitor, port, open_browser, app_browser_command=None, browser_pid=N
     if app_browser_command:
         threading.Thread(target=server.serve_forever, daemon=True).start()
         # Started at sign-in, there's no window until it's asked for from the icon or the applications menu.
-        attached_browser_pid = browser_pid or (None if background else start_app_window(app_browser_command, app_url).pid)
+        opened = not browser_pid and not background
+        attached_browser_pid = attach_window(app_browser_command, app_url) if opened else browser_pid
         quit_chosen = threading.Event()
 
         def open_window():
@@ -18846,9 +18873,9 @@ def run_web(monitor, port, open_browser, app_browser_command=None, browser_pid=N
             active_tray = Tray(tray_status, releases.offer, open_window, quit_chosen.set, restart_server)
             if not active_tray.start():
                 active_tray = None  # No notification area to put it in: the window is the app, as before.
-        if not active_tray and not attached_browser_pid:
+        if not active_tray and not attached_browser_pid and not opened:
             # Nowhere to put an icon, so a window it is: without either there'd be no way to reach it or to quit.
-            attached_browser_pid = start_app_window(app_browser_command, app_url).pid
+            attached_browser_pid = attach_window(app_browser_command, app_url)
         if active_tray:
             # With an icon to open it again and to quit from, closing the window doesn't end the app. It carries on in the
             # background, delivering queued messages, until Quit is chosen.
@@ -18859,7 +18886,10 @@ def run_web(monitor, port, open_browser, app_browser_command=None, browser_pid=N
             server.server_close()
             return 0
         code = wait_for_window()
-        wait_while_page_open()
+        if attached_browser_pid:
+            wait_while_page_open()
+        else:  # A tab, which may be slow to open: the app ends once its page has stopped calling.
+            wait_while_page_open(WINDOW_IDLE_SECONDS)
         server.shutdown()
         return code
     print(f"Bullpen: {url}   (Ctrl+C to stop)", flush=True)
@@ -19808,7 +19838,8 @@ def main():
             threading.Thread(target=move_to_folder_build, daemon=True).start()
     if args.app:
         refresh_autostart()
-        return run_app(monitor, args.port or APP_PORT, args.browser_pid, args.port is not None, args.background)
+        return run_app(monitor, args.port or APP_PORT, args.browser_pid, args.port is not None,
+                       args.background or args.no_open)  # --no-open is how a restart asks for no new window.
     if args.web:
         return run_web(monitor, args.port or WEB_PORT, not args.no_open, fixed_port=args.port is not None)
     if args.once or not sys.stdout.isatty():

@@ -10,7 +10,7 @@ repository keep the old names (`claude-monitor`, `claude-sessions-windows-<versi
 already installed can keep updating themselves.
 
 It's a Python app (`claude-monitor`, with local model sessions in `bullpen_local.py` and MCP servers, skills and
-extensions in `bullpen_tools.py`; the Linux release is all three in one file) that serves its page on `127.0.0.1` and opens it in a Chromium-family browser's app window.
+extensions in `bullpen_tools.py`; the Linux release is all three in one file) that serves its page on `127.0.0.1` and opens it in a Chromium-family browser's app window, or else in your default browser.
 It can also run [sessions with a model on your own computer](#local-model-sessions), which need no other
 AI program or account.
 
@@ -18,7 +18,10 @@ AI program or account.
 
 ### Linux
 
-Needs Python 3.10 or newer and Chromium, Chrome or Brave. Claude Code sessions also need Claude Code (`claude`)
+Needs Python 3.10 or newer and a web browser. With Chromium, Chrome or Brave it has a window of its own; otherwise it
+opens as a tab in your default browser, and you quit from the tray icon (with no tray, it ends a few minutes after the
+tab is closed). On a computer whose only graphics driver is `nouveau`, the window is started with GPU acceleration
+off, as it can otherwise stop responding. Claude Code sessions also need Claude Code (`claude`)
 and `tmux`.
 
 ```sh
@@ -43,7 +46,7 @@ about it the first time a preview is linked to its session.
 
 ### Windows
 
-Needs Microsoft Edge, Chrome or Brave. Claude Code sessions also need Claude Code's native install (`claude.exe`).
+Needs a web browser: Microsoft Edge (part of Windows), Chrome or Brave gives it a window of its own. Claude Code sessions also need Claude Code's native install (`claude.exe`).
 
 Download `claude-sessions-windows-<version>.exe` from the [latest release](https://github.com/MatthewGriffin/claude-sessions/releases/latest)
 and open it. It runs from where it is, adds **Bullpen** to the Start menu, sets up Claude Code's
