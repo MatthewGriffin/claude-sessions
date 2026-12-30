@@ -3203,30 +3203,77 @@ def command_parts(command):
 TRUSTED_DIR = os.path.join(BASE, "trusted-commands")  # One file for each session of any program, so all share the same.
 
 
+ALWAYS_FILE = os.path.join(BASE, "always-allowed.json")
+# Allowed always until the user says otherwise: programs that only read, whatever they are given. Left out are ones with
+# a way to write a file or run something, such as sort -o, uniq, git log --output, rg --pre and fd -x.
+DEFAULT_ALWAYS = ("basename", "cat", "cd", "cmp", "comm", "cut", "df", "diff", "dir", "dirname", "du", "echo", "findstr",
+                  "git blame", "git ls-files", "git rev-parse", "git status", "grep", "head", "id", "ls", "md5sum", "nl",
+                  "pwd", "readlink", "realpath", "sha256sum", "stat", "tail", "tr", "type", "uname", "wc", "where", "which",
+                  "whoami")
+
+
 def trusted_path(session_id):
     return os.path.join(TRUSTED_DIR, f"{session_id}.json") if SESSION_ID.match(str(session_id)) else ""
 
 
-def trusted_commands(session_id):
-    """What the user allowed for the rest of this session, as keys such as "ls" or "git status"."""
-    found = (read_json(trusted_path(session_id), {}) if trusted_path(session_id) else {}).get("keys")  # read_json gives objects only.
+def kept_keys(path):
+    found = (read_json(path, {}) if path else {}).get("keys")  # read_json gives objects only.
     return [key for key in found if isinstance(key, str)] if isinstance(found, list) else []
 
 
-def trust_commands(session_id, keys=(), remove=()):
-    """Add to, or take from, what a session may run without asking. Returns what is allowed now."""
+def changed_keys(now, keys, remove):
+    return [key for key in dict.fromkeys([*now, *(k for k in keys if isinstance(k, str) and k)]) if key not in remove]
+
+
+def session_commands(session_id):
+    """What the user allowed for the rest of this session, as keys such as "ls" or "git status"."""
+    return kept_keys(trusted_path(session_id))
+
+
+def always_commands():
+    """What may run in every session: the user's list, or until they change it, the defaults."""
+    return kept_keys(ALWAYS_FILE) if os.path.exists(ALWAYS_FILE) else list(DEFAULT_ALWAYS)
+
+
+def trusted_commands(session_id):
+    """What a session may run without asking."""
     if not trusted_path(session_id):
         return []
-    now = [key for key in dict.fromkeys([*trusted_commands(session_id), *(k for k in keys if isinstance(k, str) and k)])
-           if key not in remove]
+    return list(dict.fromkeys([*session_commands(session_id), *always_commands()]))
+
+
+def trust_commands(session_id, keys=(), remove=()):
+    """Add to, or take from, what a session may run without asking. Returns what is allowed for it alone now."""
+    if not trusted_path(session_id):
+        return []
+    now = changed_keys(session_commands(session_id), keys, remove)
     write_json(trusted_path(session_id), {"keys": now})
     return now
+
+
+def trust_always(keys=(), remove=()):
+    """Add to, or take from, what every session may run without asking. Returns what that is now."""
+    now = changed_keys(always_commands(), keys, remove)
+    private_folder(BASE)
+    write_json(ALWAYS_FILE, {"keys": now})
+    return now
+
+
+def approved_commands():
+    """Every command allowed for any session so far, and the defaults, so that one can be allowed always without being
+    asked again."""
+    found = {*always_commands(), *DEFAULT_ALWAYS}
+    with contextlib.suppress(OSError):
+        for name in os.listdir(TRUSTED_DIR):
+            if name.endswith(".json"):
+                found.update(kept_keys(os.path.join(TRUSTED_DIR, name)))
+    return sorted(found)
 
 
 def move_trusted(old, new):
     """A session that was cleared has a new id and keeps what it was allowed."""
     if trusted_path(old) and trusted_path(new) and os.path.exists(trusted_path(old)):
-        trust_commands(new, trusted_commands(old))
+        trust_commands(new, session_commands(old))
         remove(trusted_path(old))
 
 
@@ -5450,7 +5497,7 @@ class Agent:
                 if self.mode != "all":
                     every, offers = command_offers(command, trusted_commands(self.id))
                     if every:
-                        note = "\n(Not asked about: the user allowed each of these commands for this session.)"
+                        note = "\n(Not asked about: the user has allowed each of these commands.)"
                     elif self.mode == "auto" and asked_for_command(self.message, command):
                         note = asked_for
                     else:

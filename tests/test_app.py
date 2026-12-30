@@ -3126,6 +3126,7 @@ class LocalSessionTests(ToolHostMixin, unittest.TestCase):
     """A whole local session, with real agent and model manager processes and a stand-in for llama.cpp."""
 
     def setUp(self):
+        app.bullpen_local.trust_always(remove=app.bullpen_local.DEFAULT_ALWAYS)  # So that commands are asked about.
         self.project = tempfile.mkdtemp(prefix="local-project-")
         self.addCleanup(shutil.rmtree, self.project, True)
         with open(os.path.join(self.project, "settings.py"), "w") as handle:
@@ -5343,6 +5344,7 @@ class CopilotHostedTests(unittest.TestCase):
     """Copilot sessions the app started: shown as hosted, started, approved and interrupted."""
 
     def setUp(self):
+        app.bullpen_local.trust_always(remove=app.bullpen_local.DEFAULT_ALWAYS)  # So that commands are asked about.
         self.state = tempfile.mkdtemp(prefix="copilot-state-")
         self.saved = {n: getattr(app, n) for n in ("COPILOT_STATE_DIR", "copilot_process", "subprocess", "SESSIONS_DIR", "hosted_panes", "session_screen",
                                                    "new_terminal", "kill_terminal", "hosted_sessions", "type_into", "send_keys", "choose_answer", "hosted_session")}
@@ -5452,7 +5454,30 @@ class CopilotHostedTests(unittest.TestCase):
         app.approve_trusted(monitor)
         app.approve_trusted(monitor)
         self.assertEqual([(r["action"], r["prompt"]) for r in pressed], [("approve", state["attention"]["at"])])
-        self.assertEqual(app.trusted_commands_for(monitor, {"id": "cop", "remove": ["ls"]}), (True, ["git push"]))
+        self.assertEqual(app.trusted_commands_for(monitor, {"id": "cop", "remove": ["ls"]})[1]["session"], ["git push"])
+        # Allowed always, it covers every session. Only what has been allowed somewhere before can be.
+        self.addCleanup(local.trust_always, (), ["git push"])
+        monitor.cached = None
+        told = app.trusted_commands_for(monitor, {"id": "cop", "always": ["git push", "curl"]})[1]
+        self.assertEqual(told["always"], ["git push"])
+        self.assertEqual(local.trusted_commands("another"), ["git push"])
+        self.assertEqual(local.session_commands("another"), [])
+        monitor.cached = None
+        self.assertEqual(app.trusted_commands_for(monitor, {"id": "cop", "never": ["git push"]})[1]["always"], [])
+        self.assertEqual(local.trusted_commands("another"), [])
+
+    def test_commands_that_only_read_are_allowed_until_the_user_says_otherwise(self):
+        local = app.bullpen_local
+        folder = tempfile.mkdtemp(dir=CONFIG)
+        with mock.patch.object(local, "ALWAYS_FILE", os.path.join(folder, "always.json")):
+            for key in local.DEFAULT_ALWAYS:  # Each must be a key a command can actually come to.
+                self.assertEqual(local.command_parts(key), [(key, key)])
+            self.assertTrue(local.command_offers("cd src && grep -n x a.py | head -3", local.trusted_commands("new"))[0])
+            for command in ("rm a", "git log --output=a", "sort -o a b", "grep x a > b", "cat $(rm a)"):
+                self.assertFalse(local.command_offers(command, local.trusted_commands("new"))[0], command)
+            self.assertNotIn("grep", local.trust_always(remove=["grep"]))
+            self.assertNotIn("grep", local.trusted_commands("new"))
+            self.assertIn("grep", local.approved_commands())  # Still listed, to be ticked again.
 
     def test_denying_and_interrupting(self):
         self.waiting()

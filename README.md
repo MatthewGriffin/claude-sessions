@@ -185,6 +185,15 @@ copied one is refused, but what is sent, including file contents and command out
 network you trust. A command on the laptop runs as the laptop's user: only allow computers whose sessions you trust, and
 **Revoke** one at any time. Pressing Stop ends the command over there too.
 
+**Commands you allow.** At a prompt, **Always allow** lets a command such as `grep` or `git status` run without asking
+for the rest of that session. A session's **Allowed commands** window lists every command you've allowed so far, with a
+box for **This session** and one for **Always**: every session, in every project, from then on, whatever arguments the
+command is given. A button makes all of the session's permanent. Programs that run whatever they're given, delete, or
+reach other computers (`bash`, `python`, `rm`, `curl` and the like) can't be allowed either way. Commands that only
+read (`cd`, `ls`, `cat`, `grep`, `git status` and others) are under **Always** from the start; untick any you'd rather
+be asked about. They can read any file you can, not only the project's. For Claude and Copilot
+this works in sessions started from Bullpen.
+
 **Permission prompts are explained.** Under a prompt Bullpen shows, **What it would do** says what the action is
 trying to do, in a line, and adds a warning only for something to be careful of. By default it's written by a **second, fresh
 instance from the same provider**: that provider's cheapest model for Claude (Haiku) or Copilot, or the same model for
