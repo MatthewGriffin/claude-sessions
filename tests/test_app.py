@@ -7387,6 +7387,17 @@ class RequestLogTests(unittest.TestCase):
         self.assertEqual(reader.messages[-1]["text"], "Conversation compacted automatically: the context reached Claude "
                          "Code's limit. It held 368k tokens, and 49k after. Last step before it: Look at the files")
 
+    def test_only_what_was_typed_shows_as_yours_beside_a_result(self):
+        self.write({"type": "system", "subtype": "compact_boundary", "content": "Compacted"})
+        message = [{"type": "tool_result", "tool_use_id": "t1", "content": "ok"}, {"type": "text", "text": "Tool loaded."},
+                   {"type": "text", "text": "The user sent a new message while you were working:\nstop there\n\n"
+                                            "This is how Claude Code surfaces messages the user sends mid-turn."}]
+        self.write({"type": "api-request-blob", "hash": "a", "message": {"role": "user", "content": message}},
+                   {"type": "api-request", "querySource": "repl_main_thread", "tail": ["a"]})
+        reader = app.HistoryReader(self.path)
+        reader.poll()
+        self.assertEqual([m["text"] for m in reader.messages if m["role"] == "you"], ["stop there"])
+
     def test_the_log_is_left_alone_before_compacting(self):
         self.write(*self.logged(("assistant", {"type": "text", "text": "Hello"})))
         reader = app.HistoryReader(self.path)

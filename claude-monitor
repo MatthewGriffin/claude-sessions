@@ -308,6 +308,7 @@ BROWSER_PORT_ARG = re.compile(rb"--remote-debugging-port=(\d{1,5})")
 # Claude Code tells a session a background task is over with one of these.
 TASK_NOTIFICATION = re.compile(r"<task-notification>(.*?)</task-notification>", re.S)
 SYSTEM_REMINDER = re.compile(r"^<system-reminder>\r?\n.*?^</system-reminder>[ \t]*(?:\r?\n|$)", re.S | re.M)
+SENT_WHILE_WORKING = re.compile(r"The user sent a new message while you were working:\n(.*?)(?:\n\nThis is how Claude Code .*)?\Z", re.S)
 # A command typed after "!" runs in the terminal, and Claude Code records it in these tags once it has finished.
 BASH_INPUT = re.compile(r"<bash-input>(.*?)</bash-input>", re.S)
 BASH_OUTPUT = re.compile(r"<bash-stdout>(.*?)</bash-stdout>\s*(?:<bash-stderr>(.*?)</bash-stderr>)?|<bash-stderr>(.*?)</bash-stderr>", re.S)
@@ -5071,9 +5072,17 @@ class HistoryReader:
                         self.add({"role": "agent", "title": "Summary of the earlier conversation", "text": history_text(summary, HISTORY_TEXT)})
                 elif entry.get("fromLog") and kind == "user":
                     # Only what was typed: the log also holds what Claude Code put in front of Claude.
+                    # Beside a tool's result it is Claude Code's own ("Tool loaded.", a picture's size), unless it
+                    # is a message typed while Claude worked, which says so.
                     text = SYSTEM_REMINDER.sub("", str(block["text"])).strip()
+                    sent = SENT_WHILE_WORKING.match(text)
+                    if sent:
+                        text = sent.group(1).strip()
+                    elif any(isinstance(b, dict) and b.get("type") == "tool_result" for b in blocks):
+                        continue
                     if text and not text.startswith(("<", "[Request interrupted", "Base directory for this skill:",
-                                                     "This session is being continued from")):
+                                                     "This session is being continued from", "[Image:",
+                                                     "[Earlier usage-limit")):
                         self._human_message(text, entry)
                 elif kind == "assistant" and self._twice(str(block["text"]), bool(entry.get("fromLog"))):
                     pass
