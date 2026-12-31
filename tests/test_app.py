@@ -7322,6 +7322,78 @@ class NouveauTests(unittest.TestCase):
 
 
 @unittest.skipIf(WINDOWS, "KDE")
+class RequestLogTests(unittest.TestCase):
+    """After compacting, Claude Code may log messages only with the requests it sends."""
+
+    def setUp(self):
+        self.folder = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.folder, ignore_errors=True)
+        self.path = os.path.join(self.folder, "s.jsonl")
+        self.count = 0
+
+    def write(self, *entries):
+        with open(self.path, "a", encoding="utf-8") as handle:
+            for entry in entries:
+                handle.write(json.dumps(entry) + "\n")
+
+    def row(self, kind, *blocks):
+        self.count += 1
+        return {"type": kind, "uuid": str(self.count), "timestamp": "2026-01-01T00:00:00Z",
+                "message": {"role": kind, "content": list(blocks)}}
+
+    def logged(self, *messages, source="repl_main_thread"):
+        blobs = []
+        for role, block in messages:
+            self.count += 1
+            message = {"role": role, "content": [block]}
+            blobs.append({"type": "api-request-blob", "hash": f"h{self.count}",
+                          "message": json.dumps(message) if self.count % 2 else message})
+        return blobs + [{"type": "api-request", "querySource": source, "timestamp": "2026-01-01T00:00:01Z",
+                         "tail": json.dumps([b["hash"] for b in blobs])}]
+
+    def test_messages_only_in_the_log_are_shown_once(self):
+        said = {"type": "text", "text": "Before compacting"}
+        thought = {"type": "thinking", "thinking": "Hmm"}
+        call = {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "ls"}}
+        result = {"type": "tool_result", "tool_use_id": "t1", "content": "a.txt"}
+        typed = {"type": "text", "text": "<system-reminder>\nx\n</system-reminder>\ncarry on"}
+        self.write(self.row("assistant", thought), self.row("assistant", said), {"type": "system", "subtype": "compact_boundary", "content": "Compacted"})
+        # The kept message is sent again, then come ones the transcript never gets.
+        self.write(*self.logged(("assistant", thought), ("assistant", said), ("user", typed), ("assistant", {"type": "text", "text": "After it"}),
+                                ("assistant", call), ("user", result)))
+        self.write(*self.logged(("assistant", {"type": "text", "text": "a side query"}), source="title"))
+        reader = app.HistoryReader(self.path)
+        reader.poll()
+        shown = [(m["role"], m["text"]) for m in reader.messages if m["role"] != "system"]
+        self.assertEqual([role for role, _ in shown], ["thinking", "claude", "you", "claude", "tool"])
+        self.assertEqual(shown[2][1], "carry on")
+        self.assertEqual(reader.tool_details("t1")["result"], "a.txt")
+        # The transcript catching up adds nothing.
+        self.write(self.row("assistant", {"type": "text", "text": "After it"}), self.row("assistant", call),
+                   self.row("user", result))
+        reader.poll()
+        self.assertEqual(len([m for m in reader.messages if m["role"] != "system"]), 5)
+        card = app.Transcript("s", self.path)
+        card.poll()
+        self.assertEqual((card.text, len(card.actions), card.pending), ("After it", 1, {}))
+
+    def test_a_compaction_says_why_and_at_what_size(self):
+        self.write(self.row("assistant", {"type": "tool_use", "id": "t1", "name": "Bash",
+                                          "input": {"command": "ls", "description": "Look at the files"}}),
+                   {"type": "system", "subtype": "compact_boundary", "content": "Conversation compacted",
+                    "compactMetadata": {"trigger": "auto", "preTokens": 368282, "postTokens": 48810}})
+        reader = app.HistoryReader(self.path)
+        reader.poll()
+        self.assertEqual(reader.messages[-1]["text"], "Conversation compacted automatically: the context reached Claude "
+                         "Code's limit. It held 368k tokens, and 49k after. Last step before it: Look at the files")
+
+    def test_the_log_is_left_alone_before_compacting(self):
+        self.write(*self.logged(("assistant", {"type": "text", "text": "Hello"})))
+        reader = app.HistoryReader(self.path)
+        reader.poll()
+        self.assertEqual(reader.messages, [])
+
+
 class KdeWindowRuleTests(unittest.TestCase):
     def test_the_rule_matches_any_chromium_app_window_and_no_browser_tab(self):
         written = {}

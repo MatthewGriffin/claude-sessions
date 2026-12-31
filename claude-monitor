@@ -531,6 +531,51 @@ def note_device_use(uses, command, path, used_at):
         uses[f"browser-{port}"] = used_at
 
 
+def logged_message(value):
+    """The message of a request log entry, which is sometimes written as JSON in a string."""
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except ValueError:
+            return {}
+    return value if isinstance(value, dict) else {}
+
+
+class RequestLog:
+    """Claude Code can stop writing a session's messages to its transcript after compacting, while still logging
+    what it sends: each message once ("api-request-blob"), then each request with the messages new to it
+    ("api-request"). This turns those back into transcript entries. The format is Claude Code's own, so anything
+    unexpected is passed over. A reply is only logged when the next request is sent."""
+
+    def __init__(self):
+        self.blobs = {}
+
+    def feed(self, entry, position=0):
+        """(entry as the transcript would have had it, where its message is) for each message now placed."""
+        if entry.get("type") == "api-request-blob":
+            if isinstance(entry.get("hash"), str):
+                self.blobs[entry["hash"]] = (entry.get("message"), position)
+            return []
+        tail = entry.get("tail")
+        if isinstance(tail, str):
+            try:
+                tail = json.loads(tail)
+            except ValueError:
+                return []
+        if not isinstance(tail, list):
+            return []
+        found = [self.blobs.pop(h) for h in tail if isinstance(h, str) and h in self.blobs]
+        if entry.get("querySource") != "repl_main_thread":
+            return []
+        placed = []
+        for value, at in found:
+            message = logged_message(value)
+            if message.get("role") in ("user", "assistant"):
+                placed.append(({"type": message["role"], "message": message, "timestamp": entry.get("timestamp"),
+                                "fromLog": True}, at))
+        return placed
+
+
 class Transcript:
     """Follows one session's transcript, parsing only bytes added since last poll."""
 
@@ -541,6 +586,8 @@ class Transcript:
         self.path = path
         self.is_subagent = is_subagent
         self.subagents = {}
+        self.request_log = RequestLog()
+        self.calls_seen = set()  # A call is both in the transcript and in the request log, as a rule.
         self.offset = None
         self.mtime = None
         self.title = self.prompt = self.text = self.model = self.branch = ""
@@ -608,6 +655,16 @@ class Transcript:
         if entry.get("entrypoint") and not self.entrypoint:
             self.entrypoint = str(entry["entrypoint"])
         kind = entry.get("type")
+        if kind in ("api-request", "api-request-blob") and not self.is_subagent:
+            for logged, _ in self.request_log.feed(entry):
+                if logged["type"] == "assistant":  # Results only close calls, which the loop below does.
+                    self._ingest(logged)
+                else:
+                    for block in logged["message"].get("content") or []:
+                        if isinstance(block, dict) and block.get("type") == "tool_result":
+                            self.pending.pop(block.get("tool_use_id"), None)
+                            self.edits.pop(block.get("tool_use_id"), None)
+            return
         if kind in ("user", "system") and not entry.get("isSidechain") and not self.is_subagent:
             self.effort = effort_change_in(entry) or self.effort
             change = model_change_in(entry)
@@ -705,7 +762,9 @@ class Transcript:
                 continue
             if block.get("type") == "text" and clean(block.get("text", "")):
                 self.text = clean(block["text"])
-            elif block.get("type") == "tool_use":
+            elif block.get("type") == "tool_use" and block.get("id") not in self.calls_seen:
+                if block.get("id"):
+                    self.calls_seen.add(block["id"])
                 description = describe_tool(block.get("name", "?"), block.get("input"))
                 self.actions.append(description)
                 self.pending[block.get("id")] = description
@@ -4681,6 +4740,9 @@ class HistoryReader:
         self.task_noticed = set()  # Background task notifications already shown.
         self.agents_noticed = set()  # Messages from agents already shown.
         self.seen = set()
+        # The request log stands in for messages the transcript lacks, from the first compaction on.
+        self.request_log, self.compacted = RequestLog(), False
+        self.row_texts, self.log_texts = collections.deque(maxlen=60), collections.Counter()
         # For rewinding: each of the user's messages by its reference, its place in the chat, and its whole text.
         self.marks, self.branches, self.full, self.entry_start = {}, {}, {}, None
         self.turn = self.new_turn("", 0)
@@ -4804,6 +4866,8 @@ class HistoryReader:
         if self.is_subagent and self.instructions is None:
             self.instructions = history_text(text, HISTORY_TEXT)
             return
+        if self._twice(SYSTEM_REMINDER.sub("", text), bool(entry.get("fromLog"))):
+            return
         shell = text.lstrip().startswith("<bash-input>") and BASH_INPUT.search(text)
         if shell:
             text = "!" + html.unescape(shell.group(1)).strip()
@@ -4862,6 +4926,14 @@ class HistoryReader:
 
     def _ingest(self, entry, position):
         kind = entry.get("type")
+        if kind in ("api-request", "api-request-blob"):
+            if not self.is_subagent:
+                for logged, at in self.request_log.feed(entry, position):
+                    if self.compacted:
+                        self._ingest(logged, at)
+            return
+        if kind == "system" and entry.get("subtype") == "compact_boundary":
+            self.compacted = True
         self.entry_at = entry_time(entry)
         self.first_at = self.first_at or self.entry_at
         if kind in ("user", "system") and not self.is_subagent and not entry.get("isSidechain"):
@@ -4905,7 +4977,9 @@ class HistoryReader:
                 self._add_detail("Context a hook added", text)
         elif kind == "system":
             subtype = entry.get("subtype")
-            if subtype in SHOWN_SYSTEM_NOTES and str(entry.get("content", "")).strip():
+            if subtype == "compact_boundary":
+                self._add_note(self._compaction_note(entry))
+            elif subtype in SHOWN_SYSTEM_NOTES and str(entry.get("content", "")).strip():
                 self.add({"role": "system", "text": history_text(entry["content"], HISTORY_TEXT)})
             elif subtype == "stop_hook_summary" and entry.get("hookErrors"):
                 errors = entry["hookErrors"]
@@ -4925,6 +4999,35 @@ class HistoryReader:
                     self._command_output(output.group(1))
         elif kind in ("user", "assistant"):
             self._ingest_message(entry, kind, position)
+
+    def _compaction_note(self, entry):
+        """Why and when Claude Code compacted, as far as it says, and what Claude was doing."""
+        about = entry.get("compactMetadata") if isinstance(entry.get("compactMetadata"), dict) else {}
+        sizes = [f"{round(n / 1000)}k" if n >= 1000 else str(n) if n else "" for n in
+                 (about.get(k) if isinstance(about.get(k), int) else 0 for k in ("preTokens", "postTokens"))]
+        note = {"auto": "Conversation compacted automatically: the context reached Claude Code's limit",
+                "manual": "Conversation compacted because /compact was run"}.get(about.get("trigger"), "Conversation compacted")
+        if sizes[0]:
+            note += f". It held {sizes[0]} tokens" + (f", and {sizes[1]} after" if sizes[1] else "")
+        last = next((m for m in reversed(self.messages) if m["role"] == "tool"), None)
+        if last:
+            note += f". Last step before it: {last.get('why') or last['text']}"
+        return note
+
+    def _twice(self, text, from_log):
+        """Whether this message is already in the chat from the other record of it."""
+        key = hash(text.strip())
+        if from_log:
+            if key in self.row_texts:
+                self.row_texts.remove(key)
+                return True
+            self.log_texts[key] += 1
+        elif self.log_texts[key] > 0:
+            self.log_texts[key] -= 1
+            return True
+        else:
+            self.row_texts.append(key)
+        return False
 
     def _ingest_message(self, entry, kind, position):
         if entry.get("isMeta") and kind == "user":
@@ -4966,6 +5069,14 @@ class HistoryReader:
                     summary = SYSTEM_REMINDER.sub("", str(block["text"])).strip()
                     if summary:
                         self.add({"role": "agent", "title": "Summary of the earlier conversation", "text": history_text(summary, HISTORY_TEXT)})
+                elif entry.get("fromLog") and kind == "user":
+                    # Only what was typed: the log also holds what Claude Code put in front of Claude.
+                    text = SYSTEM_REMINDER.sub("", str(block["text"])).strip()
+                    if text and not text.startswith(("<", "[Request interrupted", "Base directory for this skill:",
+                                                     "This session is being continued from")):
+                        self._human_message(text, entry)
+                elif kind == "assistant" and self._twice(str(block["text"]), bool(entry.get("fromLog"))):
+                    pass
                 elif kind == "assistant":
                     role = "system" if entry.get("isApiErrorMessage") else "claude"
                     self.add({"role": role, "text": history_text(block["text"], HISTORY_TEXT)})
@@ -4976,13 +5087,15 @@ class HistoryReader:
                     if str(rest).strip():
                         self.add({"role": "system", "text": history_text(rest, HISTORY_TEXT)})
             elif block_kind == "thinking" and str(block.get("thinking", "")).strip():
-                self.add({"role": "thinking", "text": history_text(block["thinking"], HISTORY_TEXT)})
+                if not self._twice(block["thinking"], bool(entry.get("fromLog"))):
+                    self.add({"role": "thinking", "text": history_text(block["thinking"], HISTORY_TEXT)})
             elif block_kind == "image" and kind == "user":
                 self._user_picture(position, pictures)
                 pictures += 1
-            elif block_kind == "tool_use":
+            elif block_kind == "tool_use" and block.get("id") not in self.tools:
                 self._ingest_tool_use(block, position)
-            elif block_kind == "tool_result" and block.get("tool_use_id") in self.tools:
+            elif (block_kind == "tool_result" and block.get("tool_use_id") in self.tools
+                    and not (entry.get("fromLog") and self.tools[block["tool_use_id"]]["result_at"] is not None)):
                 self._ingest_tool_result(block, entry, position)
 
     def _user_picture(self, position, number, upload=None):
@@ -5102,7 +5215,10 @@ class HistoryReader:
     def _read_entry(self, position):
         with open(self.path, "rb") as handle:
             handle.seek(position)
-            return json.loads(handle.readline())
+            entry = json.loads(handle.readline())
+        if entry.get("type") == "api-request-blob":
+            entry["message"] = logged_message(entry.get("message"))
+        return entry
 
     def tool_details(self, tool_id):
         """A tool call's complete input, output and images, or None if it isn't known."""
@@ -14957,20 +15073,37 @@ function update(c,s){
 }
 // Claude has ended its turn and is only waiting for background commands. Claude Code may still call that busy.
 function waitsOnTasks(s){return (s.background||[]).length>0&&(s.status==='idle'||(s.status==='busy'&&!s.now))}
-// The browser keeps showing the old frame until the new one has loaded, so there is no flicker.
+// Each frame is fetched and decoded before it replaces the last, and a frame that fails leaves the last one up:
+// pointing the picture straight at the next address blanked the tile whenever a busy computer missed one.
 // interval is the time between the starts of requests, so slow captures don't lower the rate further.
+const FRAME_MISSES=4;  // In a row, before the last picture is taken down.
 function feed(img,serial,interval,paused,onStatus){
- let live=true,timer=0,began=0;
- const tick=()=>{
+ let live=true,timer=0,began=0,shown='',misses=0;
+ const tick=async()=>{
   if(!live||!img.isConnected)return;
   if(document.hidden||paused()){timer=setTimeout(tick,500);return}
   began=Date.now();
-  img.src='/api/device/screen?serial='+encodeURIComponent(serial)+'&n='+began;
+  let url='';
+  try{
+   const r=await fetch('/api/device/screen?serial='+encodeURIComponent(serial)+'&n='+began,{cache:'no-store',signal:AbortSignal.timeout(15000)});
+   if(!r.ok)throw new Error(r.status);
+   url=URL.createObjectURL(await r.blob());
+   const next=new Image();next.src=url;await next.decode();
+   if(live){img.src=url;await img.decode()}
+  }catch(e){
+   if(url&&img.src!==url)URL.revokeObjectURL(url);
+   if(!live)return;
+   misses++;
+   if(!shown||misses>=FRAME_MISSES)onStatus(false);
+   timer=setTimeout(tick,shown&&misses<FRAME_MISSES?500:2000);return;
+  }
+  if(!live){URL.revokeObjectURL(url);return}
+  if(shown)URL.revokeObjectURL(shown);
+  shown=url;misses=0;onStatus(true);
+  timer=setTimeout(tick,Math.max(10,interval-(Date.now()-began)));
  };
- img.onload=()=>{onStatus(true);timer=setTimeout(tick,Math.max(10,interval-(Date.now()-began)))};
- img.onerror=()=>{onStatus(false);timer=setTimeout(tick,2000)};
  tick();
- return ()=>{live=false;clearTimeout(timer);img.onload=img.onerror=null;img.removeAttribute('src')};
+ return ()=>{live=false;clearTimeout(timer);img.removeAttribute('src');if(shown)URL.revokeObjectURL(shown)};
 }
 const STATES={'printer offline':'printer not answering; is it on, with LAN mode turned on?','camera offline':'camera not answering; is it on?',checking:'looking for the printer','no ffmpeg':'ffmpeg is needed to show this camera',minimised:'minimised, so there is nothing to show until it is restored',device:'running',offline:'offline, may still be booting',starting:'starting',unauthorized:'not authorized for adb','no adb':'adb not found; set ANDROID_HOME to see its screen'};
 function linkText(d){
@@ -18532,7 +18665,7 @@ def run_web(monitor, port, open_browser, app_browser_command=None, browser_pid=N
             self.send_header("X-Claude-Sessions", "1")  # So a second copy knows this port is ours.
             self.send_header(
                 "Content-Security-Policy",
-                "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src data: 'self'; "
+                "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src data: blob: 'self'; "
                 "media-src 'self'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'",
             )
             self.end_headers()
