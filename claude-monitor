@@ -13860,6 +13860,11 @@ button.update svg{flex:none}
 #viewInfo{padding:6px 16px;color:var(--dim);font-size:12px;overflow-wrap:anywhere}
 #viewImg{display:block;max-width:100%;max-height:calc(100vh - 130px);min-width:200px;min-height:200px;margin:0 auto 12px;background:#000;object-fit:contain}
 .card{cursor:pointer}.card:hover{border-color:#6a7094}
+/* Each row of a card keeps one height however its text changes, so that cards don't jump about. The rest is in its tooltip. */
+.card :is(.title,.now,.need,.sub span,.sub small,.done){white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+.card .meta{height:2lh;overflow:hidden}
+.card .subs{grid-template-columns:minmax(0,1fr)}.card .sub{grid-template-columns:10px minmax(0,1fr)}
+.card .sub small{min-height:1lh}
 .card.needs{border-color:var(--warn);box-shadow:0 0 0 1px var(--warn)}
 .top .pill{margin-left:auto}.hbtn{flex:none;font-size:12px;padding:0 7px}
 .p-claude{--prov:#e08a63}.p-copilot{--prov:#a596ff}.p-local{--prov:#3fb894}
@@ -14850,6 +14855,7 @@ function showUsage(){
  const old=Date.now()/1000-u.at;
  if(old>600)el('span','',box,'as of '+age(Math.round(old))+' ago');
 }
+const CARD_PROCESSES=3;
 function makeCard(s){
  const root=el('article','card'),head=el('div','head',root),top=el('div','top',head),prov=el('span','prov',top);
  const c={root,prov,name:el('span','name',top),pill:el('span','pill',top),meta:el('div','meta',head),title:el('div','title',head)};
@@ -14883,9 +14889,11 @@ function update(c,s){
   // The end of a turn isn't the end of the work while something it started is still going.
   const going=s.attention.kind==='done'&&((s.background||[]).length>0||s.subagents.some(a=>a.state==='working'));
   c.need.textContent=(going?'Still working in the background':LABELS[s.attention.kind]||'Needs you')+': '+s.attention.message;
+  c.need.title=c.need.textContent;
  }
  c.fail.hidden=!s.failure;
  if(s.failure)c.fail.textContent='Message failed: '+s.failure.message+(s.retryAt?' · retrying at '+clockText(s.retryAt):'');
+ c.fail.title=c.fail.textContent;
  c.name.textContent=s.name;c.name.title=s.name;c.pill.textContent=waiting?'background':s.status;
  c.pill.title=waiting?'The session has finished its turn and is waiting for background tasks':'';
  const stale=s.status==='busy'&&!waiting&&s.quiet!==null&&s.quiet>STALE;
@@ -14893,15 +14901,17 @@ function update(c,s){
  c.meta.append([s.startedBy?'started by '+s.startedBy.name:'',s.project,s.branch,s.model,s.mode,contextText(s),'up '+s.up].filter(Boolean).join(' · ')+' · ');
  if(s.queue&&s.queue.length)el('span','quiet',c.meta,s.queue.length+' queued · ');
  el('span',stale?'quiet':'',c.meta,stale?'quiet '+age(s.quiet):'active '+age(s.quiet)+' ago');
- c.title.textContent=s.title;c.title.hidden=!s.title;
+ c.title.textContent=s.title;c.title.title=s.title||'';c.title.hidden=!s.title;
  c.now.replaceChildren();
  if(s.now){el('b','',c.now,'running ');c.now.append(s.now)}
  else if(waiting){el('b','',c.now,'waiting for ');c.now.append(bg.length===1?bg[0].description:bg.length+' background tasks')}
  else el('span','idle-now',c.now,s.actions[0]?'last: '+s.actions[0]:'no activity yet');
+ c.now.title=c.now.textContent;
  c.office.sync(s);
  c.canvas.setAttribute('aria-label',s.name+' office: lead agent '+s.status+', '+s.subagents.filter(a=>a.state==='working').length+' subagents working'+((s.started||[]).length?', '+s.started.length+' sessions it started':''));
  c.subs.replaceChildren();
- for(const t of bg){
+ // A session testing in containers can leave dozens running: the first few, then how many more.
+ for(const t of bg.slice(0,CARD_PROCESSES)){
   const row=el('div','sub bgtask',c.subs);
   el('i','',row);
   el('span','',row,(t.detached?'Detached: ':'Background: ')+t.description);
@@ -14911,7 +14921,12 @@ function update(c,s){
   else if(t.detached&&t.progress!=null)facts.push('no estimate yet');
   if(t.detached&&t.last)facts.push(t.last);
   el('small','',row,facts.join(' · '));
-  if(t.detached)row.title='Started by this session, then moved out from under Claude Code (nohup or &), so Claude Code will not report when it ends.\npid '+t.pid+(t.last?'\nlast output: '+t.last:'');
+  row.title=t.description+'\n'+facts.join(' · ');
+  if(t.detached)row.title=t.description+'\nStarted by this session, then moved out from under Claude Code (nohup or &), so Claude Code will not report when it ends.\npid '+t.pid+(t.last?'\nlast output: '+t.last:'');
+ }
+ if(bg.length>CARD_PROCESSES){
+  const rest=bg.slice(CARD_PROCESSES);
+  el('div','done',c.subs,rest.length+' more process'+(rest.length===1?'':'es')).title=rest.map(t=>t.description).join('\n');
  }
  for(const t of s.started||[]){
   const row=el('div','sub started',c.subs);
@@ -14929,6 +14944,7 @@ function update(c,s){
   el('i','',row).style.background=c.office.color(a.id);
   el('span','',row,a.type+(a.description?': '+a.description:''));
   el('small','',row,(a.now||a.last||'starting…')+(a.quiet>STALE?' · quiet '+age(a.quiet):''));
+  row.title=row.textContent;
  }
  if(done.length){
   const names=done.slice(0,4).map(a=>a.description||a.type).join(', ');
@@ -17893,11 +17909,15 @@ def app_browser():
 
 
 KWIN_RULE_ID = "b0117e9e-0000-0000-0000-000000000001"
+# What KWin matches, as regular expressions: the browser's own app ID, and exactly the app window's title, so that a
+# browser's own window with Bullpen in a tab's title is left alone.
+KWIN_WMCLASS = "chrom|brave|msedge"
+KWIN_TITLE = "^([(][0-9]+ [A-Za-z ]+[)] )?" + APP_NAME + "$"
 
 
 def ensure_kde_window_rule():
-    """A Flatpak Chromium window reports the browser's own app ID whatever --class says, so KDE shows its icon and
-    name, grouped with other Chromium windows. A KWin rule gives windows titled Bullpen this app's launcher instead."""
+    """Under Wayland a Chromium window reports the browser's own app ID whatever --class says, so KDE shows its icon
+    and name, grouped with the browser's windows. A KWin rule gives the window titled Bullpen this app's launcher."""
     if os.environ.get("CLAUDE_SESSIONS_NO_MENU") or "KDE" not in os.environ.get("XDG_CURRENT_DESKTOP", ""):
         return
     write, read = shutil.which("kwriteconfig6"), shutil.which("kreadconfig6")
@@ -17908,15 +17928,16 @@ def ensure_kde_window_rule():
         def get(group, key):
             return subprocess.run([read, *rules, "--group", group, "--key", key], capture_output=True, text=True,
                                   timeout=10).stdout.strip()
-        if get(KWIN_RULE_ID, "desktopfile") == APP_CLASS and get(KWIN_RULE_ID, "title") == APP_NAME:
+        if (get(KWIN_RULE_ID, "desktopfile") == APP_CLASS and get(KWIN_RULE_ID, "title") == KWIN_TITLE
+                and get(KWIN_RULE_ID, "wmclass") == KWIN_WMCLASS):
             return
         order = [part for part in get("General", "Order").split(",") if part]
         if KWIN_RULE_ID not in order:
             order.append(KWIN_RULE_ID)
         settings = [("General", "Order", ",".join(order)), (KWIN_RULE_ID, "Description", f"{APP_NAME}: show as its own app"),
-                    (KWIN_RULE_ID, "wmclass", "org.chromium.Chromium"), (KWIN_RULE_ID, "wmclassmatch", "1"),
-                    (KWIN_RULE_ID, "wmclasscomplete", "false"), (KWIN_RULE_ID, "title", APP_NAME),
-                    (KWIN_RULE_ID, "titlematch", "2"), (KWIN_RULE_ID, "desktopfile", APP_CLASS),
+                    (KWIN_RULE_ID, "wmclass", KWIN_WMCLASS), (KWIN_RULE_ID, "wmclassmatch", "3"),
+                    (KWIN_RULE_ID, "wmclasscomplete", "false"), (KWIN_RULE_ID, "title", KWIN_TITLE),
+                    (KWIN_RULE_ID, "titlematch", "3"), (KWIN_RULE_ID, "desktopfile", APP_CLASS),
                     (KWIN_RULE_ID, "desktopfilerule", "2")]
         for group, key, value in settings:
             subprocess.run([write, *rules, "--group", group, "--key", key, value], timeout=10)
@@ -17945,7 +17966,7 @@ def start_app_window(browser, url):
             desktop_notify("Bullpen can't open", "No web browser could be started.", True)
             print(f"Bullpen: open {url}", file=sys.stderr, flush=True)
         return None
-    if command[:1] == ["flatpak"]:
+    if not WINDOWS:
         ensure_kde_window_rule()
     return subprocess.Popen(command + [
         f"--app={url}", f"--user-data-dir={profile}", f"--class={APP_CLASS}",

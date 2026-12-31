@@ -7321,6 +7321,27 @@ class NouveauTests(unittest.TestCase):
             self.assertEqual(app.only_nouveau(self.cards(*drivers)), found, drivers)
 
 
+@unittest.skipIf(WINDOWS, "KDE")
+class KdeWindowRuleTests(unittest.TestCase):
+    def test_the_rule_matches_any_chromium_app_window_and_no_browser_tab(self):
+        written = {}
+
+        def run(command, **_):
+            if command[0] == "kwriteconfig6":
+                written[command[command.index("--key") + 1]] = command[-1]
+            key = command[command.index("--key") + 1] if "--key" in command else ""
+            return types.SimpleNamespace(stdout=written.get(key, ""), returncode=0)
+
+        with mock.patch.dict(os.environ, {"XDG_CURRENT_DESKTOP": "KDE", "CLAUDE_SESSIONS_NO_MENU": ""}), \
+                mock.patch.object(app.shutil, "which", lambda name: name), mock.patch.object(app.subprocess, "run", run):
+            app.ensure_kde_window_rule()
+        for wmclass in ("chrome-127.0.0.1__-Default", "org.chromium.Chromium", "brave-127.0.0.1__-Default"):
+            self.assertTrue(re.search(written["wmclass"], wmclass), wmclass)
+        for title in ("Bullpen", "(2 need you) Bullpen"):
+            self.assertTrue(re.search(written["title"], title), title)
+        self.assertFalse(re.search(written["title"], "Bullpen - Chromium"))
+
+
 class PreviousSessionPagingTests(unittest.TestCase):
     """Every earlier Copilot session is listed, and the page shows them ten at a time."""
 
