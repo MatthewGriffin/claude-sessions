@@ -532,6 +532,21 @@ def note_device_use(uses, command, path, used_at):
         uses[f"browser-{port}"] = used_at
 
 
+def said_in(block):
+    """What a transcript block says to you: a reply's text, or a progress note. Claude Code records a note
+    written between tool calls as a "thinking" block whose signature labels it narration, and the terminal
+    shows it like any reply. The signature is Claude's own format, so without the label it stays thinking."""
+    if block.get("type") == "text":
+        return str(block.get("text", ""))
+    if block.get("type") != "thinking":
+        return ""
+    try:
+        label = base64.b64decode(str(block.get("signature", ""))[:80])
+    except ValueError:
+        return ""
+    return str(block.get("thinking", "")) if b"narration" in label else ""
+
+
 def logged_message(value):
     """The message of a request log entry, which is sometimes written as JSON in a string."""
     if isinstance(value, str):
@@ -763,8 +778,8 @@ class Transcript:
         for block in blocks:
             if not isinstance(block, dict):
                 continue
-            if block.get("type") == "text" and clean(block.get("text", "")):
-                self.text = clean(block["text"])
+            if clean(said_in(block)):
+                self.text = clean(said_in(block))
             elif block.get("type") == "tool_use" and block.get("id") not in self.calls_seen:
                 if block.get("id"):
                     self.calls_seen.add(block["id"])
@@ -5066,6 +5081,8 @@ class HistoryReader:
             if not isinstance(block, dict):
                 continue
             block_kind = block.get("type")
+            if kind == "assistant" and said_in(block).strip():
+                block_kind, block = "text", {"type": "text", "text": said_in(block)}
             if block_kind == "text" and str(block.get("text", "")).strip():
                 if kind == "user" and entry.get("isCompactSummary"):
                     # What Claude carries on from after compacting: long Markdown, so folded. Reminders in it are for Claude alone.

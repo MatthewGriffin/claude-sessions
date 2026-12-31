@@ -7334,6 +7334,27 @@ class PrintingMentionTests(unittest.TestCase):
         self.assertIn("printer", card.device_uses)
 
 
+class NarrationTests(unittest.TestCase):
+    def test_a_progress_note_shows_as_a_reply(self):
+        def block(label, text):
+            signature = base64.b64encode(b"\x08\x04B" + bytes([len(label)]) + label).decode()
+            return {"type": "thinking", "thinking": text, "signature": signature}
+
+        folder = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, folder, ignore_errors=True)
+        path = os.path.join(folder, "s.jsonl")
+        content = [block(b"thinking", "Weighing it up"), block(b"narration", "Tests pass, rebuilding now")]
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps({"type": "assistant", "message": {"role": "assistant", "content": content}}) + "\n")
+        reader = app.HistoryReader(path)
+        reader.poll()
+        self.assertEqual([(m["role"], m["text"]) for m in reader.messages],
+                         [("thinking", "Weighing it up"), ("claude", "Tests pass, rebuilding now")])
+        card = app.Transcript("s", path)
+        card.poll()
+        self.assertEqual(card.text, "Tests pass, rebuilding now")
+
+
 class RequestLogTests(unittest.TestCase):
     """After compacting, Claude Code may log messages only with the requests it sends."""
 
