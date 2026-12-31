@@ -7322,6 +7322,18 @@ class NouveauTests(unittest.TestCase):
 
 
 @unittest.skipIf(WINDOWS, "KDE")
+class PrintingMentionTests(unittest.TestCase):
+    def test_only_your_own_mention_links_a_chat_to_printers(self):
+        card = app.Transcript("s")
+        said = {"type": "user", "timestamp": "2026-01-01T00:00:00Z", "message": {"content": "the 3d print failed"}}
+        for extra in ({"isCompactSummary": True}, {"isMeta": True}):
+            card._ingest({**said, **extra})
+        card._ingest({**said, "message": {"content": "trim the nozzle on the model, then try slicing the list"}})
+        self.assertNotIn("printer", card.device_uses)
+        card._ingest(said)
+        self.assertIn("printer", card.device_uses)
+
+
 class RequestLogTests(unittest.TestCase):
     """After compacting, Claude Code may log messages only with the requests it sends."""
 

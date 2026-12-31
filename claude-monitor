@@ -331,7 +331,7 @@ PRINTING_WORK = re.compile(
     r"\.(?:gcode|bgcode|3mf|stl|scad)\b|\b(?:orca-?slicer|prusa-?slicer|superslicer|cura|bambu ?studio|slicer ?next|openscad|anycubic|kobra|printables|thingiverse|makerworld)\b",
     re.I,
 )
-PRINTING_WORDS = re.compile(r"\b3d[- ]?print|\bfilament\b|\bslic(?:er|ing)\b|\bprint bed\b|\bnozzle\b|\bkobra\b|\banycubic\b", re.I)
+PRINTING_WORDS = re.compile(r"\b3d[- ]?print|\bfilament\b|\bslicer\b|\bprint bed\b|\bkobra\b|\banycubic\b", re.I)
 IPV4 = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
 BROWSER_NAMES = (b"chrome", b"chromium", b"msedge", b"brave", b"headless_shell")
 CDP_TIMEOUT_SECONDS = 3
@@ -748,7 +748,9 @@ class Transcript:
         if kind == "user" and has_text and origin.get("kind", "human") == "human":
             self.human_messages += 1
             text = content if isinstance(content, str) else " ".join(b.get("text", "") for b in blocks if isinstance(b, dict) and b.get("type") == "text")
-            if PRINTING_WORDS.search(text) and entry_time(entry):
+            # A summary after compacting is Claude's retelling, not a message of yours.
+            own = not (entry.get("isCompactSummary") or entry.get("isMeta"))
+            if own and PRINTING_WORDS.search(text) and entry_time(entry):
                 self.device_uses["printer"] = entry_time(entry)
 
     def _ingest_assistant(self, message, blocks, timestamp=None):
