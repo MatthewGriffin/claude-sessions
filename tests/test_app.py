@@ -2917,6 +2917,15 @@ function show(n){if(typeof n==='string')return n;const inner=n.children.map(show
         self.assertEqual(self.render("| a | b |\n|---|--:|\n| 1 | 2 |"),
                          "<div><table><thead><tr><th>a</th><th>b</th></tr></thead><tbody><tr><td>1</td><td>2</td></tr></tbody></table></div>")
 
+    def test_commands_can_be_copied(self):
+        box = "<div><pre><code>{}</code></pre><button>Copy</button></div>".format
+        self.assertEqual(self.render("Run:\n\n`! bash a.sh open /x`\n\n`ls`\n`pwd`"), "<p>Run:</p>" + box("! bash a.sh open /x") + box("ls") + box("pwd"))
+        self.assertEqual(self.render("`a` and `b`"), "<p><code>a</code> and <code>b</code></p>")
+        self.assertEqual(self.render("Use `!=` here"), "<p>Use <code>!=</code> here</p>")
+        inline = "<span><code>! xdg-open x.png</code><button>Copy</button></span>"
+        self.assertEqual(self.render("**See:** `! xdg-open x.png`"), "<p><strong>See:</strong> " + inline + "</p>")
+        self.assertEqual(self.render("- `! xdg-open x.png`"), "<ul><li>" + inline + "</li></ul>")
+
     def test_links(self):
         self.assertEqual(self.render("See https://example.com/a. and [x](https://e.org) and [f](src/app.py:3) and [j](javascript:alert(1))"),
                          "<p>See <a href=https://example.com/a>https://example.com/a</a>. and <a href=https://e.org>x</a> and "
