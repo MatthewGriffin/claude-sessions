@@ -3460,14 +3460,25 @@ def read_record(path):
 post_lock = threading.Lock()
 
 
-def post(session_id, kind, **fields):
-    """Leave something for a session's agent to do."""
+def inbox_gap(folder, before):
+    """A number that sorts just ahead of a waiting thing's, by its id, or None without room. Called with post_lock."""
+    stamps = sorted(int(n[:20]) for n in os.listdir(folder) if n.endswith(".json") and n[:20].isdigit())
+    at = int(before[:20]) if before[:20].isdigit() else -1
+    if at not in stamps:
+        return None
+    low = max([at - 2 * 10 ** 9, 0, *(s for s in stamps if s < at)])
+    return (low + at) // 2 if at - low > 1 else None
+
+
+def post(session_id, kind, before="", **fields):
+    """Leave something for a session's agent to do: last, or ahead of a waiting one by its id, if that's still there."""
     folder = private_folder(os.path.join(session_dir(session_id), "inbox"))
     with post_lock:
         # Taken in name order. The clock alone won't do: before Python 3.13, Windows' ticks only every 16 ms, and two
         # things posted within one tick would be ordered by chance. So each is named after all that are still waiting.
         waiting = [int(n[:20]) for n in os.listdir(folder) if n.endswith(".json") and n[:20].isdigit()]
-        name = f"{max([time.time_ns(), *(stamp + 1 for stamp in waiting)]):020d}-{secrets.token_hex(4)}.json"
+        stamp = before and inbox_gap(folder, before) or max([time.time_ns(), *(stamp + 1 for stamp in waiting)])
+        name = f"{stamp:020d}-{secrets.token_hex(4)}.json"
         write_json(os.path.join(folder, name), {"type": kind, **fields})
 
 
@@ -3675,6 +3686,26 @@ def unqueue(session_id, item_id):
     if any(name == item_id + ".json" for name, _ in steps):  # They only make sense together.
         return any([claim(session_id, name) for name, _ in steps])
     return claim(session_id, item_id + ".json")
+
+
+def move_queued(session_id, item_id, before):
+    """Put a waiting message ahead of another, or last without one. False if it's gone, as when it has started."""
+    folder = os.path.join(session_dir(session_id), "inbox")
+    if not re.fullmatch(r"[0-9]{20}-[0-9a-f]+", str(item_id)):
+        return False
+    with post_lock:
+        item = read_json(os.path.join(folder, item_id + ".json"))
+        if not item or item.get("type") != "message":
+            return False
+        try:
+            stamp = inbox_gap(folder, before) if before else max(
+                [time.time_ns(), *(int(n[:20]) + 1 for n in os.listdir(folder) if n.endswith(".json") and n[:20].isdigit())])
+        except OSError:
+            return False
+        if not stamp or not claim(session_id, item_id + ".json"):
+            return False
+        write_json(os.path.join(folder, f"{stamp:020d}-{item_id[21:]}.json"), item)  # The end of its id stays, to know it by.
+    return True
 
 
 def send_now(session_id, item_id):

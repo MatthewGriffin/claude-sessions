@@ -278,7 +278,8 @@ tokens and lines changed), since Copilot doesn't report account limits to other 
 **Started from the app** (**New session**, then **GitHub Copilot CLI**: ask first, plan first, allow everything,
 or autopilot, with a model of your choice), a Copilot session can be driven like Claude's:
 
-- Reply (with pictures and documents, which Copilot attaches), queue messages, interrupt, **Send now**, rename, and end it.
+- Reply (with pictures and documents, which Copilot attaches), queue messages (and reorder or edit them while they wait), interrupt, **Send now**,
+  rename, and end it.
   The first message is checked against Copilot's own log and typed again if it didn't arrive.
 - Approve or deny a permission, review a plan, and answer its questions (including with text of your own).
   Switch on **Allow all** or **Autopilot**.

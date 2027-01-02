@@ -2932,6 +2932,83 @@ function show(n){if(typeof n==='string')return n;const inner=n.children.map(show
                          "<span>f</span> and <span>j</span>)</p>")
 
 
+@unittest.skipUnless(shutil.which("node"), "needs Node.js")
+class PictureViewerTests(unittest.TestCase):
+    """Pictures open fitted to the window, and zoom and move without leaving it."""
+
+    def run_js(self, steps):
+        page = app.PAGE
+        code = page[page.index("let picAt=null;"):page.index("$('picImg').addEventListener('load'")]
+        script = """const box={clientWidth:1000,clientHeight:500,classList:{toggle(){}},getBoundingClientRect:()=>({left:0,top:50,width:1000,height:500})};
+const parts={picBox:box,picImg:{style:{}},picZoom:{}},$=id=>parts[id];
+const at=()=>[picAt.scale,picAt.x,picAt.y].map(n=>Math.round(n*100)/100);
+const load=(w,h)=>{picAt={w,h,fit:1,scale:0,x:0,y:0};picFit()};const out=[];
+""" + code + steps + ";console.log(JSON.stringify(out))"
+        result = subprocess.run(["node", "-e", script], capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)
+
+    def test_it_fits_the_window_and_a_small_one_keeps_its_size(self):
+        self.assertEqual(self.run_js("load(2000,500);out.push(at());load(500,1000);out.push(at());load(100,100);out.push(at())"),
+                         [[0.5, 0, 125], [0.5, 375, 0], [1, 450, 200]])
+
+    def test_zooming_keeps_the_point_and_moving_stops_at_the_edges(self):
+        self.assertEqual(self.run_js("load(2000,1000);picScale(1,250,175);out.push(at());picAt.x=900;picAt.y=-9000;picDraw();out.push(at());picScale(0);out.push(at())"),
+                         [[1, -250, -125], [1, 0, -500], [0.5, 0, 0]])
+
+    def test_resizing_refits_it_unless_zoomed(self):
+        self.assertEqual(self.run_js("load(2000,1000);box.clientWidth=500;picFit();out.push(at());picScale(1,0,50);picFit();out.push(at())"),
+                         [[0.25, 0, 125], [1, 0, 0]])
+
+    def test_dragging_it_attaches_nothing(self):
+        self.assertIn("$('picBox').addEventListener('dragstart',e=>e.preventDefault())", app.PAGE)
+        self.assertRegex(app.PAGE, r"const takesFiles=.*!\$\('picDlg'\)\.open")
+
+
+class QueueOrderTests(unittest.TestCase):
+    """Queued messages can be moved, and an edited one goes back to its place."""
+    FRESH = [{"id": "n", "refresh": True}, {"id": "g", "refresh": True, "guard": "x"}, {"id": "r", "refresh": True}]
+
+    def move(self, items, item, by):
+        with app.queue_locked() as state:
+            state["messages"]["order-test"] = [dict(i) for i in items]
+        self.addCleanup(self.clear)
+        with mock.patch.object(app, "local_session", return_value=None):
+            ok = app.move_queued(None, {"id": "order-test", "item": item, "by": by})[0]
+        return ok, "".join(i["id"] for i in app.read_queue()["messages"]["order-test"])
+
+    def clear(self):
+        with app.queue_locked() as state:
+            state["messages"].pop("order-test", None)
+
+    def test_up_and_down(self):
+        items = [{"id": i} for i in "abc"]
+        self.assertEqual(self.move(items, "c", "up"), (True, "acb"))
+        self.assertEqual(self.move(items, "a", "down"), (True, "bac"))
+        self.assertEqual(self.move(items, "b", "down"), (True, "acb"))
+        self.assertEqual(self.move(items, "a", "up"), (False, "abc"))
+        self.assertEqual(self.move(items, "c", "down"), (False, "abc"))
+        self.assertEqual(self.move(items, "gone", "up"), (False, "abc"))
+
+    def test_fresh_start_stays_together_and_a_retry_first(self):
+        a, b = {"id": "a"}, {"id": "b"}
+        self.assertEqual(self.move([*self.FRESH, a], "a", "up"), (True, "angr"))
+        self.assertEqual(self.move([a, *self.FRESH, b], "a", "down"), (True, "ngrab"))
+        self.assertEqual(self.move([*self.FRESH[1:], a], "a", "up"), (False, "gra"))  # Its notes are written: the clear is next.
+        self.assertEqual(self.move([self.FRESH[2], a], "a", "up"), (False, "ra"))
+        self.assertEqual(self.move([*self.FRESH, a], "g", "down"), (False, "ngra"))
+        self.assertEqual(self.move([{"id": "t", "retry": True}, a], "a", "up"), (False, "ta"))
+
+    def test_an_edited_message_goes_back_to_its_place(self):
+        items = [{"id": i} for i in "acd"]
+        self.assertEqual(app.queue_place(items, ["c", "d"]), 1)
+        self.assertEqual(app.queue_place(items[2:], ["c", "d"]), 0)  # The one after it has gone, so it's next.
+        for nothing in (None, [], ["gone"], "c"):
+            self.assertEqual(app.queue_place(items, nothing), 3)
+        self.assertEqual(app.queue_place([*self.FRESH[1:], {"id": "a"}], ["n", "g", "r", "a"]), 2)
+        self.assertEqual(app.queue_place([{"id": "00000000000000000009-ab"}], ["00000000000000000005-ab"]), 0)  # Moved meanwhile.
+
+
 local = app.bullpen_local
 
 
@@ -3745,6 +3822,27 @@ class LocalSessionTests(ToolHostMixin, unittest.TestCase):
         self.assertTrue(app.press_key(self.monitor, {"id": session_id, "action": "interrupt"})[0])
         events = self.ended_with(session_id, "assistant", turns=2)  # What was cut off, then the one still waiting.
         self.assertEqual([e["text"] for e in events if e["type"] == "user"], ["slow", "third"])
+
+    def test_waiting_messages_can_be_reordered(self):
+        session_id = self.start("slow")
+        self.assertTrue(wait_for(lambda: local.live_text(session_id), 20))
+        self.monitor.invalidate()
+        said = lambda: [q["text"] for q in local.queued(session_id)]
+        for text in ("a", "b", "c"):
+            app.send_reply(self.monitor, {"id": session_id, "text": text})
+        move = lambda n, by: app.move_queued(self.monitor, {"id": session_id, "item": local.queued(session_id)[n]["id"], "by": by})[0]
+        self.assertTrue(move(2, "up"))
+        self.assertEqual(said(), ["a", "c", "b"])
+        self.assertTrue(move(0, "down"))
+        self.assertEqual(said(), ["c", "a", "b"])
+        self.assertTrue(move(1, "down"))
+        self.assertEqual(said(), ["c", "b", "a"])
+        self.assertFalse(move(0, "up"))
+        taken, *after = local.queued(session_id)  # Edit takes it out, and sending it puts it back.
+        self.assertTrue(app.remove_queued(self.monitor, {"id": session_id, "item": taken["id"]})[0])
+        app.send_reply(self.monitor, {"id": session_id, "text": "c2", "before": [q["id"] for q in after]})
+        self.assertEqual(said(), ["c2", "b", "a"])
+        self.assertFalse(app.move_queued(self.monitor, {"id": session_id, "item": "../meta", "by": "up"})[0])
 
     def test_a_text_file_can_be_attached_and_approves_nothing(self):
         import base64

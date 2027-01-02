@@ -7118,7 +7118,10 @@ def send_local_message(session, request, monitor=None):
         succeeded, message = local_command(monitor, session, command[1], (command[2] or "").strip())
         note_local_command(session["id"], text, message)
         return succeeded, message
-    bullpen_local.post(session["id"], "message", text=text, **({"files": files} if files else {}))
+    waiting = bullpen_local.queued(session["id"])
+    place = queue_place(waiting, request.get("before"))
+    bullpen_local.post(session["id"], "message", before=waiting[place]["id"] if place < len(waiting) else "", text=text,
+                       **({"files": files} if files else {}))
     return True, "Queued. It reaches the model after its current step." if busy else "Sent."
 
 
@@ -11704,7 +11707,7 @@ def recheck_context(monitor, request):
 
 
 def send_reply(monitor, request):
-    """Send a message now if the session is free, otherwise add it to the end of its queue."""
+    """Send a message now if the session is free, otherwise queue it: last, or where it was if it's one being edited."""
     local = local_session(monitor, request)
     if local and local["provider"] == "local":
         return send_local_message(local, request, monitor)
@@ -11744,7 +11747,7 @@ def send_reply(monitor, request):
             return True, "Couldn't send it, so it's kept in the queue."
         if len(items) >= MAX_QUEUED:
             return False, "Too many messages are already queued for this session."
-        items.append(item)
+        items.insert(queue_place(items, request.get("before")), item)
         return True, "Queued."
 
 
@@ -11805,6 +11808,69 @@ def resend_queued(monitor, request):
                 item.pop("error", None)
                 return True, "Trying again."
     return False, "That message has already been sent."
+
+
+def queue_key(item_id):
+    """What stays the same of a queued message's id: a local session's starts with its place, which changes."""
+    return str(item_id).rsplit("-", 1)[-1]
+
+
+def clear_coming(items):
+    """Whether a Fresh start has written its notes, so nothing may go ahead of what's left of it."""
+    steps = [i for i in items if i.get("refresh")]
+    return bool(steps) and (bool(steps[0].get("guard")) or not any(i.get("guard") for i in steps))
+
+
+def queue_place(items, before):
+    """Where an edited message goes back: ahead of the first still waiting of those that came after it, or last."""
+    keys = {queue_key(b) for b in before[:MAX_QUEUED + 5]} if isinstance(before, list) else set()
+    started = clear_coming(items)
+    return next((n for n, i in enumerate(items) if queue_key(i["id"]) in keys and not (started and i.get("refresh"))), len(items))
+
+
+def move_queued(monitor, request):
+    """Move a queued message up or down one. Fresh start's steps count as one, as they only make sense together."""
+    def target(items):
+        at = next((n for n, i in enumerate(items) if queue_key(i["id"]) == queue_key(request.get("item"))), None)
+        if at is None:
+            return None, "That message has already been sent."
+        if items[at].get("refresh") or items[at].get("retry"):
+            return None, "That step can't be moved."
+        if request.get("by") == "up":
+            to = at - 1
+            if to < 0:
+                return None, "It's already first."
+            if items[to].get("retry") or (items[to].get("refresh") and clear_coming(items)):
+                return None, "What's ahead of it has to go first."
+            while to > 0 and items[to].get("refresh") and items[to - 1].get("refresh"):
+                to -= 1
+            return (at, to), ""
+        to = at + 1
+        if to >= len(items):
+            return None, "It's already last."
+        while to + 1 < len(items) and items[to].get("refresh") and items[to + 1].get("refresh"):
+            to += 1
+        return (at, to + 1), ""  # Ahead of what follows.
+
+    local = local_session(monitor, request)
+    if local and local["provider"] == "local":
+        items = bullpen_local.queued(local["id"])
+        move, problem = target(items)
+        if not move:
+            return False, problem
+        if not bullpen_local.move_queued(local["id"], items[move[0]]["id"], items[move[1]]["id"] if move[1] < len(items) else ""):
+            return False, "It couldn't be moved. It may have just been taken up."
+        monitor.invalidate()
+        return True, "Moved."
+    with queue_locked() as state:
+        items = state["messages"].get(str(request.get("id", "")), [])
+        move, problem = target(items)
+        if not move:
+            return False, problem
+        at, to = move
+        item = items.pop(at)
+        items.insert(to - (to > at), item)
+        return True, "Moved."
 
 
 def remove_queued(monitor, request):
@@ -12601,6 +12667,7 @@ POST_ROUTES = {
     "/api/sessions/undo-preview": preview_undo,
     "/api/sessions/trusted": trusted_commands_for,
     "/api/sessions/unqueue": remove_queued,
+    "/api/sessions/reorder": move_queued,
     "/api/sessions/message": read_message,
     "/api/sessions/rewind": rewind_session,
     "/api/sessions/sendnow": send_queued_now,
@@ -14216,7 +14283,8 @@ button.deny{color:var(--bad)}
 .queued{display:flex;gap:8px;align-items:flex-start;background:#23304a;border-radius:4px;padding:6px 8px}
 .queued span{flex:1;min-width:0;white-space:pre-wrap;overflow-wrap:anywhere;font-size:13px}
 .queued small{display:block;color:var(--bad)}
-.queued button{flex:none;font-size:12px;padding:0 7px}
+.queued button{flex:none;font-size:12px;padding:0 7px}.queued.place{background:none;border:1px dashed var(--line);color:var(--dim)}
+@media (max-width:600px){.queued{flex-wrap:wrap}.queued span{flex-basis:100%}.queued button{padding:4px 10px}}
 #replyForm textarea{min-height:60px;height:60px;flex:1;min-width:0}
 #replySend{flex:none}
 #replyNote{color:var(--dim);font-size:12px;overflow-wrap:anywhere}#replyNote:empty{display:none}
@@ -14245,14 +14313,14 @@ button.deny{color:var(--bad)}
 .msg b{display:block;font-size:12px;color:var(--dim)}
 .stamp{font-weight:normal;opacity:.8}
 .tool summary .stamp{margin-left:8px;font-size:11px;white-space:nowrap}
-#picDlg{padding:0;border:0;background:transparent;max-width:100vw;max-height:100vh;width:100vw;height:100vh;color:var(--text)}
+#picDlg[open]{display:flex;flex-direction:column}#picDlg{overflow:hidden;padding:0;border:0;background:transparent;max-width:100vw;max-height:100vh;width:100vw;height:100vh;height:100dvh;color:var(--text)}
 #picDlg::backdrop{background:rgba(0,0,0,.88)}
-#picBar{position:fixed;top:0;left:0;right:0;display:flex;gap:8px;align-items:center;padding:10px 16px;background:linear-gradient(rgba(0,0,0,.7),transparent);z-index:1}
+#picBar{flex:none;display:flex;gap:8px;align-items:center;padding:10px 16px}#picZoom{min-width:58px}
 #picBar span{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px;color:#ddd}
 #picBar a{color:var(--text);font-size:13px;text-decoration:none;border:1px solid var(--line);background:var(--card);border-radius:6px;padding:5px 12px}
-#picBox{width:100%;height:100%;display:flex;align-items:center;justify-content:center;overflow:auto}
-#picBox img{max-width:100%;max-height:100%;object-fit:contain;cursor:zoom-in}
-#picBox.full{display:block}#picBox.full img{max-width:none;max-height:none;cursor:zoom-out}
+#picBox{position:relative;flex:1;min-height:0;overflow:hidden;touch-action:none;user-select:none;-webkit-user-select:none}
+#picImg{position:absolute;left:0;top:0;max-width:none;max-height:none;transform-origin:0 0;cursor:zoom-in;-webkit-touch-callout:none}
+#picBox.pan #picImg{cursor:grab}#picBox.moving,#picBox.moving #picImg{cursor:grabbing}
 .tpics a.picture,.msg a.picture,.timages img{cursor:zoom-in}
 .msg.you{background:#23304a;border-radius:4px;padding:8px 10px}
 .msg.you.pending{opacity:.65}
@@ -14365,7 +14433,7 @@ label.setCheck{display:flex;gap:8px;align-items:center;color:var(--text);font-si
 <h3 id="cameraTitle">Other cameras</h3><p class="note">Any camera with an rtsp:// address on this network, such as one watching the print. It shows beside sessions doing 3D printing work, next to the printer's own camera, and is only on while you're watching it.</p>
 <ul id="cameraList" aria-labelledby="cameraTitle"></ul><form id="cameraForm"><input id="cameraName" aria-label="Camera name" placeholder="Name, such as Enclosure" autocomplete="off" maxlength="60"><input id="cameraUrl" aria-label="Camera rtsp:// address" placeholder="rtsp://user:password@192.168.0.82:554/1" autocomplete="off" spellcheck="false"><button type="submit">Add camera</button></form><p id="cameraErr" role="alert"></p>
 <div id="zoomBox" hidden><p class="note" id="zoomNote">Drag a box over the part of the picture to show. The stream is cropped before it reaches you, so a zoomed picture keeps the camera's full detail.</p><div id="zoomArea"><img id="zoomImg" alt="The camera's whole view"><div id="zoomSel" hidden></div></div><div id="zoomBtns"><button type="button" id="zoomSave" class="primary">Save zoom</button><button type="button" id="zoomFull">Full view</button><button type="button" id="zoomCancel">Cancel</button></div></div></section></dialog>
-<dialog id="picDlg" aria-label="Picture"><div id="picBar"><span id="picName"></span><a id="picSave" download>Save</a><button id="picClose" type="button">Close</button></div><div id="picBox"><img id="picImg" alt=""></div></dialog>
+<dialog id="picDlg" aria-label="Picture"><div id="picBar"><span id="picName"></span><button id="picOut" type="button" aria-label="Zoom out" title="Zoom out (-)">&minus;</button><button id="picZoom" type="button" title="Fit to the window (0)"></button><button id="picIn" type="button" aria-label="Zoom in" title="Zoom in (+)">+</button><a id="picSave" download>Save</a><button id="picClose" type="button">Close</button></div><div id="picBox"><img id="picImg" alt="" draggable="false"></div></dialog>
 <dialog id="viewDlg" aria-labelledby="viewName"><div class="dhead"><h2 id="viewName"></h2><button id="viewClose">Close</button></div><div id="viewInfo"></div><img id="viewImg" alt="Live screen of the device"></dialog>
 <dialog id="toolsDlg" aria-labelledby="toolsTitle"><div class="dlgbody"><h2 id="toolsTitle">Tools for this session</h2><p id="toolsNote" class="note"></p><div id="toolsBox"></div><p id="toolsSaid" class="note" role="status"></p><div class="row"><button type="button" id="toolsCancel">Close</button><button type="button" id="toolsApply" class="primary">Apply</button></div></div></dialog>
 <dialog id="setDlg" aria-labelledby="setTitle"><div class="dhead"><h2 id="setTitle">Settings</h2><span class="note">Changes save as you make them.</span><button type="button" id="setClose" style="margin-left:auto">Close</button></div><div id="setTabs" role="tablist" aria-label="Settings"><button type="button" role="tab" data-tab="general">General</button><button type="button" role="tab" data-tab="sessions">New sessions</button><button type="button" role="tab" data-tab="local">Local models</button><button type="button" role="tab" data-tab="mcp">MCP servers</button><button type="button" role="tab" data-tab="plugins">Plugins</button><button type="button" role="tab" data-tab="sharing">Model sharing</button><button type="button" role="tab" data-tab="phone">Phone access</button></div><p id="setSaid" class="note" role="status"></p><section class="setPane" data-pane="general" aria-label="General" hidden><label class="setCheck"><input type="checkbox" data-set="autostart"> Start Bullpen when I sign in to this computer</label><p class="note">It starts without its window, as an icon by the clock. Sessions that were running before a restart aren’t resumed by this.</p><label class="setCheck"><input type="checkbox" data-set="notify"> Desktop notifications when a Claude session needs you or finishes</label><label class="setCheck"><input type="checkbox" data-set="narrate"> Ask Claude and Copilot to give a reason with every tool call</label><p class="note">Applies to sessions started or resumed from now on. Local models always give one.</p><label>Who explains permission prompts<select id="setExplain"></select></label><label>Who reviews changes automatically<select id="setReview"></select></label><p class="note">After a session changes files. Claude and Copilot reviews use your allowance. Each session’s Reviews tab can choose differently.</p><label>Who writes session titles<select id="setTitles"></select></label><p class="note">A title follows what a session is working on. Your own names are never changed. By default each session's own AI writes it: a local model names its own session, on the computer running it.</p></section><section class="setPane" data-pane="sessions" aria-label="New sessions" hidden><p class="note">What New session starts with. “Last used” follows what you picked last time.</p><label>Program<select data-set="program"><option value="">Last used</option><option value="claude">Claude Code</option><option value="copilot">GitHub Copilot CLI</option><option value="local">Local model</option></select></label><label>Claude model<select data-set="claudeModel"></select></label><label>Claude permissions<select data-set="claudeMode"></select></label><label>Copilot model<select data-set="copilotModel"></select></label><label>Copilot effort<select data-set="copilotEffort"></select></label><label>Copilot permissions<select data-set="copilotMode"></select></label><label>Local model<select data-set="localModel"></select></label><label>Local model permissions<select data-set="localMode"></select></label></section><section class="setPane" data-pane="local" aria-label="Local models" hidden><h3>llama.cpp</h3><p class="note">For every local model. Empty means automatic.</p><div id="newLlamaFields"></div><div><button type="button" id="setReload">Reload local model</button> <button type="button" id="setUnload" title="Frees the graphics card and memory, such as for a game. The next message loads it again.">Unload model</button> <span id="setReloadSaid" class="note" role="status"></span></div><p class="note">A change to how the model is loaded does this by itself after a few seconds. Use the button after changing llama.cpp or the model file. A reply being written finishes first; sessions here and on other computers wait.</p><h3>Tools and the web</h3><label>Times it can use tools for one message<input type="number" data-set="rounds" min="10" max="1000" placeholder="100"></label><label class="setCheck"><input type="checkbox" data-set="web"> Let local models open web pages and search</label><label>Your SearXNG server, for web search<input data-set="searchUrl" autocomplete="off" placeholder="Empty: no web search"></label></section><section class="setPane" data-pane="mcp" aria-label="MCP servers" hidden><p class="note">Claude Code, Copilot and local models are all given these, as well as the ones each program has already. Each needs a “command” (with “args” and “env”) or a “url” (with “headers”). If one needs you to sign in, local models use the Sign in button beside it under Tools. A server’s command runs on this computer, so only add ones you trust.</p><textarea id="mcpText" spellcheck="false" aria-label="MCP servers, as JSON"></textarea><p id="mcpSaid" class="note" role="status"></p><div class="row"><button type="button" data-import="copilot">Add Copilot’s</button><button type="button" data-import="claude">Add Claude Code’s</button></div></section><section class="setPane" data-pane="plugins" aria-label="Plugins" hidden><h3>Code map (graphify)</h3><p class="note">Builds a map of one project’s code that a model can ask, instead of reading many files. Code only, on this computer: nothing is sent. It adds graphify-out/ to the project (kept out of git) and graphify to your MCP servers. The first time, it installs graphify with uv.</p><div class="row"><input id="graphFolder" aria-label="Project folder" placeholder="Project folder" autocomplete="off"><button type="button" id="graphBuild">Build the map</button></div><p id="graphSaid" class="note"></p><h3>Official plugins</h3><p class="note">From Anthropic’s marketplace, for every session started from now on. A plugin’s code runs on this computer as you, so only install ones you trust. Local models get a plugin’s skills and nothing else of it.</p><p id="pluginSaid" class="note" role="status"></p><div class="row"><input id="pluginSearch" type="search" aria-label="Search plugins" placeholder="Search plugins" autocomplete="off"><button type="button" id="pluginRefresh">Fetch the list again</button></div><div id="pluginList"></div></section><section class="setPane" data-pane="sharing" aria-label="Model sharing" hidden><p class="note">Share this computer's models, or use another's. Only the model runs on the other computer: files and commands stay where the session is. What's sent isn't encrypted, so only do this on a network you trust.</p><p id="shareText" class="note"></p><button type="button" id="findModels">Find computers sharing models</button><div id="foundModels"></div><p id="pairText" class="note" role="status"></p><label class="setCheck"><input type="checkbox" id="shareToggle"> Share this computer’s models</label> <div id="peers"></div><h3>Run sessions on another computer</h3><p class="note">A session here can run its commands and change its files on another computer, such as a laptop that can reach devices this one can’t. The conversation and the model stay here. On that computer, turn the next box on, then press <b>Find computers</b> above and <b>Connect to run commands</b> here. In a session, type <code>/runon</code> and its name. Requests are signed, but what is sent isn’t encrypted, so use it only on a network you trust.</p><label class="setCheck"><input type="checkbox" id="toolsToggle"> Let computers I allow run commands and change files on this one</label><p class="note">Commands run as you, with no one asked here. Allow only computers whose sessions you trust. Off until you turn it on.</p><div id="toolPeers"></div><div id="toolHosts"></div><details><summary>Enter an address or key by hand</summary><button type="button" id="pairByAddress">Pair with the address below</button><button type="button" id="pairToolsByAddress">Pair to run commands there</button><label>Another computer's address<input id="remoteAddress" autocomplete="off" placeholder="192.168.1.10:8790"></label><label>Its key<input id="remoteKey" type="password" autocomplete="off"></label><button type="button" id="remoteUse">Use its models</button></details><button type="button" id="remoteOff" hidden>Stop using them</button><p id="remoteText" class="note" role="status"></p></section><section class="setPane" data-pane="phone" aria-label="Phone access" hidden><div id="phoneBody"><p>Use this app from your phone while it's on the same Wi-Fi as this computer, including taking photos for Claude with its camera.</p>
@@ -15790,8 +15858,11 @@ function setRenaming(on){
  if(on){const s=cards.get(histSession).session;$('renameText').value=s.name;$('renameText').focus();$('renameText').select()}
 }
 let queueShown=null;
+let editPlace=null;  // {id, before}: the session of a queued message taken out to edit, and the ids that came after it.
+let queueFocus=null;  // The move button just pressed, to keep its focus as the rows are drawn again.
+const queueKey=id=>id.split('-').pop();  // A local session's id starts with its place, which moving changes.
 function renderQueue(s){
- const items=s.queue||[],key=s.id+s.status+JSON.stringify(items);
+ const items=s.queue||[],after=editPlace&&editPlace.id===s.id?editPlace.before.map(queueKey):[],key=s.id+s.status+JSON.stringify([items,after]);
  if(key===queueShown)return;  // Rebuilding on every poll would lose a click in progress.
  queueShown=key;
  const box=$('queue');
@@ -15799,7 +15870,12 @@ function renderQueue(s){
  box.replaceChildren();
  if(!items.length)return;
  el('div','',box,items.length+' queued. Sent one at a time when the session is idle'+(s.provider==='local'?'.':', while this app is open.')+(s.status==='busy'?' Send now interrupts '+who()+' and sends that message straight away'+(who()==='Claude'?', like Claude Code\u2019s own send now':'')+'.':'')).id='queueTitle';
+ const place=items.find(i=>after.includes(queueKey(i.id)));
  for(const item of items){
+  if(item===place){
+   const mark=el('div','queued place',box);el('span','',mark,'The message you\u2019re editing goes back here when you send it.');
+   const b=el('button','',mark,'Send it last');b.type='button';b.addEventListener('click',()=>{editPlace=null;renderQueue(s)});
+  }
   const row=el('div','queued',box),text=el('span','',row);
   if(item.label)el('b','',text,item.label);else text.append(item.text);
   if(item.images&&item.images.length){
@@ -15810,6 +15886,12 @@ function renderQueue(s){
    }
   }
   if(item.error)el('small','',text,'Not sent: '+item.error);
+  if(items.length>1&&!item.refresh&&!item.retry)for(const [by,sign,end] of [['up','\u2191',items[0]],['down','\u2193',items[items.length-1]]]){
+   const b=el('button','',row,sign);b.type='button';b.title='Move '+by;b.setAttribute('aria-label','Move '+by);b.disabled=item===end;
+   b.addEventListener('click',async()=>{queueFocus=queueKey(item.id)+by;b.disabled=true;if(!await act('reorder',{id:s.id,item:item.id,by}))b.disabled=false;queueFocus=null});
+   if(queueFocus===queueKey(item.id)+by)b.focus();
+  }
+  const before=items.slice(items.indexOf(item)+1).map(i=>i.id);
   const button=(label,onDone)=>{
    const b=el('button','',row,label);b.type='button';
    b.addEventListener('click',async()=>{if(await act('unqueue',{id:s.id,item:item.id})&&onDone)onDone()});
@@ -15819,6 +15901,11 @@ function renderQueue(s){
    for(const name of item.images||[])if(pendingImages.length<5)pendingImages.push(isPictureName(name)?{name,url:uploadUrl(name)}:{name,label:name.slice(33)});
    pastedTexts.push(...(item.pasted||[]));
    renderPending();
+   // It goes back to its place when sent. With two taken out, both are in the box, so the first one's place stands.
+   if(before.length&&!(editPlace&&editPlace.id===s.id)){
+    editPlace={id:s.id,before};
+    const c=cards.get(s.id);if(c&&histSession===s.id)renderQueue(c.session);
+   }
   });
   // The steps of a refresh are cancelled together, so one button is enough.
   if(item.error&&!item.refresh){
@@ -17022,7 +17109,7 @@ function openHistory(s,fromUrl){
  setRenaming(false);
  $('histBody').replaceChildren();shownMessages=[];$('histChanges').replaceChildren();changeFolds.clear();changedCount=0;$('prBox').replaceChildren();prPicked.clear();prShown=false;prNew=0;prAt=0;prSig='';prData=null;
  $('histHint').textContent=s.cwd+' · pid '+s.pid+(s.hosted?' · keeps running after you close this app':'');
- $('replyErr').textContent='';$('replyText').value='';pendingImages=[];$('replySlow').textContent='';pastedTexts=[];renderPending();keysFor=null;$('keys').replaceChildren();$('screen').textContent='';delete $('screen').dataset.prompt;liveRow.remove();liveSummary.textContent='';liveRow.open=false;liveOpened=false;agentsOpen.clear();agentsSeen.clear();agentRev=null;commandList=[];commandsFor=null;closeCommands();loadCommands();$('agentList').replaceChildren();$('startedBox').replaceChildren();startedShown=0;startedSig='';$('reqBox').replaceChildren();$('reqBox').hidden=true;requestCount=0;$('notesBox').replaceChildren();$('notesBox').hidden=true;noteCount=0;$('cmdHist').replaceChildren();$('btwBox').hidden=true;btwCount=0;panelShown='';$('panelLive').hidden=true;$('panelLive').dataset.shown='';$('ctxBox').replaceChildren();lastContext=null;
+ $('replyErr').textContent='';$('replyText').value='';editPlace=null;pendingImages=[];$('replySlow').textContent='';pastedTexts=[];renderPending();keysFor=null;$('keys').replaceChildren();$('screen').textContent='';delete $('screen').dataset.prompt;liveRow.remove();liveSummary.textContent='';liveRow.open=false;liveOpened=false;agentsOpen.clear();agentsSeen.clear();agentRev=null;commandList=[];commandsFor=null;closeCommands();loadCommands();$('agentList').replaceChildren();$('startedBox').replaceChildren();startedShown=0;startedSig='';$('reqBox').replaceChildren();$('reqBox').hidden=true;requestCount=0;$('notesBox').replaceChildren();$('notesBox').hidden=true;noteCount=0;$('cmdHist').replaceChildren();$('btwBox').hidden=true;btwCount=0;panelShown='';$('panelLive').hidden=true;$('panelLive').dataset.shown='';$('ctxBox').replaceChildren();lastContext=null;
  updateFoot(s);showUsage();
  let saved=null;try{saved=localStorage.getItem('filesOpen')}catch(e){}
  setFilesOpen(!singleColumn.matches&&(saved?saved==='1':innerWidth>=1100),false);  // On a phone, the chat comes first.
@@ -17061,9 +17148,80 @@ $('histTerm').addEventListener('click',()=>act('terminal',{id:histSession}));
 $('histRename').addEventListener('click',()=>setRenaming(true));
 $('renameCancel').addEventListener('click',()=>setRenaming(false));
 // Pictures in the chat open over the app, not in a browser window. Ctrl-click still opens a new one.
+// It opens fitted to the window. The wheel, a pinch, the buttons or a click zoom, and dragging moves it.
+let picAt=null;  // {w,h: its own size, fit: the scale that fits it, scale, x, y}, once it has loaded.
+function picDraw(){
+ const p=picAt,b=$('picBox'),W=b.clientWidth,H=b.clientHeight;
+ // Centred while smaller than the window; otherwise its edges stop at the window's.
+ const keep=(at,size,room)=>size<=room?(room-size)/2:Math.min(0,Math.max(room-size,at));
+ p.x=keep(p.x,p.w*p.scale,W);p.y=keep(p.y,p.h*p.scale,H);
+ $('picImg').style.transform='translate('+p.x+'px,'+p.y+'px) scale('+p.scale+')';
+ b.classList.toggle('pan',p.scale>p.fit*1.001);
+ $('picZoom').textContent=Math.round(p.scale*100)+'%';
+}
+function picFit(){
+ if(!picAt)return;
+ const b=$('picBox'),whole=picAt.scale<=picAt.fit*1.001;
+ picAt.fit=Math.min(1,b.clientWidth/picAt.w,b.clientHeight/picAt.h)||1;
+ if(whole||picAt.scale<picAt.fit)picAt.scale=picAt.fit;
+ picDraw();
+}
+// Zoom, keeping what is under a point of the window where it is. Without a point, the middle.
+function picScale(scale,cx,cy){
+ const p=picAt;if(!p)return;
+ const r=$('picBox').getBoundingClientRect(),x=cx===undefined?r.width/2:cx-r.left,y=cy===undefined?r.height/2:cy-r.top;
+ const to=Math.min(8,Math.max(p.fit,scale));
+ p.x=x-(x-p.x)*to/p.scale;p.y=y-(y-p.y)*to/p.scale;p.scale=to;picDraw();
+}
+$('picImg').addEventListener('load',()=>{
+ const i=$('picImg'),w=i.naturalWidth||800,h=i.naturalHeight||600;  // An SVG may not say its size.
+ i.style.width=w+'px';i.style.height=h+'px';i.style.visibility='';
+ picAt={w,h,fit:1,scale:0,x:0,y:0};picFit();
+});
+$('picImg').addEventListener('error',()=>{$('picImg').style.visibility=''});  // Its name shows instead.
+new ResizeObserver(picFit).observe($('picBox'));
+$('picOut').addEventListener('click',()=>{if(picAt)picScale(picAt.scale/1.4)});
+$('picIn').addEventListener('click',()=>{if(picAt)picScale(picAt.scale*1.4)});
+$('picZoom').addEventListener('click',()=>picScale(0));
+$('picBox').addEventListener('wheel',e=>{
+ e.preventDefault();if(!picAt)return;
+ const by=e.deltaY*(e.deltaMode===1?33:e.deltaMode===2?400:1);
+ picScale(picAt.scale*Math.exp(-by*(e.ctrlKey?.01:.002)),e.clientX,e.clientY);  // Ctrl: a touchpad's pinch.
+},{passive:false});
+$('picDlg').addEventListener('keydown',e=>{
+ if(!picAt||e.ctrlKey||e.metaKey||e.altKey)return;
+ const step={ArrowLeft:[60,0],ArrowRight:[-60,0],ArrowUp:[0,60],ArrowDown:[0,-60]}[e.key];
+ if(step){picAt.x+=step[0];picAt.y+=step[1];picDraw()}
+ else if(e.key==='+'||e.key==='=')picScale(picAt.scale*1.4);
+ else if(e.key==='-')picScale(picAt.scale/1.4);
+ else if(e.key==='0')picScale(0);
+ else return;
+ e.preventDefault();
+});
+const picFingers=new Map();let picPress=null;  // What is pressed, and {x,y,image,moved} for the press it began with.
+const picMiddle=()=>{const f=[...picFingers.values()],n=f.length;
+ return {x:f.reduce((t,p)=>t+p.x,0)/n,y:f.reduce((t,p)=>t+p.y,0)/n,apart:n>1?Math.hypot(f[0].x-f[1].x,f[0].y-f[1].y):0}};
+$('picBox').addEventListener('pointerdown',e=>{
+ if(e.button)return;
+ if(!picFingers.size)picPress={x:e.clientX,y:e.clientY,image:e.target===$('picImg'),moved:false};
+ else picPress.moved=true;
+ picFingers.set(e.pointerId,{x:e.clientX,y:e.clientY});$('picBox').setPointerCapture(e.pointerId);
+});
+$('picBox').addEventListener('pointermove',e=>{
+ if(!picFingers.has(e.pointerId))return;
+ if(!picPress.moved&&Math.hypot(e.clientX-picPress.x,e.clientY-picPress.y)<5)return;
+ picPress.moved=true;$('picBox').classList.add('moving');
+ const was=picMiddle();picFingers.set(e.pointerId,{x:e.clientX,y:e.clientY});
+ if(!picAt)return;
+ const now=picMiddle();picAt.x+=now.x-was.x;picAt.y+=now.y-was.y;
+ if(was.apart&&now.apart)picScale(picAt.scale*now.apart/was.apart,now.x,now.y);else picDraw();
+});
+for(const kind of ['pointerup','pointercancel'])$('picBox').addEventListener(kind,e=>{picFingers.delete(e.pointerId);if(!picFingers.size)$('picBox').classList.remove('moving')});
+$('picBox').addEventListener('dragstart',e=>e.preventDefault());  // Or the browser drags the picture itself, as a file.
 function openPicture(src,name){
+ picAt=null;picFingers.clear();$('picZoom').textContent='';$('picBox').classList.remove('pan','moving');$('picImg').style.cssText='visibility:hidden';
  $('picImg').src=src;$('picImg').alt=name||'Picture';$('picName').textContent=name||'';
- $('picSave').href=src;$('picBox').classList.remove('full');
+ $('picSave').href=src;
  if(!$('picDlg').open)$('picDlg').showModal();
 }
 document.addEventListener('click',e=>{
@@ -17076,10 +17234,13 @@ document.addEventListener('click',e=>{
 });
 $('picClose').addEventListener('click',()=>$('picDlg').close());
 $('picBox').addEventListener('click',e=>{
- if(e.target===$('picImg'))$('picBox').classList.toggle('full');  // Actual size, to look closely.
- else $('picDlg').close();
+ // The end of a drag is a click too, and lands on the box wherever it began, so go by the press.
+ const press=picPress;picPress=null;
+ if(!press||press.moved)return;
+ if(!press.image)$('picDlg').close();
+ else if(picAt)picScale(picAt.scale>picAt.fit*1.001?0:picAt.fit<.8?1:2,e.clientX,e.clientY);  // Closer, or back to all of it.
 });
-$('picDlg').addEventListener('close',()=>{$('picImg').removeAttribute('src')});
+$('picDlg').addEventListener('close',()=>{if($('picDlg').open)return;picAt=null;$('picImg').removeAttribute('src')});
 $('renameText').addEventListener('keydown',e=>{if(e.key==='Escape'){e.preventDefault();setRenaming(false)}});
 $('renameForm').addEventListener('submit',async e=>{
  e.preventDefault();
@@ -17118,8 +17279,9 @@ $('replyForm').addEventListener('submit',async e=>{
  const echo=text.trim().startsWith('/')?null:{id:sid,text:text.trim(),images:images.length,seen,rev:histRev,at:Date.now(),posting:true};
  if(echo){sentEcho=echo;showEcho()}
  $('replySlow').textContent='';
- const ok=await act('send',{id:sid,text,images,pasted,...(replyDraft!==null&&draftSeen===replyDraft?{replaces:replyDraft}:{})});
+ const ok=await act('send',{id:sid,text,images,pasted,...(editPlace&&editPlace.id===sid?{before:editPlace.before}:{}),...(replyDraft!==null&&draftSeen===replyDraft?{replaces:replyDraft}:{})});
  if(ok)replyDraft=null;
+ if(ok&&editPlace&&editPlace.id===sid){editPlace=null;const c=cards.get(sid);if(c&&histSession===sid)renderQueue(c.session)}
  if(echo&&sentEcho===echo){
   if(ok&&lastActMessage==='Sent.'){echo.posting=false;echo.timing=lastActTiming;showEcho();quickPoll()}
   else{sentEcho=null;showEcho()}  // Queued messages show in the queue; failures say why below the box.
@@ -17443,7 +17605,7 @@ $('replyText').addEventListener('paste',e=>{
 });
 // A file can be dropped anywhere on an open session that can be sent files. Dropped anywhere else it does nothing,
 // rather than the browser opening it in place of the app.
-const takesFiles=()=>$('hist').open&&!$('editDlg').open&&!$('replyForm').hidden&&!$('replyAttach').hidden;
+const takesFiles=()=>$('hist').open&&!$('editDlg').open&&!$('picDlg').open&&!$('replyForm').hidden&&!$('replyAttach').hidden;
 const hasFiles=e=>[...(e.dataTransfer&&e.dataTransfer.types||[])].includes('Files');
 document.addEventListener('dragover',e=>{if(!hasFiles(e))return;e.preventDefault();e.dataTransfer.dropEffect=takesFiles()?'copy':'none'});
 document.addEventListener('drop',e=>{if(!hasFiles(e))return;e.preventDefault();if(takesFiles())addFiles(e.dataTransfer.files)});
